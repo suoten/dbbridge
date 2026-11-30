@@ -102,6 +102,10 @@ type StartMigrationRequest struct {
 	SchemaDefault string            `json:"schemaDefault,omitempty"`
 	SchemaTables  map[string]string `json:"schemaTables,omitempty"`
 	Tablespace    string            `json:"tablespace,omitempty"`
+	// 增量同步（水位线轮询，仅 PG 系 → PG 系生效）
+	SyncMode         string            `json:"syncMode,omitempty"`
+	IncrementColumns map[string]string `json:"incrementColumns,omitempty"`
+	SyncIntervalSec  int               `json:"syncIntervalSec,omitempty"`
 }
 
 // SimpleResult 通用操作结果
@@ -228,6 +232,9 @@ func (a *App) StartMigration(req StartMigrationRequest) *types.MigrationReport {
 		SchemaDefault:   req.SchemaDefault,
 		SchemaTables:    req.SchemaTables,
 		Tablespace:      req.Tablespace,
+		SyncMode:         req.SyncMode,
+		IncrementColumns: req.IncrementColumns,
+		SyncIntervalSec:  req.SyncIntervalSec,
 	}
 
 	report, err := a.migrationService.Run(config,

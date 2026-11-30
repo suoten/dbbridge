@@ -1220,6 +1220,218 @@ func (a *Base) ExecContext(ctx context.Context, sqlText string) error {
 	return err
 }
 
+// ReadDataIncremental 按增量列区间 (lower, upper] 分页读取（水位线增量同步）。
+//
+// tieColumns 非空时用 PG 行值比较 (col, t1..tn) > (...) 做全序复合游标，
+// 保证增量值相同的行不因分页边界被跳过（复合主键/分区表主键均适用）；
+// 为空时退化为 col > lower 单列游标。
+// 分区父表直接 SELECT，自动覆盖全部子分区。
+func (a *Base) ReadDataIncremental(ctx context.Context, tableName, incrColumn string, tieColumns []string,
+	lowerIncr any, lowerTie []any, upperIncr any, limit int) ([]types.Row, error) {
+	schema, err := a.GetTableSchema(ctx, tableName)
+	if err != nil {
+		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
+	}
+	cols := schemaColumnNames(schema)
+
+	args := []any{upperIncr}
+	cond := fmt.Sprintf(`"%s" <= $1`, escapeIdent(incrColumn))
+
+	if lowerIncr != nil {
+		if len(tieColumns) > 0 {
+			// 行值比较：增量列相同时按 tie 列组推进游标，边界行不丢
+			left := make([]string, 0, len(tieColumns)+1)
+			right := make([]string, 0, len(tieColumns)+1)
+			left = append(left, `"`+escapeIdent(incrColumn)+`"`)
+			right = append(right, "$2")
+			args = append(args, lowerIncr)
+			for i, tie := range tieColumns {
+				left = append(left, `"`+escapeIdent(tie)+`"`)
+				right = append(right, fmt.Sprintf("$%d", i+3))
+				lowerTieVal := any(nil)
+				if i < len(lowerTie) {
+					lowerTieVal = lowerTie[i]
+				}
+				args = append(args, lowerTieVal)
+			}
+			cond += fmt.Sprintf(` AND (%s) > (%s)`, strings.Join(left, ", "), strings.Join(right, ", "))
+		} else {
+			args = append(args, lowerIncr)
+			cond += ` AND "` + escapeIdent(incrColumn) + `" > $2`
+		}
+	}
+
+	// ORDER BY 增量列 + tie 列（与游标比较项一致才能保证翻页不重不漏）
+	orderCols := append([]string{incrColumn}, tieColumns...)
+	quoted := make([]string, len(orderCols))
+	for i, c := range orderCols {
+		quoted[i] = `"` + escapeIdent(c) + `"`
+	}
+	cond += ` ORDER BY ` + strings.Join(quoted, ", ")
+
+	query := fmt.Sprintf(`SELECT * FROM %s WHERE %s LIMIT %d`, qualifyTable(tableName), cond, limit)
+	return a.scanRows(ctx, query, args, cols)
+}
+
+// MaxColumnValue 返回列的当前最大值（空表返回 nil, nil）。
+// 供水位线同步器取每轮上界：本轮只搬 (水位线, 上界] 的数据，
+// 轮内并发新写入留待下一轮，避免读游标与写入竞争。
+func (a *Base) MaxColumnValue(ctx context.Context, tableName, column string) (any, error) {
+	query := fmt.Sprintf(`SELECT MAX("%s") FROM %s`, escapeIdent(column), qualifyTable(tableName))
+	var maxVal any
+	if err := a.db.QueryRowContext(ctx, query).Scan(&maxVal); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s: 查询列最大值失败: %w", a.brand(), err)
+	}
+	if maxVal != nil {
+		if b, ok := maxVal.([]byte); ok {
+			maxVal = string(b) // 数值等类型 pq 返回 []byte，转字符串便于存储与参数绑定
+		}
+	}
+	return maxVal, nil
+}
+
+// WriteDataUpsert 按 UPSERT 语义批量写入（ON CONFLICT）。
+//
+// pkColumns 非空：ON CONFLICT (pk...) DO UPDATE，非主键列用 EXCLUDED 覆盖，
+// 重放同一批数据结果幂等（水位线回退重读安全）。分区父表可直接使用——
+// PG 分区表的主键天然包含分区键，满足 ON CONFLICT 仲裁列要求。
+// pkColumns 为空：ON CONFLICT DO NOTHING，避免重复键中断整批。
+func (a *Base) WriteDataUpsert(ctx context.Context, tableName string, pkColumns, columns []string, rows []types.Row) error {
+	if len(rows) == 0 {
+		return nil
+	}
+
+	// 与 WriteData 相同的 time.Time 预处理
+	processedRows := make([][]any, len(rows))
+	for i, row := range rows {
+		values := make([]any, len(columns))
+		for j, col := range columns {
+			if val, ok := row[col]; ok {
+				if t, isTime := val.(time.Time); isTime {
+					val = t.Format("2006-01-02 15:04:05.999999")
+				}
+				values[j] = val
+			} else {
+				values[j] = nil
+			}
+		}
+		processedRows[i] = values
+	}
+
+	colCount := len(columns)
+	const multiRowBatchSize = 500
+
+	// 冲突动作：有主键 DO UPDATE（仅更新非主键列），无主键 DO NOTHING
+	conflictAction := "DO NOTHING"
+	if len(pkColumns) > 0 {
+		var sets []string
+		for _, col := range columns {
+			isPK := false
+			for _, pk := range pkColumns {
+				if col == pk {
+					isPK = true
+					break
+				}
+			}
+			if !isPK {
+				sets = append(sets, fmt.Sprintf(`"%s" = EXCLUDED."%s"`, escapeIdent(col), escapeIdent(col)))
+			}
+		}
+		if len(sets) > 0 {
+			conflictAction = "DO UPDATE SET " + strings.Join(sets, ", ")
+		} else {
+			// 所有列都是主键列，无列可更新，退化为 DO NOTHING
+			conflictAction = "DO NOTHING"
+		}
+	}
+
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("%s: 开启事务失败: %w", a.brand(), err)
+	}
+
+	for offset := 0; offset < len(processedRows); offset += multiRowBatchSize {
+		end := offset + multiRowBatchSize
+		if end > len(processedRows) {
+			end = len(processedRows)
+		}
+		batch := processedRows[offset:end]
+
+		valueParts := make([]string, len(batch))
+		argIdx := 1
+		for i := range batch {
+			ph := make([]string, colCount)
+			for j := 0; j < colCount; j++ {
+				ph[j] = fmt.Sprintf("$%d", argIdx)
+				argIdx++
+			}
+			valueParts[i] = "(" + strings.Join(ph, ",") + ")"
+		}
+
+		pkList := make([]string, len(pkColumns))
+		for i, pk := range pkColumns {
+			pkList[i] = `"` + escapeIdent(pk) + `"`
+		}
+		query := fmt.Sprintf(
+			`INSERT INTO %s (%s) VALUES %s ON CONFLICT (%s) %s`,
+			qualifyTable(tableName),
+			quoteIdentifiers(columns),
+			strings.Join(valueParts, ","),
+			strings.Join(pkList, ","),
+			conflictAction,
+		)
+
+		args := make([]any, 0, len(batch)*colCount)
+		for _, vals := range batch {
+			args = append(args, vals...)
+		}
+
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("%s: UPSERT 写入失败 (offset=%d, batch=%d): %w", a.brand(), offset, len(batch), err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%s: 提交事务失败: %w", a.brand(), err)
+	}
+	return nil
+}
+
+// QueryWatermark 读取增量同步水位线（增量同步器使用）
+func (a *Base) QueryWatermark(ctx context.Context, tableName string) (string, error) {
+	var wm sql.NullString
+	err := a.db.QueryRowContext(ctx,
+		`SELECT watermark FROM _dbbridge_sync_state WHERE table_name = $1`, tableName).Scan(&wm)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("%s: 查询水位线失败: %w", a.brand(), err)
+	}
+	return wm.String, nil
+}
+
+// WriteWatermark 写入增量同步水位线（UPSERT，增量同步器使用）
+func (a *Base) WriteWatermark(ctx context.Context, tableName, incrColumn, watermark string, rows int64) error {
+	_, err := a.db.ExecContext(ctx, `
+		INSERT INTO _dbbridge_sync_state (table_name, incr_column, watermark, updated_at, synced_rows)
+		VALUES ($1, $2, NULLIF($3, ''), now(), $4)
+		ON CONFLICT (table_name) DO UPDATE SET
+			incr_column = EXCLUDED.incr_column,
+			watermark   = EXCLUDED.watermark,
+			updated_at  = now(),
+			synced_rows = _dbbridge_sync_state.synced_rows + EXCLUDED.synced_rows`,
+		tableName, incrColumn, watermark, rows)
+	if err != nil {
+		return fmt.Errorf("%s: 写入水位线失败: %w", a.brand(), err)
+	}
+	return nil
+}
+
 // MapType 将源数据库的列类型映射为 PostgreSQL 类型
 func (a *Base) MapType(col types.ColumnMeta) string {
 	mapped := typeconv.ToPostgres(typeconv.Normalize(col.BaseType), col)

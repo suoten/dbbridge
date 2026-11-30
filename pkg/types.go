@@ -259,6 +259,13 @@ type MigrationConfig struct {
 	SchemaTables  map[string]string `json:"schemaTables,omitempty"`  // 按表覆盖：源表名 -> 目标 Schema
 	SchemaRegex   []SchemaRule      `json:"schemaRegex,omitempty"`   // 正则规则（按顺序匹配，首个命中生效）
 	Tablespace    string            `json:"tablespace,omitempty"`    // 目标表空间/文件组（支持的目标库才生效）
+
+	// 增量同步（水位线轮询方案，当前仅 PG 系 → PG 系生效）。
+	// 首次运行水位线为空即全量基线（UPSERT 幂等），后续只搬增量；分区表
+	// 以父表为读写对象（SELECT/INSERT 父表自动路由分区，无需感知子分区）。
+	SyncMode         string            `json:"syncMode,omitempty"`         // "increment"=增量同步；空=一次性全量迁移（默认）
+	IncrementColumns map[string]string `json:"incrementColumns,omitempty"` // 按表指定增量标识列（源表名→列名）；未指定的自动探测
+	SyncIntervalSec  int               `json:"syncIntervalSec,omitempty"`  // >0 时按该间隔（秒）持续轮询；0=执行一轮后结束
 }
 
 // SchemaRule 正则形式的 Schema 映射规则

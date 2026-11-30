@@ -95,6 +95,33 @@ type PhysicalRowIDReader interface {
 	ReadDataByPhysicalRowID(ctx context.Context, tableName string, lastRowID any, limit int) ([]Row, error)
 }
 
+// IncrementalReader 可选能力：水位线增量读取（PG 系实现）。
+//
+// 按增量列的半开区间 (lower, upper] 读取数据，配合 UpsertWriter 实现
+// 幂等增量同步：lower 为上一轮水位线（nil 表示从头开始的全量基线），
+// upper 为本轮开始时源表增量列的最大值（轮内新写入的数据留给下一轮）。
+// tieColumns 为防边界丢行的次级排序列（通常为主键列去掉增量列后的剩余列，
+// 复合主键/分区表主键均适用），配合行值比较构成全序游标；空表示无可用
+// tie 列（此时按增量列单列游标，大批量相同增量值时可能跳过边界行）。
+type IncrementalReader interface {
+	// ReadDataIncremental 按增量区间分页读取。
+	// lowerIncr/lowerTie 组成复合游标（lowerTie 与 tieColumns 一一对应）。
+	ReadDataIncremental(ctx context.Context, tableName, incrColumn string, tieColumns []string,
+		lowerIncr any, lowerTie []any, upperIncr any, limit int) ([]Row, error)
+	// MaxColumnValue 返回表某列的当前最大值（无行时返回 nil, nil）
+	MaxColumnValue(ctx context.Context, tableName, column string) (any, error)
+}
+
+// UpsertWriter 可选能力：UPSERT 批量写入（PG 系 ON CONFLICT 实现）。
+//
+// pkColumns 非空时按主键做 ON CONFLICT DO UPDATE（幂等，可重放）；
+// 为空（无主键表）时退化为 ON CONFLICT DO NOTHING（跳过重复键，
+// 行为近似幂等；无约束冲突时仍会插入重复行，属已知限制）。
+type UpsertWriter interface {
+	// WriteDataUpsert 按 UPSERT 语义批量写入；columns 不含生成列
+	WriteDataUpsert(ctx context.Context, tableName string, pkColumns, columns []string, rows []Row) error
+}
+
 // AdapterFactory 适配器工厂函数类型
 type AdapterFactory func() DatabaseAdapter
 

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"dbbridge/internal/incremental"
 	"dbbridge/internal/migrationlog"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
@@ -469,6 +470,34 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	// 否则源表含 geometry 等扩展类型列时，目标库建表 DDL 直接失败。
 	if o.config.MigratePlugins {
 		o.migratePlugins(runCtx, report)
+	}
+
+	// 1.6 增量同步模式：水位线轮询方案，与一次性全量迁移完全分流。
+	// 首轮水位线为空即全量基线（UPSERT 幂等），此后每轮只搬增量；
+	// SyncIntervalSec > 0 时持续轮询直至取消。复用已建立的源/目标连接。
+	if o.config.SyncMode == "increment" {
+		syncer := incremental.New(o.sourceAdapter, o.targetAdapter, o.config,
+			o.onProgress, o.onLog)
+		syncReport, err := syncer.Run(runCtx)
+		if syncReport != nil {
+			report.TablesTotal = syncReport.TablesTotal
+			report.TablesSuccess = syncReport.TablesSuccess
+			report.TablesFailed = syncReport.TablesFailed
+			report.TablesCancelled = syncReport.TablesCancelled
+			report.TotalRows = syncReport.TotalRows
+			report.FailedTables = syncReport.FailedTables
+			report.TableDetails = syncReport.TableDetails
+		}
+		if err != nil {
+			report.Error = err.Error()
+			return report, err
+		}
+		if report.TablesFailed > 0 {
+			report.Error = fmt.Sprintf("增量同步完成，%d 张表失败", report.TablesFailed)
+		}
+		report.EndTime = time.Now().Format("2006-01-02 15:04:05")
+		report.Duration = time.Since(o.startTime).Round(time.Millisecond).String()
+		return report, nil
 	}
 
 	// 2. 获取表列表

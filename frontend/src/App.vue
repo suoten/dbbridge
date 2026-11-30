@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import {
   Database,
   Plug,
@@ -30,6 +30,8 @@ import {
   HardDrive,
   Puzzle,
   Layers,
+  RefreshCw,
+  Timer,
 } from '@lucide/vue'
 import ConnectionForm, { type ConnectionConfig } from './components/ConnectionForm.vue'
 import ProgressPanel from './components/ProgressPanel.vue'
@@ -95,6 +97,46 @@ const migrationConfig = ref({
   schemaDefault: '',
   tablespace: '',
   schemaTables: {} as Record<string, string>,
+  // 增量同步（水位线轮询，仅 PG 系 → PG 系生效；''=一次性全量迁移）
+  syncMode: '' as '' | 'increment',
+  syncIntervalSec: 30, // >0 持续轮询间隔（秒）；0=只同步一轮
+  incrementColumns: {} as Record<string, string>, // 按表指定增量列；未指定的自动探测
+})
+
+// PG 系数据库类型（增量同步仅在此组合下可用）
+const PG_FAMILY = ['postgres', 'opengauss', 'kingbase', 'cockroachdb', 'timescaledb', 'aurora']
+const pgFamilyBoth = computed(
+  () => PG_FAMILY.includes(sourceConfig.value.type) && PG_FAMILY.includes(targetConfig.value.type)
+)
+const incrementEnabled = computed(() => pgFamilyBoth.value && migrationConfig.value.syncMode === 'increment')
+
+// 按表增量列覆盖编辑器状态
+const incrTableName = ref('')
+const incrColumnName = ref('')
+
+function addIncrementColumn() {
+  const table = incrTableName.value.trim()
+  const col = incrColumnName.value.trim()
+  if (!table || !col) return
+  migrationConfig.value.incrementColumns[table] = col
+  incrTableName.value = ''
+  incrColumnName.value = ''
+}
+
+function removeIncrementColumn(table: string) {
+  delete migrationConfig.value.incrementColumns[table]
+}
+
+const incrementColumnOverrides = computed(() => Object.entries(migrationConfig.value.incrementColumns))
+
+// 增量模式下不兼容的选项自动关闭（后端会拒绝，这里从交互层防呆）
+watch(incrementEnabled, (on) => {
+  if (on) {
+    migrationConfig.value.dropIfExists = false
+    migrationConfig.value.backupBefore = false
+    migrationConfig.value.autoRollback = false
+    migrationConfig.value.structureOnly = false
+  }
 })
 
 // 按表覆盖编辑器状态
@@ -193,6 +235,16 @@ async function startMigration() {
       ),
       schemaDefault: migrationConfig.value.schemaDefault.trim(),
       tablespace: migrationConfig.value.tablespace.trim(),
+      // 增量同步：仅 PG→PG 且勾选时生效；增量列覆盖过滤空值
+      syncMode: incrementEnabled.value ? 'increment' : undefined,
+      syncIntervalSec: incrementEnabled.value
+        ? (positiveInt(migrationConfig.value.syncIntervalSec) ?? 0)
+        : undefined,
+      incrementColumns: incrementEnabled.value
+        ? Object.fromEntries(
+            Object.entries(migrationConfig.value.incrementColumns).filter(([, c]) => c && c.trim() !== '')
+          )
+        : undefined,
     }
     report.value = await api.StartMigration(req)
   } catch (e: any) {
@@ -538,24 +590,24 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
                 <span>迁移选项</span>
               </div>
               <div class="options-grid">
-                <label class="option-item" :class="{ checked: migrationConfig.dropIfExists }">
-                  <input type="checkbox" v-model="migrationConfig.dropIfExists" />
+                <label class="option-item" :class="{ checked: migrationConfig.dropIfExists, disabled: incrementEnabled }">
+                  <input type="checkbox" v-model="migrationConfig.dropIfExists" :disabled="incrementEnabled" />
                   <div class="option-content">
                     <Trash2 :size="16" class="option-icon" />
                     <div>
                       <span class="option-label">先删后建</span>
-                      <span class="option-hint">目标表存在时先删除</span>
+                      <span class="option-hint">{{ incrementEnabled ? '增量模式下不可用' : '目标表存在时先删除' }}</span>
                     </div>
                   </div>
                 </label>
 
-                <label class="option-item" :class="{ checked: migrationConfig.structureOnly }">
-                  <input type="checkbox" v-model="migrationConfig.structureOnly" />
+                <label class="option-item" :class="{ checked: migrationConfig.structureOnly, disabled: incrementEnabled }">
+                  <input type="checkbox" v-model="migrationConfig.structureOnly" :disabled="incrementEnabled" />
                   <div class="option-content">
                     <FileWarning :size="16" class="option-icon" />
                     <div>
                       <span class="option-label">仅结构</span>
-                      <span class="option-hint">只迁移表结构不迁数据</span>
+                      <span class="option-hint">{{ incrementEnabled ? '增量模式下不可用' : '只迁移表结构不迁数据' }}</span>
                     </div>
                   </div>
                 </label>
@@ -582,19 +634,19 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
                   </div>
                 </label>
 
-                <label class="option-item" :class="{ checked: migrationConfig.backupBefore }">
-                  <input type="checkbox" v-model="migrationConfig.backupBefore" />
+                <label class="option-item" :class="{ checked: migrationConfig.backupBefore, disabled: incrementEnabled }">
+                  <input type="checkbox" v-model="migrationConfig.backupBefore" :disabled="incrementEnabled" />
                   <div class="option-content">
                     <Archive :size="16" class="option-icon" />
                     <div>
                       <span class="option-label">迁移前备份</span>
-                      <span class="option-hint">目标同名表自动重命名</span>
+                      <span class="option-hint">{{ incrementEnabled ? '增量模式下不可用' : '目标同名表自动重命名' }}</span>
                     </div>
                   </div>
                 </label>
 
-                <label class="option-item" :class="{ checked: migrationConfig.autoRollback, disabled: !migrationConfig.backupBefore }">
-                  <input type="checkbox" v-model="migrationConfig.autoRollback" :disabled="!migrationConfig.backupBefore" />
+                <label class="option-item" :class="{ checked: migrationConfig.autoRollback, disabled: !migrationConfig.backupBefore || incrementEnabled }">
+                  <input type="checkbox" v-model="migrationConfig.autoRollback" :disabled="!migrationConfig.backupBefore || incrementEnabled" />
                   <div class="option-content">
                     <RotateCcw :size="16" class="option-icon" />
                     <div>
@@ -680,6 +732,67 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
                     </div>
                   </div>
                 </label>
+              </div>
+
+              <!-- 增量同步（仅 PG 系 → PG 系） -->
+              <div class="schema-override" v-if="pgFamilyBoth">
+                <div class="schema-override-title">
+                  <RefreshCw :size="14" />
+                  <span>增量同步（水位线轮询）</span>
+                </div>
+                <label class="option-item" :class="{ checked: migrationConfig.syncMode === 'increment' }">
+                  <input type="checkbox" :checked="migrationConfig.syncMode === 'increment'"
+                    @change="migrationConfig.syncMode = ($event.target as HTMLInputElement).checked ? 'increment' : ''" />
+                  <div class="option-content">
+                    <RefreshCw :size="16" class="option-icon" />
+                    <div>
+                      <span class="option-label">启用增量同步</span>
+                      <span class="option-hint">按增量列轮询变更，首次运行自动全量基线</span>
+                    </div>
+                  </div>
+                </label>
+
+                <template v-if="incrementEnabled">
+                  <div class="schema-override-editor" style="margin-top: 8px;">
+                    <div class="option-item option-input" style="flex: 1;">
+                      <div class="option-content">
+                        <Timer :size="16" class="option-icon" />
+                        <div>
+                          <span class="option-label">轮询间隔（秒）</span>
+                          <span class="option-hint">0 = 只同步一轮后结束</span>
+                        </div>
+                      </div>
+                      <input class="input batch-input" type="number" min="0" step="1"
+                        v-model.number="migrationConfig.syncIntervalSec" />
+                    </div>
+                  </div>
+                  <p class="option-hint" style="margin: 6px 0 0;">
+                    增量列自动探测：优先 updated_at/modify_time 等时间戳列，其次自增主键；也可按表指定。
+                    源端 DELETE 不会同步。
+                  </p>
+                  <div class="schema-override-editor" style="margin-top: 8px;">
+                    <select class="input schema-override-table" v-model="incrTableName">
+                      <option value="" disabled>选择表（可选）</option>
+                      <option v-for="t in tables" :key="t.name" :value="t.name">{{ t.name }}</option>
+                    </select>
+                    <input
+                      class="input schema-override-schema"
+                      type="text"
+                      v-model="incrColumnName"
+                      placeholder="增量列名"
+                      @keyup.enter="addIncrementColumn"
+                    />
+                    <button class="btn btn-ghost schema-override-add" @click="addIncrementColumn" :disabled="!incrTableName || !incrColumnName.trim()">
+                      添加
+                    </button>
+                  </div>
+                  <div v-if="incrementColumnOverrides.length > 0" class="schema-override-list">
+                    <div v-for="[table, col] in incrementColumnOverrides" :key="table" class="schema-override-item">
+                      <span class="schema-override-mapping">{{ table }} → {{ col }}</span>
+                      <button class="schema-override-remove" @click="removeIncrementColumn(table)" title="移除">×</button>
+                    </div>
+                  </div>
+                </template>
               </div>
 
               <!-- 按表 Schema 覆盖 -->
