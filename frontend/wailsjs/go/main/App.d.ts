@@ -26,6 +26,10 @@ export function GetMigrationHistory():Promise<Array<history.MigrationRecord>>;
 
 export function GetSupportedDatabases():Promise<Array<string>>;
 
+export function GetVersion():Promise<string>;
+
+export function CheckUpdate():Promise<main.UpdateCheckResult>;
+
 export function GetTableSchema(arg1:main.ConnectionRequest,arg2:string):Promise<main.GetTableSchemaResult>;
 
 export function GetTables(arg1:main.ConnectionRequest):Promise<main.GetTablesResult>;

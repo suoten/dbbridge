@@ -42,6 +42,14 @@ export function GetSupportedDatabases() {
   return window['go']['main']['App']['GetSupportedDatabases']();
 }
 
+export function GetVersion() {
+  return window['go']['main']['App']['GetVersion']();
+}
+
+export function CheckUpdate() {
+  return window['go']['main']['App']['CheckUpdate']();
+}
+
 export function GetTableSchema(arg1, arg2) {
   return window['go']['main']['App']['GetTableSchema'](arg1, arg2);
 }

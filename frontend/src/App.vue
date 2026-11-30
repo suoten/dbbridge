@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import {
   Database,
   Plug,
@@ -32,6 +32,8 @@ import {
   Layers,
   RefreshCw,
   Timer,
+  ArrowUpCircle,
+  Download,
 } from '@lucide/vue'
 import ConnectionForm, { type ConnectionConfig } from './components/ConnectionForm.vue'
 import ProgressPanel from './components/ProgressPanel.vue'
@@ -157,6 +159,43 @@ function removeSchemaOverride(table: string) {
 }
 
 const schemaOverrides = computed(() => Object.entries(migrationConfig.value.schemaTables))
+
+// ====================================================================
+// 软件信息与新版本检查
+// ====================================================================
+
+const appVersion = ref('') // 当前版本（构建时 ldflags 注入，dev 模式显示 dev）
+const updateInfo = ref<api.UpdateCheckResult | null>(null)
+const checkingUpdate = ref(false)
+
+const releasePageURL = 'https://github.com/suoten/dbbridge/releases'
+const giteePageURL = 'https://gitee.com/suoten/dbbridge/releases'
+
+// checkUpdate 检查更新：启动时静默调用；手动检查时带 loading 状态。
+// 失败不弹错（网络受限环境很常见），仅在结果里保留 error 供 tooltip 提示。
+async function checkUpdate(manual = false) {
+  if (checkingUpdate.value) return
+  checkingUpdate.value = true
+  try {
+    updateInfo.value = await api.CheckUpdate()
+  } catch (e: any) {
+    if (manual) {
+      updateInfo.value = { hasUpdate: false, currentVersion: appVersion.value, error: e?.message || String(e) }
+    }
+  } finally {
+    checkingUpdate.value = false
+  }
+}
+
+// openDownloadPage 打开下载页：桌面端 window.open 会唤起系统浏览器
+function openDownloadPage(url: string) {
+  window.open(url, '_blank')
+}
+
+onMounted(async () => {
+  appVersion.value = await api.GetVersion()
+  checkUpdate()
+})
 
 const migrating = ref(false)
 const report = ref<any>(null)
@@ -408,6 +447,40 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
         <div class="status-pill" v-if="targetTested">
           <Database :size="12" />
           <span>目标库已连接</span>
+        </div>
+
+        <!-- 软件信息：版本、新版本提示、下载地址 -->
+        <div class="app-info">
+          <div class="app-info-version">
+            <span class="app-info-tag">v{{ appVersion || 'dev' }}</span>
+            <button class="app-info-check" @click="checkUpdate(true)"
+              :title="updateInfo?.error || '检查更新'" :disabled="checkingUpdate">
+              <Loader2 v-if="checkingUpdate" :size="11" class="animate-spin" />
+              <RefreshCw v-else :size="11" />
+              <span>检查更新</span>
+            </button>
+          </div>
+
+          <!-- 新版本提示：点击直达下载页 -->
+          <button v-if="updateInfo?.hasUpdate" class="app-info-update" @click="openDownloadPage(updateInfo.downloadUrl || releasePageURL)"
+            :title="`当前 v${updateInfo.currentVersion}，最新 v${updateInfo.latestVersion}，点击前往下载`">
+            <ArrowUpCircle :size="12" />
+            <span>发现新版本 v{{ updateInfo.latestVersion }}</span>
+            <Download :size="11" />
+          </button>
+          <span v-else-if="updateInfo && !updateInfo.hasUpdate && !updateInfo.error" class="app-info-latest">
+            已是最新版本
+          </span>
+
+          <div class="app-info-links">
+            <a :href="releasePageURL" target="_blank" rel="noopener" title="GitHub Releases 下载">
+              GitHub
+            </a>
+            <span class="app-info-sep">·</span>
+            <a :href="giteePageURL" target="_blank" rel="noopener" title="Gitee Releases 下载（国内更快）">
+              Gitee
+            </a>
+          </div>
         </div>
       </div>
     </aside>
@@ -1042,6 +1115,102 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
   width: fit-content;
 }
 
+/* ====== 侧边栏软件信息区 ====== */
+.app-info {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.app-info-version {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.app-info-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.55);
+  letter-spacing: 0.3px;
+}
+
+.app-info-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  color: rgba(255, 255, 255, 0.45);
+  font-size: 10px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.app-info-check:hover:not(:disabled) {
+  color: rgba(255, 255, 255, 0.8);
+  border-color: rgba(255, 255, 255, 0.25);
+}
+
+.app-info-check:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+/* 新版本提示 pill：醒目的蓝色，点击直达下载页 */
+.app-info-update {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  background: rgba(59, 130, 246, 0.16);
+  color: #60a5fa;
+  border: 1px solid rgba(59, 130, 246, 0.3);
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  width: fit-content;
+}
+
+.app-info-update:hover {
+  background: rgba(59, 130, 246, 0.28);
+  color: #93c5fd;
+}
+
+.app-info-latest {
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.3);
+}
+
+.app-info-links {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+}
+
+.app-info-links a {
+  color: rgba(255, 255, 255, 0.4);
+  text-decoration: none;
+  transition: color 0.15s ease;
+}
+
+.app-info-links a:hover {
+  color: rgba(255, 255, 255, 0.8);
+  text-decoration: underline;
+}
+
+.app-info-sep {
+  color: rgba(255, 255, 255, 0.2);
+}
+
 /* ====== Main Content ====== */
 .main-content {
   flex: 1;
@@ -1529,6 +1698,27 @@ padding: 8px 4px 4px;
   }
 
   .status-pill span {
+    display: none;
+  }
+
+  /* 图标栏模式：软件信息只留版本号，其余隐藏 */
+  .app-info {
+    align-items: center;
+  }
+
+  .app-info-check,
+  .app-info-links,
+  .app-info-latest {
+    display: none;
+  }
+
+  .app-info-update {
+    font-size: 10px;
+    padding: 4px 6px;
+  }
+
+  .app-info-update span:last-of-type,
+  .app-info-update > span:not(:first-child) {
     display: none;
   }
 }

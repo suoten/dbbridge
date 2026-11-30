@@ -192,6 +192,39 @@ export async function GetSupportedDatabases(): Promise<string[]> {
 }
 
 // ====================================================================
+// 软件信息与更新检查
+// ====================================================================
+
+// UpdateCheckResult 更新检查结果（对齐 service.UpdateCheckResult）
+export interface UpdateCheckResult {
+  hasUpdate: boolean
+  latestVersion?: string
+  currentVersion: string
+  downloadUrl?: string
+  source?: string
+  error?: string
+}
+
+// GetVersion 软件版本号（ldflags 注入；Web 端点返回服务端版本）
+export async function GetVersion(): Promise<string> {
+  const app = wailsApp()
+  if (app) return app.GetVersion()
+  try {
+    const data = await getJSON<{ version: string }>('/api/version')
+    return data.version || ''
+  } catch {
+    return ''
+  }
+}
+
+// CheckUpdate 检查更新（Gitee 优先、GitHub 兜底；失败不抛错，Error 字段说明原因）
+export async function CheckUpdate(): Promise<UpdateCheckResult> {
+  const app = wailsApp()
+  if (app) return app.CheckUpdate()
+  return getJSON<UpdateCheckResult>('/api/check-update')
+}
+
+// ====================================================================
 // 迁移
 // ====================================================================
 

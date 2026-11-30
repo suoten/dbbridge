@@ -208,6 +208,19 @@ func (a *App) GetSupportedDatabases() []string {
 	return a.connectionService.GetSupportedDatabases()
 }
 
+// GetVersion 返回软件版本号（构建时由 ldflags 注入；开发模式为 "dev"）。
+// 侧边栏软件信息区展示用；Web 部署模式走 /api/version 端点（webserver.go）。
+func (a *App) GetVersion() string {
+	return Version
+}
+
+// CheckUpdate 检查更新：查询 Gitee/GitHub 最新 Release 并与当前版本比较。
+// 网络失败不报错，错误信息在返回值的 Error 字段中（前端仅展示不阻塞）。
+func (a *App) CheckUpdate() *service.UpdateCheckResult {
+	result := service.CheckUpdate(Version)
+	return &result
+}
+
 // ====================================================================
 // 迁移
 // ====================================================================

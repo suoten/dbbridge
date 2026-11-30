@@ -74,6 +74,7 @@ func Run(port int, assets embed.FS, version string) {
 	// API 路由
 	mux.HandleFunc("/api/health", s.handleHealth)
 	mux.HandleFunc("/api/version", s.handleVersion)
+	mux.HandleFunc("/api/check-update", s.handleCheckUpdate)
 	mux.HandleFunc("/api/databases", s.handleDatabases)
 	mux.HandleFunc("/api/test-connection", s.handleTestConnection)
 	mux.HandleFunc("/api/tables", s.handleTables)
@@ -199,6 +200,15 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"version": s.version})
+}
+
+// handleCheckUpdate 检查更新：以服务端自身版本为基准，查询 Gitee/GitHub 最新 Release。
+// 5 秒超时；检查失败不影响正常使用，错误信息随响应返回由前端展示。
+func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	writeJSON(w, http.StatusOK, service.CheckUpdate(s.version))
 }
 
 func (s *Server) handleDatabases(w http.ResponseWriter, r *http.Request) {

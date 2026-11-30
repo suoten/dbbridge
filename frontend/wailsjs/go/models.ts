@@ -303,14 +303,36 @@ export namespace main {
 	export class SimpleResult {
 	    success: boolean;
 	    error?: string;
-	
+
 	    static createFrom(source: any = {}) {
 	        return new SimpleResult(source);
 	    }
-	
+
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.success = source["success"];
+	        this.error = source["error"];
+	    }
+	}
+	export class UpdateCheckResult {
+	    hasUpdate: boolean;
+	    latestVersion?: string;
+	    currentVersion: string;
+	    downloadUrl?: string;
+	    source?: string;
+	    error?: string;
+
+	    static createFrom(source: any = {}) {
+	        return new UpdateCheckResult(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.hasUpdate = source["hasUpdate"];
+	        this.latestVersion = source["latestVersion"];
+	        this.currentVersion = source["currentVersion"];
+	        this.downloadUrl = source["downloadUrl"];
+	        this.source = source["source"];
 	        this.error = source["error"];
 	    }
 	}
@@ -332,6 +354,9 @@ export namespace main {
 	    schemaDefault?: string;
 	    schemaTables?: Record<string, string>;
 	    tablespace?: string;
+	    syncMode?: string;
+	    incrementColumns?: Record<string, string>;
+	    syncIntervalSec?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new StartMigrationRequest(source);
@@ -356,6 +381,9 @@ export namespace main {
 	        this.schemaDefault = source["schemaDefault"];
 	        this.schemaTables = source["schemaTables"];
 	        this.tablespace = source["tablespace"];
+	        this.syncMode = source["syncMode"];
+	        this.incrementColumns = source["incrementColumns"];
+	        this.syncIntervalSec = source["syncIntervalSec"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
