@@ -10,6 +10,10 @@ export function CheckCompatibility(arg1) {
   return window['go']['main']['App']['CheckCompatibility'](arg1);
 }
 
+export function CheckUpdate() {
+  return window['go']['main']['App']['CheckUpdate']();
+}
+
 export function ConvertSQL(arg1) {
   return window['go']['main']['App']['ConvertSQL'](arg1);
 }
@@ -42,20 +46,16 @@ export function GetSupportedDatabases() {
   return window['go']['main']['App']['GetSupportedDatabases']();
 }
 
-export function GetVersion() {
-  return window['go']['main']['App']['GetVersion']();
-}
-
-export function CheckUpdate() {
-  return window['go']['main']['App']['CheckUpdate']();
-}
-
 export function GetTableSchema(arg1, arg2) {
   return window['go']['main']['App']['GetTableSchema'](arg1, arg2);
 }
 
 export function GetTables(arg1) {
   return window['go']['main']['App']['GetTables'](arg1);
+}
+
+export function GetVersion() {
+  return window['go']['main']['App']['GetVersion']();
 }
 
 export function LintSQL(arg1) {

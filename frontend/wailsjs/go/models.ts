@@ -303,36 +303,14 @@ export namespace main {
 	export class SimpleResult {
 	    success: boolean;
 	    error?: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new SimpleResult(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.success = source["success"];
-	        this.error = source["error"];
-	    }
-	}
-	export class UpdateCheckResult {
-	    hasUpdate: boolean;
-	    latestVersion?: string;
-	    currentVersion: string;
-	    downloadUrl?: string;
-	    source?: string;
-	    error?: string;
-
-	    static createFrom(source: any = {}) {
-	        return new UpdateCheckResult(source);
-	    }
-
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.hasUpdate = source["hasUpdate"];
-	        this.latestVersion = source["latestVersion"];
-	        this.currentVersion = source["currentVersion"];
-	        this.downloadUrl = source["downloadUrl"];
-	        this.source = source["source"];
 	        this.error = source["error"];
 	    }
 	}
@@ -720,6 +698,28 @@ export namespace service {
 	        this.compared = source["compared"];
 	        this.missingRows = source["missingRows"];
 	        this.fieldMismatch = source["fieldMismatch"];
+	        this.error = source["error"];
+	    }
+	}
+	export class UpdateCheckResult {
+	    hasUpdate: boolean;
+	    latestVersion?: string;
+	    currentVersion: string;
+	    downloadUrl?: string;
+	    source?: string;
+	    error?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new UpdateCheckResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.hasUpdate = source["hasUpdate"];
+	        this.latestVersion = source["latestVersion"];
+	        this.currentVersion = source["currentVersion"];
+	        this.downloadUrl = source["downloadUrl"];
+	        this.source = source["source"];
 	        this.error = source["error"];
 	    }
 	}

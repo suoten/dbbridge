@@ -10,6 +10,8 @@ export function CancelMigration():Promise<boolean>;
 
 export function CheckCompatibility(arg1:main.CheckCompatibilityRequest):Promise<service.CompatReport>;
 
+export function CheckUpdate():Promise<service.UpdateCheckResult>;
+
 export function ConvertSQL(arg1:service.ConvertSQLRequest):Promise<service.ConvertSQLResult>;
 
 export function DeleteBackup(arg1:main.RestoreRequest):Promise<main.SimpleResult>;
@@ -26,13 +28,11 @@ export function GetMigrationHistory():Promise<Array<history.MigrationRecord>>;
 
 export function GetSupportedDatabases():Promise<Array<string>>;
 
-export function GetVersion():Promise<string>;
-
-export function CheckUpdate():Promise<main.UpdateCheckResult>;
-
 export function GetTableSchema(arg1:main.ConnectionRequest,arg2:string):Promise<main.GetTableSchemaResult>;
 
 export function GetTables(arg1:main.ConnectionRequest):Promise<main.GetTablesResult>;
+
+export function GetVersion():Promise<string>;
 
 export function LintSQL(arg1:main.LintSQLRequest):Promise<sqllint.Report>;
 

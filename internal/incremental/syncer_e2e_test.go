@@ -260,6 +260,67 @@ func TestIncrementalSyncE2E(t *testing.T) {
 	}
 }
 
+// TestIncrementalSyncByID 自增主键作增量列（用户问"增量列用 id 不行吗"的验证）：
+// 自动探测落到 id（表无时间戳列），INSERT 增量正常；UPDATE 行为符合预期——
+// id 不变所以改过的行不会被同步（这是 id 作增量列的固有边界，非缺陷）。
+func TestIncrementalSyncByID(t *testing.T) {
+	srcDBH, tgtDBH, cleanup := setupIncrPG(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// 无时间戳列的只追加型表：id serial 主键
+	mustExec(t, srcDBH,
+		`CREATE TABLE append_log (id serial PRIMARY KEY, note text)`,
+		`INSERT INTO append_log (note) VALUES ('a1'), ('a2'), ('a3')`)
+
+	source := types.NewAdapter(types.PostgreSQL)
+	target := types.NewAdapter(types.PostgreSQL)
+	if err := source.Connect(ctx, incrConnConfig(srcDB)); err != nil {
+		t.Fatalf("连接源库失败: %v", err)
+	}
+	defer source.Close()
+	if err := target.Connect(ctx, incrConnConfig(tgtDB)); err != nil {
+		t.Fatalf("连接目标库失败: %v", err)
+	}
+	defer target.Close()
+
+	config := types.MigrationConfig{
+		Source: incrConnConfig(srcDB),
+		Target: incrConnConfig(tgtDB),
+		Tables: []string{"append_log"},
+	}
+	syncer := New(source, target, config, nil, func(e types.LogEntry) {
+		t.Logf("[%s]%s %s", e.Level, e.Table, e.Message)
+	})
+
+	// 第 1 轮：基线
+	if _, err := syncer.Run(ctx); err != nil {
+		t.Fatalf("基线同步失败: %v", err)
+	}
+	if got := countRows(t, tgtDBH, `SELECT COUNT(*) FROM append_log`); got != 3 {
+		t.Errorf("目标基线行数 = %d, 期望 3", got)
+	}
+
+	// 第 2 轮：INSERT 2 行新数据 → 应同步
+	mustExec(t, srcDBH, `INSERT INTO append_log (note) VALUES ('a4'), ('a5')`)
+	if _, err := syncer.Run(ctx); err != nil {
+		t.Fatalf("增量同步失败: %v", err)
+	}
+	if got := countRows(t, tgtDBH, `SELECT COUNT(*) FROM append_log`); got != 5 {
+		t.Errorf("目标行数 = %d, 期望 5", got)
+	}
+
+	// 第 3 轮：UPDATE 旧行 → 预期不同步（id 不变），目标端保持旧值
+	mustExec(t, srcDBH, `UPDATE append_log SET note = 'a1-changed' WHERE id = 1`)
+	if _, err := syncer.Run(ctx); err != nil {
+		t.Fatalf("同步失败: %v", err)
+	}
+	var note string
+	if err := tgtDBH.QueryRow(`SELECT note FROM append_log WHERE id = 1`).Scan(&note); err != nil || note != "a1" {
+		t.Errorf("UPDATE 行为目标异常: 目标应为旧值 'a1'，实际 %q (err=%v)", note, err)
+	}
+}
+
 // TestCursorFromWatermark 纯函数单测：水位线文本还原与时间戳回看窗口
 func TestCursorFromWatermark(t *testing.T) {
 	if lower, _ := cursorFromWatermark("", 0); lower != nil {
