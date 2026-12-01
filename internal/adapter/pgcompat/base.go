@@ -1658,11 +1658,13 @@ func (a *Base) ListPlugins(ctx context.Context) ([]types.PluginMeta, error) {
 // CreatePluginDDL 生成创建插件的 DDL。
 // IF NOT EXISTS 保证幂等（目标库已存在时跳过）；不锁定 VERSION，
 // 避免源/目标版本不一致时创建失败，由目标库装好的默认版本兜底。
+// 插件名必须加引号：uuid-ossp 等含连字符的名字不加引号会被 PG
+// 解析为表达式运算符，报 syntax error at or near "-"（实测踩坑）。
 func (a *Base) CreatePluginDDL(plugin types.PluginMeta) (string, error) {
 	if plugin.Name == "" {
 		return "", fmt.Errorf("%s: 插件名为空", a.brand())
 	}
-	return fmt.Sprintf("CREATE EXTENSION IF NOT EXISTS %s;", escapeIdent(plugin.Name)), nil
+	return fmt.Sprintf(`CREATE EXTENSION IF NOT EXISTS "%s";`, escapeIdent(plugin.Name)), nil
 }
 
 // GenerateAddForeignKeyDDL 生成 "ALTER TABLE ... ADD CONSTRAINT ..."（外键延后添加用）
