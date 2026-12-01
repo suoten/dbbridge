@@ -960,28 +960,35 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			batchSize = 200
 		}
 
-		// 主键游标分页：单列主键时使用 keyset（深翻页 O(1)）；
-		// 无主键但有单列非空唯一索引时也用 keyset；都无则回退 OFFSET
-		// 复合主键不能只用第一列做 keyset（重复值会跳行），必须回退
+		// 主键游标分页优先级：单列主键 keyset > 复合主键行值比较 keyset
+		// （PG 系，深翻页 O(1)）> 无主键单列唯一索引 keyset > 物理行ID > OFFSET
+		// 复合主键不能只用第一列做 keyset（重复值会跳行），必须整组做游标；
+		// 回退 OFFSET 的深翻页每批 O(N)，实测 471 万行 LOB 表 3 小时迁不完
 		var pkCol string
-		pkColCount := 0
+		var pkCols []string
 		for _, idx := range schema.Indexes {
 			if idx.IsPrimary {
-				pkColCount = len(idx.Columns)
+				pkCols = idx.Columns
 				break
 			}
 		}
-		if pkColCount <= 1 {
+		if len(pkCols) > 1 {
+			// 复合主键：PG 系适配器支持行值比较游标时优先使用
+			if _, ok := o.sourceAdapter.(types.CompositeKeysetReader); ok {
+				o.log("INFO", tableName, fmt.Sprintf("复合主键（%d列），使用行值比较游标分页", len(pkCols)))
+			} else {
+				pkCols = nil
+				o.log("WARN", tableName, fmt.Sprintf("复合主键（%d列）且源库不支持行值比较游标，回退 OFFSET 分页：大表会越迁越慢", len(pkCols)))
+			}
+		} else {
 			for _, c := range schema.Columns {
 				if c.IsPrimaryKey {
 					pkCol = c.Name
 					break
 				}
 			}
-		} else {
-			o.log("INFO", tableName, fmt.Sprintf("复合主键（%d列），回退非 keyset 分页", pkColCount))
 		}
-		if pkCol == "" {
+		if pkCol == "" && len(pkCols) == 0 {
 			for _, idx := range schema.Indexes {
 				if !idx.IsUnique || len(idx.Columns) != 1 {
 					continue
@@ -999,18 +1006,20 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			}
 		}
 		useKeyset := pkCol != ""
+		useCompositeKeyset := !useKeyset && len(pkCols) > 0
 		// 无主键/唯一索引时，检查适配器是否支持物理行ID游标分页（避免 OFFSET 深翻页 O(N)）
-		usePhysRowID := !useKeyset
+		usePhysRowID := !useKeyset && !useCompositeKeyset
 		if usePhysRowID {
 			if _, ok := o.sourceAdapter.(types.PhysicalRowIDReader); !ok {
 				usePhysRowID = false
 			}
 		}
-		if !useKeyset && !usePhysRowID {
+		if !useKeyset && !useCompositeKeyset && !usePhysRowID {
 			o.log("WARN", tableName, "表无主键/可用唯一索引，回退 OFFSET 分页：源库存在并发写入或执行计划变化时可能漏行/重复行，建议迁完后核对行数")
 		}
 
 		var lastKey any
+		var lastKeys []any
 		var lastPhysRowID any
 		offset := 0
 		for {
@@ -1022,6 +1031,9 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			var err error
 			if useKeyset {
 				rows, err = o.sourceAdapter.ReadDataKeyset(ctx, tableName, pkCol, lastKey, batchSize)
+			} else if useCompositeKeyset {
+				reader := o.sourceAdapter.(types.CompositeKeysetReader)
+				rows, err = reader.ReadDataKeysetComposite(ctx, tableName, pkCols, lastKeys, batchSize)
 			} else if usePhysRowID {
 				physReader := o.sourceAdapter.(types.PhysicalRowIDReader)
 				rows, err = physReader.ReadDataByPhysicalRowID(ctx, tableName, lastPhysRowID, batchSize)
@@ -1063,6 +1075,19 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 					return processed, fmt.Errorf("主键列 %s 存在 NULL 值，无法使用游标分页，请为该列补充 NOT NULL 约束或去除 NULL 数据后重试", pkCol)
 				}
 			}
+			// 复合 keyset 游标：提取本批末行全部主键列的值（主键列 NOT NULL 由约束保证，
+			// 但防御式检查——任何一列为 NULL 行值比较结果为 NULL，游标会停滞死循环）
+			if useCompositeKeyset && len(rows) > 0 {
+				last := rows[len(rows)-1]
+				lastKeys = make([]any, len(pkCols))
+				for i, c := range pkCols {
+					v := last[c]
+					if v == nil {
+						return processed, fmt.Errorf("主键列 %s 存在 NULL 值，无法使用游标分页", c)
+					}
+					lastKeys[i] = v
+				}
+			}
 
 			if err := o.targetAdapter.WriteData(ctx, targetName, columns, rows); err != nil {
 				return processed, fmt.Errorf("写入数据失败 (已处理 %d 行): %w", processed, err)
@@ -1073,7 +1098,7 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			o.reportProgress(ctx, "data", tableName, processed, totalRows)
 
 			// keyset/physRowID 模式靠空批结束；OFFSET 模式可提前结束
-			if !useKeyset && !usePhysRowID && processed >= totalRows {
+			if !useKeyset && !useCompositeKeyset && !usePhysRowID && processed >= totalRows {
 				break
 			}
 		}

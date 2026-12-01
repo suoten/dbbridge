@@ -122,6 +122,19 @@ type UpsertWriter interface {
 	WriteDataUpsert(ctx context.Context, tableName string, pkColumns, columns []string, rows []Row) error
 }
 
+// CompositeKeysetReader 可选能力：复合主键表的行值比较游标分页。
+//
+// 背景：数据迁移的 keyset 分页原只支持单列主键，复合主键表回退 OFFSET
+// 深翻页（每批 O(N) 扫过前面全部行），几百万行的大表越迁越慢，实测
+// 471 万行 LOB 表 3 小时迁不完。PG 系实现本接口后，编排器对复合主键
+// 表改用行值比较 (c1,c2,...) > ($1,$2,...) 游标，深翻页降为 O(1)。
+type CompositeKeysetReader interface {
+	// ReadDataKeysetComposite 按复合主键游标分页读取。
+	// lastKeys 为上一批末行各主键列的值（nil 表示从头开始），
+	// 与 keyColumns 一一对应；返回按 keyColumns 升序的 limit 行。
+	ReadDataKeysetComposite(ctx context.Context, tableName string, keyColumns []string, lastKeys []any, limit int) ([]Row, error)
+}
+
 // AdapterFactory 适配器工厂函数类型
 type AdapterFactory func() DatabaseAdapter
 

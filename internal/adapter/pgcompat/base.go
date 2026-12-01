@@ -1137,6 +1137,43 @@ func (a *Base) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, 
 	return a.scanRows(ctx, query, args, cols)
 }
 
+// ReadDataKeysetComposite 复合主键行值比较游标分页读取。
+// WHERE (c1, c2, ...) > ($1, $2, ...) ORDER BY c1, c2, ... LIMIT n：
+// 行值比较可完整利用复合主键索引（BTREE 前缀序），游标推进 O(1)，
+// 替代复合主键表回退 OFFSET 的深翻页（越批越慢，实测数百万行迁不完）。
+func (a *Base) ReadDataKeysetComposite(ctx context.Context, tableName string, keyColumns []string, lastKeys []any, limit int) ([]types.Row, error) {
+	if len(keyColumns) == 0 {
+		return nil, fmt.Errorf("%s: 复合主键列不能为空", a.brand())
+	}
+	schema, err := a.GetTableSchema(ctx, tableName)
+	if err != nil {
+		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
+	}
+	cols := schemaColumnNames(schema)
+
+	query := fmt.Sprintf(`SELECT * FROM %s`, qualifyTable(tableName))
+	args := []any{}
+	if lastKeys != nil {
+		if len(lastKeys) != len(keyColumns) {
+			return nil, fmt.Errorf("%s: 游标值数量 (%d) 与主键列数 (%d) 不一致", a.brand(), len(lastKeys), len(keyColumns))
+		}
+		left := make([]string, len(keyColumns))
+		right := make([]string, len(keyColumns))
+		for i, c := range keyColumns {
+			left[i] = `"` + escapeIdent(c) + `"`
+			right[i] = fmt.Sprintf("$%d", i+1)
+			args = append(args, lastKeys[i])
+		}
+		query += fmt.Sprintf(` WHERE (%s) > (%s)`, strings.Join(left, ", "), strings.Join(right, ", "))
+	}
+	orderCols := make([]string, len(keyColumns))
+	for i, c := range keyColumns {
+		orderCols[i] = `"` + escapeIdent(c) + `"`
+	}
+	query += fmt.Sprintf(` ORDER BY %s ASC LIMIT %d`, strings.Join(orderCols, ", "), limit)
+	return a.scanRows(ctx, query, args, cols)
+}
+
 // WriteData 批量写入数据（多值 INSERT + 事务保证批次原子性）
 // 使用 VALUES ($1,$2),($3,$4),... 多值 INSERT 替代逐行 ExecContext，
 // 大幅减少网络往返，大表迁移性能提升 5-10 倍。
