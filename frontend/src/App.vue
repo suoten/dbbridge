@@ -334,9 +334,11 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
           :class="{
             active: activeTab === step.id,
             done: currentStepIndex > i && isMigrationFlow,
-            disabled: migrating && activeTab !== step.id,
+            // 迁移中仅锁定连接/选表步骤防误操作；「执行迁移」始终可点——
+            // 用户切到工具页后必须能回到迁移页看进度（否则只能刷新页面）
+            disabled: migrating && activeTab !== step.id && step.id !== 'migrate',
           }"
-          @click="!migrating || activeTab === step.id ? (activeTab = step.id) : null"
+          @click="!migrating || activeTab === step.id || step.id === 'migrate' ? (activeTab = step.id) : null"
         >
           <div class="nav-indicator" v-if="activeTab === step.id"></div>
           <div class="nav-icon-wrapper">
