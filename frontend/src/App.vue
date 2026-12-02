@@ -34,6 +34,7 @@ import {
   Timer,
   ArrowUpCircle,
   Download,
+  Briefcase,
 } from '@lucide/vue'
 import ConnectionForm, { type ConnectionConfig } from './components/ConnectionForm.vue'
 import ProgressPanel from './components/ProgressPanel.vue'
@@ -44,9 +45,10 @@ import SqlTools from './components/SqlTools.vue'
 import DataValidator from './components/DataValidator.vue'
 import MigrationGuide from './components/MigrationGuide.vue'
 import ConnStrings from './components/ConnStrings.vue'
+import ServicePanel from './components/ServicePanel.vue'
 import * as api from './api'
 
-type Tab = 'source' | 'tables' | 'migrate' | 'backup' | 'sqltools' | 'validate' | 'guide' | 'connstr'
+type Tab = 'source' | 'tables' | 'migrate' | 'backup' | 'sqltools' | 'validate' | 'guide' | 'connstr' | 'service'
 
 const activeTab = ref<Tab>('source')
 
@@ -438,6 +440,22 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
             <span class="nav-desc">生成各语言连接模板</span>
           </div>
         </button>
+
+        <!-- 专业服务（独立菜单，工具免费、复杂场景人工服务） -->
+        <button
+          class="nav-item"
+          :class="{ active: activeTab === 'service' }"
+          @click="activeTab = 'service'"
+        >
+          <div class="nav-indicator" v-if="activeTab === 'service'"></div>
+          <div class="nav-icon-wrapper">
+            <Briefcase :size="18" class="nav-icon" />
+          </div>
+          <div class="nav-content">
+            <span class="nav-label">专业服务</span>
+            <span class="nav-desc">复杂迁移人工实施</span>
+          </div>
+        </button>
       </nav>
 
       <!-- Sidebar Footer -->
@@ -494,6 +512,7 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
         <h1 class="top-title">{{
           activeTab === 'backup' ? '备份与回滚'
           : activeTab === 'sqltools' ? 'SQL 工具'
+          : activeTab === 'service' ? '专业服务'
           : activeTab === 'validate' ? '数据校验'
           : activeTab === 'guide' ? '迁移指南'
           : activeTab === 'connstr' ? '连接串生成'
@@ -560,6 +579,11 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
         <!-- ====== 连接串页面（独立） ====== -->
         <div v-else-if="activeTab === 'connstr'" key="connstr" class="step-content tool-step">
           <ConnStrings :source-config="sourceConfig" />
+        </div>
+
+        <!-- ====== 专业服务页面（独立） ====== -->
+        <div v-else-if="activeTab === 'service'" key="service" class="step-content tool-step">
+          <ServicePanel />
         </div>
 
           <!-- ====== Step 1: 配置连接 ====== -->
