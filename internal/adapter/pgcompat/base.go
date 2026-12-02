@@ -1137,10 +1137,17 @@ func (a *Base) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, 
 	return a.scanRows(ctx, query, args, cols)
 }
 
-// ReadDataKeysetComposite 复合主键行值比较游标分页读取。
-// WHERE (c1, c2, ...) > ($1, $2, ...) ORDER BY c1, c2, ... LIMIT n：
-// 行值比较可完整利用复合主键索引（BTREE 前缀序），游标推进 O(1)，
-// 替代复合主键表回退 OFFSET 的深翻页（越批越慢，实测数百万行迁不完）。
+// ReadDataKeysetComposite 复合主键游标分页读取。
+//
+// 游标条件不用行值比较 (c1,c2) > (x1,x2)——其索引利用因 PG 版本而异
+// （新版可用、旧版退化为全表扫），改用对所有版本都确定走索引的
+// "前缀骨架"等价形式（数学上与字典序行值比较完全等价）：
+//
+//	2 列: c1 >= x1 AND (c1 > x1 OR c2 > x2)
+//	3 列: c1 >= x1 AND (c1 > x1 OR (c2 >= x2 AND (c2 > x2 OR c3 > x3)))
+//
+// 优化器可提取 c1 >= x1 作为索引前缀条件（实测 btree Index Scan），
+// 配合 ORDER BY c1,c2 LIMIT n 游标推进 O(log N)。
 func (a *Base) ReadDataKeysetComposite(ctx context.Context, tableName string, keyColumns []string, lastKeys []any, limit int) ([]types.Row, error) {
 	if len(keyColumns) == 0 {
 		return nil, fmt.Errorf("%s: 复合主键列不能为空", a.brand())
@@ -1157,14 +1164,9 @@ func (a *Base) ReadDataKeysetComposite(ctx context.Context, tableName string, ke
 		if len(lastKeys) != len(keyColumns) {
 			return nil, fmt.Errorf("%s: 游标值数量 (%d) 与主键列数 (%d) 不一致", a.brand(), len(lastKeys), len(keyColumns))
 		}
-		left := make([]string, len(keyColumns))
-		right := make([]string, len(keyColumns))
-		for i, c := range keyColumns {
-			left[i] = `"` + escapeIdent(c) + `"`
-			right[i] = fmt.Sprintf("$%d", i+1)
-			args = append(args, lastKeys[i])
-		}
-		query += fmt.Sprintf(` WHERE (%s) > (%s)`, strings.Join(left, ", "), strings.Join(right, ", "))
+		cond, cargs := buildCompositeKeysetCond(keyColumns, lastKeys)
+		query += ` WHERE ` + cond
+		args = append(args, cargs...)
 	}
 	orderCols := make([]string, len(keyColumns))
 	for i, c := range keyColumns {
@@ -1172,6 +1174,33 @@ func (a *Base) ReadDataKeysetComposite(ctx context.Context, tableName string, ke
 	}
 	query += fmt.Sprintf(` ORDER BY %s ASC LIMIT %d`, strings.Join(orderCols, ", "), limit)
 	return a.scanRows(ctx, query, args, cols)
+}
+
+// buildCompositeKeysetCond 构建复合主键字典序游标的"前缀骨架"等价条件。
+// 参数占位符从 $1 起顺序分配，返回条件 SQL 与对应参数。
+//
+// 递归定义（N 列，x 为游标值）：
+//
+//	cond(i) = "ci >= xi" AND ("ci > xi" OR cond(i+1))，末层 cond(N) = "cn > xn"
+//	整列条件 = cond(1)
+func buildCompositeKeysetCond(keyColumns []string, lastKeys []any) (string, []any) {
+	var args []any
+
+	// 从末列向前组装：inner = "cn > xn"
+	// 每向前一列：inner = "ci >= xi" AND ("ci > xi" OR inner)
+	var inner string
+	for i := len(keyColumns) - 1; i >= 0; i-- {
+		col := `"` + escapeIdent(keyColumns[i]) + `"`
+		args = append(args, lastKeys[i])
+		gt := fmt.Sprintf(`%s > $%d`, col, len(args))
+		ge := fmt.Sprintf(`%s >= $%d`, col, len(args))
+		if inner == "" {
+			inner = gt // 末列：cn > xn
+		} else {
+			inner = fmt.Sprintf(`%s AND (%s OR (%s))`, ge, gt, inner)
+		}
+	}
+	return inner, args
 }
 
 // WriteData 批量写入数据。
