@@ -1527,6 +1527,221 @@ func (a *Base) WriteDataUpsert(ctx context.Context, tableName string, pkColumns,
 	return nil
 }
 
+// chunkHashSelectCols 构造指纹查询的列片段：主键列 + 整行指纹。
+// 行指纹 = md5(row_to_json(t)::text)：服务端计算，网络只传指纹不传行数据；
+// JSON 键序随列定义顺序稳定，NULL → null，源/目标同大版本 PG 输出一致。
+func chunkHashSelectCols(keyColumns []string) string {
+	pkList := make([]string, len(keyColumns))
+	for i, c := range keyColumns {
+		pkList[i] = `"` + escapeIdent(c) + `"`
+	}
+	return strings.Join(pkList, ", ") + `, md5(row_to_json(t)::text) AS "_row_hash"`
+}
+
+// ReadChunkHashes 按主键游标读取一批行的主键值与整行指纹（块 hash 校验用）
+func (a *Base) ReadChunkHashes(ctx context.Context, tableName string, keyColumns []string, lastKeys []any, limit int) ([]types.ChunkRow, error) {
+	query := fmt.Sprintf(`SELECT %s FROM %s t`, chunkHashSelectCols(keyColumns), qualifyTable(tableName))
+	args := []any{}
+	if lastKeys != nil {
+		if len(lastKeys) != len(keyColumns) {
+			return nil, fmt.Errorf("%s: 游标值数量 (%d) 与主键列数 (%d) 不一致", a.brand(), len(lastKeys), len(keyColumns))
+		}
+		cond, cargs := buildCompositeKeysetCond(keyColumns, lastKeys)
+		query += ` WHERE ` + cond
+		args = append(args, cargs...)
+	}
+	orderCols := make([]string, len(keyColumns))
+	for i, c := range keyColumns {
+		orderCols[i] = `"` + escapeIdent(c) + `"`
+	}
+	query += fmt.Sprintf(` ORDER BY %s ASC LIMIT %d`, strings.Join(orderCols, ", "), limit)
+
+	rows, err := a.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%s: 读取行指纹失败: %w", a.brand(), err)
+	}
+	defer rows.Close()
+
+	var out []types.ChunkRow
+	for rows.Next() {
+		vals := make([]any, len(keyColumns)+1)
+		scanPtrs := make([]any, len(keyColumns)+1)
+		for i := range vals {
+			vals[i] = new(any)
+			scanPtrs[i] = vals[i]
+		}
+		if err := rows.Scan(scanPtrs...); err != nil {
+			return nil, fmt.Errorf("%s: 读取行指纹扫描失败: %w", a.brand(), err)
+		}
+		keys := make([]any, len(keyColumns))
+		for i := 0; i < len(keyColumns); i++ {
+			keys[i] = derefScalar(vals[i])
+		}
+		hash := derefScalar(vals[len(keyColumns)])
+		out = append(out, types.ChunkRow{Keys: keys, Hash: toStringVal(hash)})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: 遍历行指纹失败: %w", a.brand(), err)
+	}
+	return out, nil
+}
+
+// ReadChunkHashesByKeys 按主键集合点查行指纹（目标端比对用）
+func (a *Base) ReadChunkHashesByKeys(ctx context.Context, tableName string, keyColumns []string, keys [][]any) ([]types.ChunkRow, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if len(keyColumns) == 1 {
+		// 单列主键：普通 IN 列表
+		ph := make([]string, len(keys))
+		args := make([]any, len(keys))
+		for i, k := range keys {
+			ph[i] = fmt.Sprintf("$%d", i+1)
+			args[i] = k[0]
+		}
+		query := fmt.Sprintf(`SELECT %s FROM %s t WHERE %s IN (%s)`,
+			chunkHashSelectCols(keyColumns), qualifyTable(tableName),
+			`"`+escapeIdent(keyColumns[0])+`"`, strings.Join(ph, ", "))
+		return a.scanChunkRows(ctx, query, args, keyColumns)
+	}
+	// 复合主键：行值 IN 列表 (a,b) IN (($1,$2),($3,$4),...)
+	valueParts := make([]string, len(keys))
+	args := make([]any, 0, len(keys)*len(keyColumns))
+	argIdx := 1
+	for i, k := range keys {
+		if len(k) != len(keyColumns) {
+			return nil, fmt.Errorf("%s: 主键值数量 (%d) 与主键列数 (%d) 不一致", a.brand(), len(k), len(keyColumns))
+		}
+		tuple := make([]string, len(keyColumns))
+		for j, v := range k {
+			tuple[j] = fmt.Sprintf("$%d", argIdx)
+			args = append(args, v)
+			argIdx++
+		}
+		valueParts[i] = "(" + strings.Join(tuple, ",") + ")"
+	}
+	pkTuple := make([]string, len(keyColumns))
+	for i, c := range keyColumns {
+		pkTuple[i] = `"` + escapeIdent(c) + `"`
+	}
+	query := fmt.Sprintf(`SELECT %s FROM %s t WHERE (%s) IN (%s)`,
+		chunkHashSelectCols(keyColumns), qualifyTable(tableName),
+		strings.Join(pkTuple, ","), strings.Join(valueParts, ","))
+	return a.scanChunkRows(ctx, query, args, keyColumns)
+}
+
+// ReadRowsByKeys 按主键集合读取完整行数据（差异行回读修复用）
+func (a *Base) ReadRowsByKeys(ctx context.Context, tableName string, keyColumns []string, keys [][]any) ([]types.Row, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	// 分批构造（防参数过多），逐批 UNION 不必要——直接多次查询合并结果
+	var out []types.Row
+	const keysPerQuery = 500
+	for start := 0; start < len(keys); start += keysPerQuery {
+		end := start + keysPerQuery
+		if end > len(keys) {
+			end = len(keys)
+		}
+		batch := keys[start:end]
+
+		var query string
+		var args []any
+		if len(keyColumns) == 1 {
+			ph := make([]string, len(batch))
+			args = make([]any, len(batch))
+			for i, k := range batch {
+				ph[i] = fmt.Sprintf("$%d", i+1)
+				args[i] = k[0]
+			}
+			query = fmt.Sprintf(`SELECT * FROM %s WHERE %s IN (%s)`,
+				qualifyTable(tableName), `"`+escapeIdent(keyColumns[0])+`"`, strings.Join(ph, ","))
+		} else {
+			valueParts := make([]string, len(batch))
+			args = make([]any, 0, len(batch)*len(keyColumns))
+			argIdx := 1
+			for i, k := range batch {
+				tuple := make([]string, len(keyColumns))
+				for j, v := range k {
+					tuple[j] = fmt.Sprintf("$%d", argIdx)
+					args = append(args, v)
+					argIdx++
+				}
+				valueParts[i] = "(" + strings.Join(tuple, ",") + ")"
+			}
+			pkTuple := make([]string, len(keyColumns))
+			for i, c := range keyColumns {
+				pkTuple[i] = `"` + escapeIdent(c) + `"`
+			}
+			query = fmt.Sprintf(`SELECT * FROM %s WHERE (%s) IN (%s)`,
+				qualifyTable(tableName), strings.Join(pkTuple, ","), strings.Join(valueParts, ","))
+		}
+
+		schema, err := a.GetTableSchema(ctx, tableName)
+		if err != nil {
+			return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
+		}
+		cols := schemaColumnNames(schema)
+		batchRows, err := a.scanRows(ctx, query, args, cols)
+		if err != nil {
+			return nil, fmt.Errorf("%s: 按主键回读行数据失败: %w", a.brand(), err)
+		}
+		out = append(out, batchRows...)
+	}
+	return out, nil
+}
+
+// scanChunkRows 执行指纹查询并组装 ChunkRow
+func (a *Base) scanChunkRows(ctx context.Context, query string, args []any, keyColumns []string) ([]types.ChunkRow, error) {
+	rows, err := a.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%s: 点查行指纹失败: %w", a.brand(), err)
+	}
+	defer rows.Close()
+
+	var out []types.ChunkRow
+	for rows.Next() {
+		vals := make([]any, len(keyColumns)+1)
+		scanPtrs := make([]any, len(keyColumns)+1)
+		for i := range vals {
+			vals[i] = new(any)
+			scanPtrs[i] = vals[i]
+		}
+		if err := rows.Scan(scanPtrs...); err != nil {
+			return nil, fmt.Errorf("%s: 点查行指纹扫描失败: %w", a.brand(), err)
+		}
+		keys := make([]any, len(keyColumns))
+		for i := 0; i < len(keyColumns); i++ {
+			keys[i] = derefScalar(vals[i])
+		}
+		hash := derefScalar(vals[len(keyColumns)])
+		out = append(out, types.ChunkRow{Keys: keys, Hash: toStringVal(hash)})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: 遍历点查结果失败: %w", a.brand(), err)
+	}
+	return out, nil
+}
+
+// derefScalar 取 *any 指向的值（[]byte 转 string 便于比较与键拼接）
+func derefScalar(p any) any {
+	if bp, ok := p.(*any); ok {
+		return derefScalar(*bp)
+	}
+	if b, ok := p.([]byte); ok {
+		return string(b)
+	}
+	return p
+}
+
+// toStringVal 值转字符串（指纹统一文本形态）
+func toStringVal(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprintf("%v", v)
+}
+
 // QueryWatermark 读取增量同步水位线（增量同步器使用）
 func (a *Base) QueryWatermark(ctx context.Context, tableName string) (string, error) {
 	var wm sql.NullString

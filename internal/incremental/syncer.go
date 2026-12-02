@@ -202,7 +202,8 @@ func (s *Syncer) syncRound(ctx context.Context, reader types.IncrementalReader,
 				}
 			if err != nil {
 				if errors.Is(err, errNoIncrementColumn) {
-					// 能力边界：无可用增量列的表跳过（WARN 而非 ERROR，不计入失败）
+					// 能力边界：无可用增量列的表——有主键时已降级块 hash（syncTable 内），
+					// 走到这里的只剩"无主键且不支持块修复"的表：WARN 跳过，不计入失败
 					s.log("WARN", tableName, err.Error()+"；该表已跳过增量同步")
 					tr.Status = "skipped"
 					tr.Error = err.Error()
@@ -273,6 +274,20 @@ func (s *Syncer) syncTable(ctx context.Context, reader types.IncrementalReader,
 	// 增量列：显式配置优先，否则自动探测
 	incrCol, incrKind, err := s.pickIncrementColumn(tableName, schema)
 	if err != nil {
+		// 无可用增量列 ≠ 直接跳过：有主键的表降级为"块 hash 校验修复"
+		// （无增量列的次优解——每轮全表扫描行指纹，能发现 UPDATE，代价高于水位线）；
+		// 无主键的表 UPSERT/精确定位无从谈起，仍跳过并建议加主键
+		if errors.Is(err, errNoIncrementColumn) {
+			pkCols := primaryKeys(schema)
+			hashReader, okHash := s.source.(types.ChunkHashReader)
+			tgtHashReader, okTgtHash := s.target.(types.ChunkHashReader)
+			if len(pkCols) > 0 && okHash && okTgtHash {
+				return s.chunkHashSyncTable(ctx, hashReader, tgtHashReader, upserter, tableName)
+			}
+			if len(pkCols) == 0 {
+				return 0, fmt.Errorf("%w: 表 %s 无增量列且无主键，无法修复（建议为表添加主键后重试）", errNoIncrementColumn, tableName)
+			}
+		}
 		return 0, err
 	}
 	s.log("INFO", tableName, fmt.Sprintf("增量标识列: %s (%s)", incrCol, incrKindLabel(incrKind)))

@@ -135,6 +135,36 @@ type CompositeKeysetReader interface {
 	ReadDataKeysetComposite(ctx context.Context, tableName string, keyColumns []string, lastKeys []any, limit int) ([]Row, error)
 }
 
+// ChunkHashReader 可选能力：无增量列表的"块 hash 校验修复"同步（PG 系实现）。
+//
+// 背景：水位线增量依赖时间戳列/自增主键，两者皆无的表无法增量。
+// 块 hash 方案：按主键游标分块，服务端计算每行整行指纹（md5(row_to_json)，
+// 只传指纹不传行数据），源/目标按主键点查比对——指纹不同或缺行的块内
+// 行数重搬（UPSERT 幂等）。能发现 UPDATE；DELETE 与水位线方案同为已知
+// 边界（目标端多余行不删除，仅计数提示）。
+//
+// 适用前提：表有主键（复合主键亦可，整组作为游标与点查键）；
+// 源/目标为同大版本 PG（row_to_json 输出格式跨大版本可能变化）。
+type ChunkHashReader interface {
+	// ReadChunkHashes 按主键游标读取一批行的主键值与整行指纹。
+	// lastKeys 为上一批末行主键值（nil 表示从头开始），与 keyColumns 一一对应；
+	// 返回按 keyColumns 升序的 limit 行，每行 Keys 与 keyColumns 顺序对应。
+	ReadChunkHashes(ctx context.Context, tableName string, keyColumns []string, lastKeys []any, limit int) ([]ChunkRow, error)
+
+	// ReadChunkHashesByKeys 按主键集合点查行指纹（目标端比对用）。
+	// 返回行数可能少于 keys（目标端缺行），顺序不保证。
+	ReadChunkHashesByKeys(ctx context.Context, tableName string, keyColumns []string, keys [][]any) ([]ChunkRow, error)
+
+	// ReadRowsByKeys 按主键集合读取完整行数据（差异行回读修复用）。
+	ReadRowsByKeys(ctx context.Context, tableName string, keyColumns []string, keys [][]any) ([]Row, error)
+}
+
+// ChunkRow 单行指纹：主键值与整行哈希。
+type ChunkRow struct {
+	Keys []any  `json:"keys"` // 主键值（与 keyColumns 顺序对应）
+	Hash string `json:"hash"` // 整行指纹（服务端计算）
+}
+
 // AdapterFactory 适配器工厂函数类型
 type AdapterFactory func() DatabaseAdapter
 
