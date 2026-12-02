@@ -89,6 +89,7 @@ const migrationConfig = ref({
   structureOnly: false,
   dataOnly: false,
   batchSize: 5000,
+  lobBatchSize: 200, // 大字段(LOB)表批量：检测到 LOB 列时生效（默认 200，COPY 流式写入可调大）
   concurrency: 4, // 并发表数：同时迁移几张表（后端上限 8）
   dropIfExists: true,
   ignoreErrors: false,
@@ -269,6 +270,7 @@ async function startMigration() {
       // 数值参数：输入框清空或填了非法值时不传，由后端取默认值（批量 5000、并发 4）。
       // v-model.number 在输入框清空时得到空串，原样传出去会让后端 JSON 解析整数失败
       batchSize: positiveInt(migrationConfig.value.batchSize),
+      lobBatchSize: positiveInt(migrationConfig.value.lobBatchSize),
       concurrency: positiveInt(migrationConfig.value.concurrency),
       // 过滤空值，避免向后端传递无效覆盖项
       schemaTables: Object.fromEntries(
@@ -786,6 +788,17 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
                     </div>
                   </div>
                   <input class="input batch-input" type="number" min="1" step="1" v-model.number="migrationConfig.batchSize" />
+                </div>
+
+                <div class="option-item option-input">
+                  <div class="option-content">
+                    <FileWarning :size="16" class="option-icon" />
+                    <div>
+                      <span class="option-label">大字段批量</span>
+                      <span class="option-hint">含 TEXT/BLOB 列的表生效</span>
+                    </div>
+                  </div>
+                  <input class="input batch-input" type="number" min="1" step="1" v-model.number="migrationConfig.lobBatchSize" />
                 </div>
 
                 <div class="option-item option-input">

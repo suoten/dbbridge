@@ -967,7 +967,12 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 
 		// 大字段自适应：表含 BLOB/TEXT/JSON/CLOB 列时减小批量，避免 OOM。
 		// 每行可能携带数 MB 的 LOB 数据，5000 行 × 1MB = 5GB 会触发 OOM。
-		// 降至 200 行：200 × 1MB ≈ 200MB，可控。
+		// 默认降至 200 行；COPY 流式写入（v2.1.5 起）整批一次传输、
+		// 内存占用低于参数化 INSERT，可通过 LobBatchSize 配置调大提速。
+		lobLimit := 200
+		if o.config.LobBatchSize > 0 {
+			lobLimit = o.config.LobBatchSize
+		}
 		hasLOB := false
 		for _, c := range schema.Columns {
 			switch typeconv.Normalize(c.BaseType) {
@@ -982,9 +987,9 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 				break
 			}
 		}
-		if hasLOB && batchSize > 200 {
-			o.log("INFO", tableName, fmt.Sprintf("检测到大字段列(LOB)，批量大小 %d → 200 以控制内存", batchSize))
-			batchSize = 200
+		if hasLOB && batchSize > lobLimit {
+			o.log("INFO", tableName, fmt.Sprintf("检测到大字段列(LOB)，批量大小 %d → %d 以控制内存（可在迁移选项中调整）", batchSize, lobLimit))
+			batchSize = lobLimit
 		}
 
 		// 主键游标分页优先级：单列主键 keyset > 复合主键行值比较 keyset
