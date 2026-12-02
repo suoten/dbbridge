@@ -1174,22 +1174,28 @@ func (a *Base) ReadDataKeysetComposite(ctx context.Context, tableName string, ke
 	return a.scanRows(ctx, query, args, cols)
 }
 
-// WriteData 批量写入数据（多值 INSERT + 事务保证批次原子性）
-// 使用 VALUES ($1,$2),($3,$4),... 多值 INSERT 替代逐行 ExecContext，
-// 大幅减少网络往返，大表迁移性能提升 5-10 倍。
+// WriteData 批量写入数据。
+// 默认走 COPY FROM STDIN（PG 原生批量导入协议，比多值 INSERT 快 3-5 倍，
+// 大字段/大表收益显著——实测 471 万行 LOB 表是迁移瓶颈）；
+// 批内含二进制值（[]byte/bytea）时回退多值 INSERT：COPY 文本协议下
+// bytea 编码有踩坑风险，二进制列交给参数化 INSERT 保真。
 func (a *Base) WriteData(ctx context.Context, tableName string, columns []string, rows []types.Row) error {
 	if len(rows) == 0 {
 		return nil
 	}
 
-	// 预处理 time.Time 值，统一格式化为标准 datetime
+	// 预处理 time.Time 值，统一格式化为标准 datetime；同时探测二进制值
+	hasBinary := false
 	processedRows := make([][]any, len(rows))
 	for i, row := range rows {
 		values := make([]any, len(columns))
 		for j, col := range columns {
 			if val, ok := row[col]; ok {
-				if t, isTime := val.(time.Time); isTime {
-					val = t.Format("2006-01-02 15:04:05.999999")
+				switch v := val.(type) {
+				case time.Time:
+					val = v.Format("2006-01-02 15:04:05.999999")
+				case []byte:
+					hasBinary = true // bytea 值：本批回退 INSERT 路径
 				}
 				values[j] = val
 			} else {
@@ -1199,6 +1205,60 @@ func (a *Base) WriteData(ctx context.Context, tableName string, columns []string
 		processedRows[i] = values
 	}
 
+	if !hasBinary {
+		return a.writeDataCopy(ctx, tableName, columns, processedRows)
+	}
+	return a.writeDataMultiRowInsert(ctx, tableName, columns, processedRows)
+}
+
+// writeDataCopy COPY FROM STDIN 批量写入（单事务，整批一次 COPY）。
+// Schema 映射的限定表名通过事务内 SET LOCAL search_path 解析
+// （pq.CopyIn 只接受裸表名，且 SET LOCAL 仅作用于当前事务，无泄漏）。
+func (a *Base) writeDataCopy(ctx context.Context, tableName string, columns []string, rows [][]any) error {
+	schemaName, bareName := types.SplitQualified(tableName)
+
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("%s: 开启事务失败: %w", a.brand(), err)
+	}
+	fail := func(err error) error {
+		tx.Rollback()
+		return fmt.Errorf("%s: COPY 写入失败: %w", a.brand(), err)
+	}
+
+	if schemaName != "" {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`SET LOCAL search_path = %q`, escapeIdent(schemaName))); err != nil {
+			return fail(err)
+		}
+	}
+
+	stmt, err := tx.PrepareContext(ctx, pq.CopyIn(bareName, columns...))
+	if err != nil {
+		return fail(err)
+	}
+	for i, vals := range rows {
+		if _, err := stmt.ExecContext(ctx, vals...); err != nil {
+			return fail(fmt.Errorf("第 %d 行: %w", i+1, err))
+		}
+	}
+	// 空 Exec 触发 flush；stmt.Close 接收服务端 COPY 完成/报错
+	if _, err := stmt.ExecContext(ctx); err != nil {
+		return fail(err)
+	}
+	if err := stmt.Close(); err != nil {
+		return fail(err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%s: 提交事务失败: %w", a.brand(), err)
+	}
+	return nil
+}
+
+// writeDataMultiRowInsert 多值 INSERT 批量写入（二进制列回退路径，历史实现）。
+// 使用 VALUES ($1,$2),($3,$4),... 多值 INSERT 替代逐行 ExecContext，
+// 大幅减少网络往返。
+func (a *Base) writeDataMultiRowInsert(ctx context.Context, tableName string, columns []string, processedRows [][]any) error {
 	colCount := len(columns)
 
 	// PG 参数无硬上限（但建议不超过 65535），每批不超过 500 行
