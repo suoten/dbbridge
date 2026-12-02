@@ -13,6 +13,9 @@ import {
   RotateCcw,
   Loader2,
   Archive,
+  ListOrdered,
+  ChevronDown,
+  ChevronUp,
 } from '@lucide/vue'
 import type { ConnectionConfig } from './ConnectionForm.vue'
 import * as api from '../api'
@@ -20,6 +23,15 @@ import * as api from '../api'
 const emit = defineEmits<{
   'select-target': [config: ConnectionConfig]
 }>()
+
+// TableReport 每表迁移详情（与后端 types.TableReport 对齐）
+interface TableReport {
+  tableName: string
+  rows: number
+  status: string
+  error?: string
+  duration: string
+}
 
 interface MigrationRecord {
   id: number
@@ -37,12 +49,18 @@ interface MigrationRecord {
   tablesFailed: number
   totalRows: number
   status: string
+  tableDetails?: TableReport[]
   backups?: any[]
   createdAt: string
 }
 
 const records = ref<MigrationRecord[]>([])
 const loading = ref(false)
+const expandedId = ref<number | null>(null) // 当前展开表详情的记录 ID
+
+function toggleDetails(id: number) {
+  expandedId.value = expandedId.value === id ? null : id
+}
 
 const statusConfig: Record<string, { label: string; icon: any; color: string; bg: string }> = {
   success: { label: '成功', icon: CheckCircle2, color: 'var(--color-success)', bg: 'var(--color-success-light)' },
@@ -98,6 +116,25 @@ function getDefaultPort(type: string): number {
 
 function formatNumber(n: number): string {
   return n.toLocaleString()
+}
+
+// detailStatus 表级状态样式（复用全局状态色板，补充 cancelled/skipped）
+function detailStatus(s: string) {
+  const map: Record<string, { color: string }> = {
+    success: { color: 'var(--color-success)' },
+    failed: { color: 'var(--color-danger)' },
+    cancelled: { color: 'var(--color-text-tertiary)' },
+    skipped: { color: 'var(--color-text-tertiary)' },
+    rolled_back: { color: 'var(--color-warning)' },
+  }
+  const labelMap: Record<string, string> = {
+    success: '成功',
+    failed: '失败',
+    cancelled: '已取消',
+    skipped: '跳过',
+    rolled_back: '已回滚',
+  }
+  return { color: (map[s] || {}).color || 'var(--color-text-secondary)', label: labelMap[s] || s }
 }
 
 onMounted(() => {
@@ -180,8 +217,48 @@ onMounted(() => {
           </div>
         </div>
 
+        <!-- 表迁移详情展开 -->
+        <div v-if="expandedId === r.id && r.tableDetails && r.tableDetails.length > 0" class="mh-details">
+          <div class="mh-details-head">
+            <span>表迁移详情（{{ r.tableDetails.length }} 张）</span>
+          </div>
+          <div class="mh-details-scroll">
+            <table class="mh-details-table">
+              <thead>
+                <tr>
+                  <th>表名</th>
+                  <th>行数</th>
+                  <th>状态</th>
+                  <th>耗时</th>
+                  <th>错误</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="d in r.tableDetails" :key="d.tableName">
+                  <td class="mh-det-table">{{ d.tableName }}</td>
+                  <td class="mh-det-num">{{ formatNumber(d.rows) }}</td>
+                  <td class="mh-det-status" :style="{ color: detailStatus(d.status).color }">
+                    {{ detailStatus(d.status).label }}
+                  </td>
+                  <td class="mh-det-num">{{ d.duration }}</td>
+                  <td class="mh-det-err" :title="d.error">{{ d.error || '-' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
         <!-- 操作 -->
         <div class="mh-card-actions">
+          <button
+            v-if="r.tableDetails && r.tableDetails.length > 0"
+            class="btn btn-ghost btn-sm"
+            @click="toggleDetails(r.id)"
+          >
+            <ListOrdered :size="13" />
+            表详情
+            <component :is="expandedId === r.id ? ChevronUp : ChevronDown" :size="13" />
+          </button>
           <button
             class="btn btn-secondary btn-sm"
             @click="restoreToTarget(r)"
@@ -349,6 +426,71 @@ onMounted(() => {
 
 .mh-delete {
   color: var(--color-danger);
+}
+
+/* ====== 表迁移详情展开区 ====== */
+.mh-details {
+  border-top: 1px solid var(--color-border-light);
+  background: var(--color-bg);
+}
+
+.mh-details-head {
+  padding: 8px 14px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.mh-details-scroll {
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.mh-details-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.mh-details-table th {
+  text-align: left;
+  padding: 4px 14px;
+  color: var(--color-text-tertiary);
+  font-weight: 600;
+  position: sticky;
+  top: 0;
+  background: var(--color-bg);
+}
+
+.mh-details-table td {
+  padding: 4px 14px;
+  border-top: 1px solid var(--color-border-light);
+  color: var(--color-text-secondary);
+}
+
+.mh-det-table {
+  font-family: var(--font-mono);
+  color: var(--color-text) !important;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mh-det-num {
+  font-family: var(--font-mono);
+}
+
+.mh-det-status {
+  font-weight: 600;
+}
+
+.mh-det-err {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-danger) !important;
 }
 
 .mh-delete:hover {
