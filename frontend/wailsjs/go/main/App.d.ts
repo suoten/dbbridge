@@ -8,8 +8,6 @@ import {types} from '../models';
 
 export function CancelMigration():Promise<boolean>;
 
-export function IsMigrating():Promise<boolean>;
-
 export function CheckCompatibility(arg1:main.CheckCompatibilityRequest):Promise<service.CompatReport>;
 
 export function CheckUpdate():Promise<service.UpdateCheckResult>;
@@ -35,6 +33,8 @@ export function GetTableSchema(arg1:main.ConnectionRequest,arg2:string):Promise<
 export function GetTables(arg1:main.ConnectionRequest):Promise<main.GetTablesResult>;
 
 export function GetVersion():Promise<string>;
+
+export function IsMigrating():Promise<boolean>;
 
 export function LintSQL(arg1:main.LintSQLRequest):Promise<sqllint.Report>;
 

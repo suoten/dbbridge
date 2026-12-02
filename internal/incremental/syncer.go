@@ -20,6 +20,7 @@ package incremental
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -29,6 +30,11 @@ import (
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 )
+
+// errNoIncrementColumn 哨兵错误：表既无 updated_at 类时间戳列也无可用自增主键，
+// 水位线增量无从下手。属能力边界而非运行故障——调用方据此将表标记为
+// skipped（跳过）而非 failed，UI 上以 WARN 级别提示而非红色错误。
+var errNoIncrementColumn = errors.New("no increment column")
 
 // 增量同步状态表：水位线按表持久化在目标库。
 // watermark 存文本形式（时间戳/数值统一），绑定参数时 PG 按列类型隐式转换。
@@ -194,18 +200,23 @@ func (s *Syncer) syncRound(ctx context.Context, reader types.IncrementalReader,
 					Rows:      rows,
 					Duration:  time.Since(start).Round(time.Millisecond).String(),
 				}
-				if err != nil {
-					if ctx.Err() != nil {
-						tr.Status = "cancelled"
-						tr.Error = "同步已取消"
-					} else {
-						s.log("ERROR", tableName, err.Error())
-						tr.Status = "failed"
-						tr.Error = err.Error()
-					}
+			if err != nil {
+				if errors.Is(err, errNoIncrementColumn) {
+					// 能力边界：无可用增量列的表跳过（WARN 而非 ERROR，不计入失败）
+					s.log("WARN", tableName, err.Error()+"；该表已跳过增量同步")
+					tr.Status = "skipped"
+					tr.Error = err.Error()
+				} else if ctx.Err() != nil {
+					tr.Status = "cancelled"
+					tr.Error = "同步已取消"
 				} else {
-					tr.Status = "success"
+					s.log("ERROR", tableName, err.Error())
+					tr.Status = "failed"
+					tr.Error = err.Error()
 				}
+			} else {
+				tr.Status = "success"
+			}
 				mu.Lock()
 				report.TableDetails = append(report.TableDetails, tr)
 				mu.Unlock()
@@ -247,7 +258,6 @@ func (s *Syncer) syncRound(ctx context.Context, reader types.IncrementalReader,
 		}
 	}
 }
-
 // syncTable 同步单张表：探测增量列 → 确保目标表存在 → 搬移增量区间 → 推进水位线。
 // 返回本轮同步的行数。
 func (s *Syncer) syncTable(ctx context.Context, reader types.IncrementalReader,
@@ -488,7 +498,8 @@ func (s *Syncer) pickIncrementColumn(tableName string, schema types.TableSchema)
 		sort.Strings(otherTimes)
 		return otherTimes[0], incrTimestamp, nil
 	}
-	return "", incrUnknown, fmt.Errorf("表 %s 无可用增量标识列（建议含 updated_at 类时间戳列，或用 incrementColumns 显式指定）", tableName)
+	// 无可用增量列是该表的能力边界而非运行故障：调用方据此跳过（skipped）而非失败
+	return "", incrUnknown, fmt.Errorf("%w: 表 %s 无可用增量标识列（建议含 updated_at 类时间戳列，或用 incrementColumns 显式指定）", errNoIncrementColumn, tableName)
 }
 
 // primaryKeys 返回表的主键列名（优先主键索引定义顺序；无主键索引时回退列标记）
