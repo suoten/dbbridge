@@ -440,6 +440,33 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	version, _ := o.targetAdapter.GetVersion(runCtx)
 	o.log("INFO", "", fmt.Sprintf("目标数据库: %s", version))
 
+	// 取消兜底：ctx 取消后流水线靠批间检查退出，若卡在不可中断的长查询/
+	// 大批写入上，"正在取消"会无限等待（实测 471 万行 OFFSET 查询取消无响应）。
+	// 给 5 秒宽限，仍未退出就强断源/目标连接，所有挂起 I/O 立即报错返回；
+	// 此时 runCtx.Err() 非空，强断产生的报错会被归类为"迁移已取消"而非失败。
+	// Run 正常完成时 done 先关闭，goroutine 不做任何事即退出。
+	forceCancelDone := make(chan struct{})
+	defer close(forceCancelDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-forceCancelDone:
+			return
+		}
+		select {
+		case <-forceCancelDone:
+			return
+		case <-time.After(5 * time.Second):
+		}
+		o.log("WARN", "", "取消等待超时，强制断开数据库连接以中止迁移")
+		if o.sourceAdapter != nil {
+			_ = o.sourceAdapter.Close() // database/sql 的 Close 会中断所有挂起查询
+		}
+		if o.targetAdapter != nil {
+			_ = o.targetAdapter.Close()
+		}
+	}()
+
 	// Schema 映射预编译与摘要日志（未配置时无副作用，行为与既往版本一致）
 	o.initSchemaMapping()
 
