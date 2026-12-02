@@ -45,7 +45,7 @@ const cancelling = ref(false)
 let unlistenProgress: (() => void) | null = null
 let unlistenLog: (() => void) | null = null
 
-const isDone = computed(() => progress.value?.phase === 'done')
+const isDone = computed(() => progress.value?.phase === 'done' || progress.value?.phase === 'cancelled')
 const isRunning = computed(() => progress.value && !isDone.value)
 
 // 环形进度 SVG 计算
@@ -131,6 +131,17 @@ async function copyAllLogs() {
 async function cancelMigration() {
   if (cancelling.value) return
   cancelling.value = true
+  // 立即给用户反馈：取消已受理，正在中断当前批次（大表单批可能耗时较长）
+  logs.value.push({
+    time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+    level: 'WARN',
+    table: '',
+    message: '已发送取消请求，正在中断当前批次；已迁移的数据会被保留，稍后可在历史记录中查看结果',
+  })
+  logsScrollToBottom()
+  // 取消受理轮询：迁移真正停止（后端不再 running）时立即切换 UI 到完成态，
+  // 不必等迁移 HTTP 请求返回（中断长查询可能需要数十秒）
+  pollCancelDone()
   try {
     await api.CancelMigration()
   } catch {
@@ -142,12 +153,47 @@ async function cancelMigration() {
   setTimeout(() => { cancelling.value = false }, 3000)
 }
 
+// pollCancelDone 取消受理后轮询迁移状态：停止时插入完成日志并复位按钮
+function pollCancelDone() {
+  const timer = setInterval(async () => {
+    try {
+      const running = await api.GetMigrationRunning()
+      if (!running) {
+        clearInterval(timer)
+        cancelling.value = false
+        logs.value.push({
+          time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+          level: 'INFO',
+          table: '',
+          message: '迁移已取消。可在「历史记录」中查看每张表的实际迁移行数；已迁移数据保留在目标库（下次重跑由先删后建/备份机制接管）',
+        })
+        logsScrollToBottom()
+        if (progress.value) progress.value = { ...progress.value, phase: 'cancelled' }
+      }
+    } catch {
+      // 状态查询失败静默跳过，下个周期重试
+    }
+  }, 2000)
+  // 最长轮询 10 分钟自动停止（防泄漏：极端情况下取消永不完成也停止轮询）
+  setTimeout(() => clearInterval(timer), 10 * 60 * 1000)
+}
+
+// logsScrollBottom 日志区滚动到底部（复用日志推送的滚动逻辑）
+function logsScrollToBottom() {
+  nextTick(() => {
+    if (logContainer.value) {
+      logContainer.value.scrollTop = logContainer.value.scrollHeight
+    }
+  })
+}
+
 const phaseConfig: Record<string, { label: string; color: string; icon: any }> = {
   parsing: { label: '解析中', color: '#f59e0b', icon: Activity },
   structure: { label: '迁移结构', color: '#3b82f6', icon: Database },
   data: { label: '迁移数据', color: '#8b5cf6', icon: Database },
   verifying: { label: '校验中', color: '#06b6d4', icon: CheckCircle2 },
   done: { label: '完成', color: '#10b981', icon: CheckCircle2 },
+  cancelled: { label: '已取消', color: '#64748b', icon: XCircle },
 }
 
 function getPhaseInfo(phase: string) {

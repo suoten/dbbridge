@@ -6,6 +6,10 @@ export function CancelMigration() {
   return window['go']['main']['App']['CancelMigration']();
 }
 
+export function IsMigrating() {
+  return window['go']['main']['App']['IsMigrating']();
+}
+
 export function CheckCompatibility(arg1) {
   return window['go']['main']['App']['CheckCompatibility'](arg1);
 }

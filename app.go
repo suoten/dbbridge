@@ -283,6 +283,11 @@ func (a *App) CancelMigration() bool {
 	return cancelled
 }
 
+// IsMigrating 当前是否有迁移任务在跑（前端取消反馈轮询用）
+func (a *App) IsMigrating() bool {
+	return a.migrationService.IsRunning()
+}
+
 // OpenInFolder 在系统文件管理器中打开并选中指定文件（用于跳转迁移日志文件）。
 // 支持跨平台；打开失败返回 SimpleResult{Success:false, Error:...}。
 func (a *App) OpenInFolder(path string) SimpleResult {

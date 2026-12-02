@@ -8,6 +8,8 @@ import {types} from '../models';
 
 export function CancelMigration():Promise<boolean>;
 
+export function IsMigrating():Promise<boolean>;
+
 export function CheckCompatibility(arg1:main.CheckCompatibilityRequest):Promise<service.CompatReport>;
 
 export function CheckUpdate():Promise<service.UpdateCheckResult>;

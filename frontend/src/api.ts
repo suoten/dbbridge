@@ -243,6 +243,14 @@ export async function CancelMigration(): Promise<boolean> {
   return !!data.cancelled
 }
 
+// GetMigrationRunning 当前是否有迁移任务在跑（取消反馈轮询用）
+export async function GetMigrationRunning(): Promise<boolean> {
+  const app = wailsApp()
+  if (app) return app.IsMigrating()
+  const data = await getJSON<{ running: boolean }>('/api/status')
+  return !!data.running
+}
+
 // ====================================================================
 // 迁移历史（Web 端点为本版新增）
 // ====================================================================

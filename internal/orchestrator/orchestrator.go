@@ -618,6 +618,7 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 					if runCtx.Err() != nil {
 						tReport.Status = "cancelled"
 						tReport.Error = "迁移已取消"
+						tReport.Rows = rows // 已取消的表也要记录实际已迁移行数（此前显示 0 造成误导）
 					} else {
 						o.log("ERROR", t.name, err.Error())
 						tReport.Status = "failed"
