@@ -259,14 +259,13 @@ function logColor(level: string): string {
         </div>
 
         <!-- Stats Grid -->
+        <!-- 当前表横幅：全宽完整显示长表名（雷诺反馈截断不明确） -->
+        <div class="current-table-banner" v-if="progress.currentTable" :title="progress.currentTable">
+          <Activity :size="14" class="banner-icon" />
+          <span class="banner-label">当前表</span>
+          <span class="banner-name">{{ progress.currentTable }}</span>
+        </div>
         <div class="progress-stats-grid">
-          <div class="stat-item">
-            <div class="stat-icon current"><Activity :size="16" /></div>
-            <div class="stat-body">
-              <span class="stat-value stat-value-table" :title="progress.currentTable">{{ progress.currentTable || '—' }}</span>
-              <span class="stat-label">当前表</span>
-            </div>
-          </div>
           <div class="stat-item">
             <div class="stat-icon table"><Database :size="16" /></div>
             <div class="stat-body">
@@ -472,12 +471,37 @@ class="log-entry"
   text-overflow: ellipsis;
 }
 
-/* 当前表名完整显示：允许换行，不再截断（长表名如 device_history_status） */
-.stat-value-table {
-  white-space: normal;
+/* 当前表横幅：全宽完整显示，不截断 */
+.current-table-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  margin-bottom: 12px;
+  background: var(--color-primary-light);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.banner-icon {
+  color: var(--color-primary);
+  flex-shrink: 0;
+}
+
+.banner-label {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  flex-shrink: 0;
+}
+
+.banner-name {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text);
   word-break: break-all;
   line-height: 1.4;
-  max-width: 140px;
 }
 
 .stat-label {
