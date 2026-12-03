@@ -109,7 +109,26 @@ const migrationConfig = ref({
   syncOnce: false, // 同步方式：false=持续同步（推荐，每 30 秒一轮）；true=仅同步一轮后停止
   syncIntervalSec: 30, // 持续同步的轮询间隔（秒）；「仅同步一轮」时后端按 0 处理
   incrementColumns: {} as Record<string, string>, // 按表指定增量列；未指定的自动探测
+  tableFilters: {} as Record<string, string>, // 按表 WHERE 过滤（源表名 → 条件，如 "created_at >= '2025-01-01'"）
 })
+
+// ====== 按表 WHERE 过滤编辑器 ======
+const filterTableName = ref('')
+const filterExpr = ref('')
+const tableFilterList = computed(() => Object.entries(migrationConfig.value.tableFilters))
+function addTableFilter() {
+  const t = filterTableName.value.trim()
+  const f = filterExpr.value.trim()
+  if (!t || !f) return
+  migrationConfig.value.tableFilters = { ...migrationConfig.value.tableFilters, [t]: f }
+  filterTableName.value = ''
+  filterExpr.value = ''
+}
+function removeTableFilter(table: string) {
+  const next = { ...migrationConfig.value.tableFilters }
+  delete next[table]
+  migrationConfig.value.tableFilters = next
+}
 
 // PG 系数据库类型（增量同步仅在此组合下可用）
 const PG_FAMILY = ['postgres', 'opengauss', 'kingbase', 'cockroachdb', 'timescaledb', 'aurora']
@@ -320,6 +339,10 @@ async function startMigration() {
             Object.entries(migrationConfig.value.incrementColumns).filter(([, c]) => c && c.trim() !== '')
           )
         : undefined,
+      // 按表 WHERE 过滤：过滤空值后透传
+      tableFilters: Object.fromEntries(
+        Object.entries(migrationConfig.value.tableFilters).filter(([, f]) => f && f.trim() !== '')
+      ),
     }
     report.value = await api.StartMigration(req)
   } catch (e: any) {
@@ -1002,6 +1025,39 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
                     源端 DELETE 不会同步；首次运行自动完成全量基线。
                   </p>
                 </template>
+              </div>
+
+              <!-- 按表 WHERE 过滤 -->
+              <div class="schema-override">
+                <div class="schema-override-title">
+                  <span>按表过滤条件（WHERE，只迁满足条件的行）</span>
+                </div>
+                <p class="option-hint" style="margin: 0 0 6px;">
+                  例：created_at &gt;= '2025-01-01'——大表只迁活跃数据的常用手段；
+                  结构仍全量迁移；数据校验请使用相同条件比对
+                </p>
+                <div class="schema-override-editor">
+                  <select class="input schema-override-table" v-model="filterTableName">
+                    <option value="" disabled>选择表（可选）</option>
+                    <option v-for="t in tables" :key="t.name" :value="t.name">{{ t.name }}</option>
+                  </select>
+                  <input
+                    class="input schema-override-schema"
+                    type="text"
+                    v-model="filterExpr"
+                    placeholder="WHERE 条件表达式"
+                    @keyup.enter="addTableFilter"
+                  />
+                  <button class="btn btn-ghost schema-override-add" @click="addTableFilter" :disabled="!filterTableName || !filterExpr.trim()">
+                    添加
+                  </button>
+                </div>
+                <div v-if="tableFilterList.length > 0" class="schema-override-list">
+                  <div v-for="[table, expr] in tableFilterList" :key="table" class="schema-override-item">
+                    <span class="schema-override-mapping">{{ table }} → WHERE {{ expr }}</span>
+                    <button class="schema-override-remove" @click="removeTableFilter(table)" title="移除">×</button>
+                  </div>
+                </div>
               </div>
 
               <!-- 按表 Schema 覆盖 -->

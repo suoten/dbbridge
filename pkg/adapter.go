@@ -233,3 +233,11 @@ type PreflightResult struct {
 	Preflight []TablePreflight `json:"preflight,omitempty"`
 	Error     string           `json:"error,omitempty"`
 }
+
+// TableFilterSetter 可选能力：按表设置 WHERE 过滤条件（源端读取时生效）。
+// 用于大表只迁活跃数据（如近一年）的场景——过滤条件为 SQL 表达式，
+// 由具备源库权限的操作者输入；结构迁移不受过滤影响（结构仍全量）。
+// 注意：数据校验需使用相同过滤条件比对，否则行数会不一致。
+type TableFilterSetter interface {
+	SetTableFilters(filters map[string]string)
+}

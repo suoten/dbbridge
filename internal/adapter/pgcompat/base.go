@@ -46,6 +46,7 @@ type Base struct {
 	binaryType string
 	tablespace string // 目标表空间（可选，CREATE TABLE 时追加 TABLESPACE 子句）
 	runSuffix  string // 本次运行唯一后缀（索引命名去重，见 types.RunSuffixAware）
+	filters    map[string]string // 按表 WHERE 过滤（源端读取生效，见 SetTableFilters）
 }
 
 // sqlDriver 按品牌选择底层驱动：
@@ -66,6 +67,28 @@ func (a *Base) sqlDriver() string {
 // 备份表会携带旧索引名存活，重跑迁移需去重）
 func (a *Base) SetRunSuffix(suffix string) {
 	a.runSuffix = suffix
+}
+
+// SetTableFilters 设置按表 WHERE 过滤条件（源端所有数据读取与行数统计生效）。
+// 键为源表名（支持裸名与 schema 限定名）；值为 SQL 条件表达式（由具备
+// 源库权限的操作者输入）。结构迁移不受过滤影响。
+func (a *Base) SetTableFilters(filters map[string]string) {
+	a.filters = filters
+}
+
+// whereFilterFor 返回表的过滤条件（裸名与限定名均匹配）
+func (a *Base) whereFilterFor(tableName string) (string, bool) {
+	if len(a.filters) == 0 {
+		return "", false
+	}
+	if f, ok := a.filters[tableName]; ok && strings.TrimSpace(f) != "" {
+		return f, true
+	}
+	_, bare := types.SplitQualified(tableName)
+	if f, ok := a.filters[bare]; ok && strings.TrimSpace(f) != "" {
+		return f, true
+	}
+	return "", false
 }
 
 // runIndexName 为索引名追加运行后缀（未注入后缀时原样返回）
@@ -561,7 +584,12 @@ ORDER BY kcu.ordinal_position
 // GetRowCount 获取表的行数
 func (a *Base) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	var count int64
-	err := a.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s`, qualifyTable(tableName))).Scan(&count)
+	where, _ := a.whereFilterFor(tableName)
+	whereSQL := ""
+	if where != "" {
+		whereSQL = ` WHERE ` + where
+	}
+	err := a.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s%s`, qualifyTable(tableName), whereSQL)).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("%s: 获取行数失败: %w", a.brand(), err)
 	}
@@ -1136,7 +1164,12 @@ func (a *Base) ReadData(ctx context.Context, tableName string, offset, limit int
 	}
 
 	cols := schemaColumnNames(schema)
-	query := fmt.Sprintf(`SELECT * FROM %s LIMIT %d OFFSET %d`, qualifyTable(tableName), limit, offset)
+	where, _ := a.whereFilterFor(tableName)
+	whereSQL := ""
+	if where != "" {
+		whereSQL = ` WHERE ` + where
+	}
+	query := fmt.Sprintf(`SELECT * FROM %s%s LIMIT %d OFFSET %d`, qualifyTable(tableName), whereSQL, limit, offset)
 	return a.scanRows(ctx, query, nil, cols)
 }
 
@@ -1150,9 +1183,16 @@ func (a *Base) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, 
 	cols := schemaColumnNames(schema)
 	query := fmt.Sprintf(`SELECT * FROM %s`, qualifyTable(tableName))
 	args := []any{}
+	conds := []string{}
 	if lastKey != nil {
 		args = append(args, lastKey)
-		query += fmt.Sprintf(` WHERE "%s" > $1`, escapeIdent(keyColumn))
+		conds = append(conds, fmt.Sprintf(`"%s" > $1`, escapeIdent(keyColumn)))
+	}
+	if where, _ := a.whereFilterFor(tableName); where != "" {
+		conds = append(conds, where)
+	}
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, " AND ")
 	}
 	query += fmt.Sprintf(` ORDER BY "%s" ASC LIMIT %d`, escapeIdent(keyColumn), limit)
 	return a.scanRows(ctx, query, args, cols)
@@ -1181,13 +1221,20 @@ func (a *Base) ReadDataKeysetComposite(ctx context.Context, tableName string, ke
 
 	query := fmt.Sprintf(`SELECT * FROM %s`, qualifyTable(tableName))
 	args := []any{}
+	conds := []string{}
 	if lastKeys != nil {
 		if len(lastKeys) != len(keyColumns) {
 			return nil, fmt.Errorf("%s: 游标值数量 (%d) 与主键列数 (%d) 不一致", a.brand(), len(lastKeys), len(keyColumns))
 		}
 		cond, cargs := buildCompositeKeysetCond(keyColumns, lastKeys)
-		query += ` WHERE ` + cond
+		conds = append(conds, cond)
 		args = append(args, cargs...)
+	}
+	if where, _ := a.whereFilterFor(tableName); where != "" {
+		conds = append(conds, where)
+	}
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, " AND ")
 	}
 	orderCols := make([]string, len(keyColumns))
 	for i, c := range keyColumns {
@@ -1514,6 +1561,10 @@ func (a *Base) ReadDataIncremental(ctx context.Context, tableName, incrColumn st
 		}
 	}
 
+	if where, _ := a.whereFilterFor(tableName); where != "" {
+		cond = `(` + cond + `) AND (` + where + `)`
+	}
+
 	// ORDER BY 增量列 + tie 列（与游标比较项一致才能保证翻页不重不漏）
 	orderCols := append([]string{incrColumn}, tieColumns...)
 	quoted := make([]string, len(orderCols))
@@ -1669,13 +1720,20 @@ func chunkHashSelectCols(keyColumns []string) string {
 func (a *Base) ReadChunkHashes(ctx context.Context, tableName string, keyColumns []string, lastKeys []any, limit int) ([]types.ChunkRow, error) {
 	query := fmt.Sprintf(`SELECT %s FROM %s t`, chunkHashSelectCols(keyColumns), qualifyTable(tableName))
 	args := []any{}
+	conds := []string{}
 	if lastKeys != nil {
 		if len(lastKeys) != len(keyColumns) {
 			return nil, fmt.Errorf("%s: 游标值数量 (%d) 与主键列数 (%d) 不一致", a.brand(), len(lastKeys), len(keyColumns))
 		}
 		cond, cargs := buildCompositeKeysetCond(keyColumns, lastKeys)
-		query += ` WHERE ` + cond
+		conds = append(conds, cond)
 		args = append(args, cargs...)
+	}
+	if where, _ := a.whereFilterFor(tableName); where != "" {
+		conds = append(conds, where)
+	}
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, " AND ")
 	}
 	orderCols := make([]string, len(keyColumns))
 	for i, c := range keyColumns {
@@ -1950,6 +2008,9 @@ func (a *Base) ReadDataSegment(ctx context.Context, tableName string, keyColumns
 		cond, cargs := buildCompositeLECond(keyColumns, endKeys, len(args))
 		conds = append(conds, cond)
 		args = append(args, cargs...)
+	}
+	if where, _ := a.whereFilterFor(tableName); where != "" {
+		conds = append(conds, where)
 	}
 	if len(conds) > 0 {
 		query += ` WHERE ` + strings.Join(conds, " AND ")

@@ -33,8 +33,9 @@ func NewSQLService() *SQLService {
 type ValidateRequest struct {
 	Source     types.ConnectionConfig `json:"source"`
 	Target     types.ConnectionConfig `json:"target"`
-	Tables     []string               `json:"tables,omitempty"`     // 空 = 源库全部表
-	SampleSize int                    `json:"sampleSize,omitempty"` // 每表抽样行数，默认 100
+	Tables       []string               `json:"tables,omitempty"`     // 空 = 源库全部表
+	SampleSize   int                    `json:"sampleSize,omitempty"` // 每表抽样行数，默认 100
+	TableFilters map[string]string      `json:"tableFilters,omitempty"` // 按表 WHERE 过滤（与迁移配置一致，源/目标同条件比对）
 }
 
 // TableValidation 单表校验结果
@@ -77,6 +78,12 @@ func (s *SQLService) ValidateData(ctx context.Context, req ValidateRequest) *Val
 		report.Summary = fmt.Sprintf("不支持的源数据库类型: %s", req.Source.Type)
 		return report
 	}
+	// 按表过滤注入源/目标两侧（同条件比对，过滤范围外的行不参与校验）
+	if len(req.TableFilters) > 0 {
+		if fs, ok := srcAdapter.(types.TableFilterSetter); ok {
+			fs.SetTableFilters(req.TableFilters)
+		}
+	}
 	if err := srcAdapter.Connect(ctx, req.Source); err != nil {
 		report.Summary = "连接源库失败: " + err.Error()
 		return report
@@ -88,6 +95,11 @@ func (s *SQLService) ValidateData(ctx context.Context, req ValidateRequest) *Val
 	if tgtAdapter == nil {
 		report.Summary = fmt.Sprintf("不支持的目标数据库类型: %s", req.Target.Type)
 		return report
+	}
+	if len(req.TableFilters) > 0 {
+		if fs, ok := tgtAdapter.(types.TableFilterSetter); ok {
+			fs.SetTableFilters(req.TableFilters)
+		}
 	}
 	if err := tgtAdapter.Connect(ctx, req.Target); err != nil {
 		report.Summary = "连接目标库失败: " + err.Error()

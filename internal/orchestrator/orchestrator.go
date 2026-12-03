@@ -422,6 +422,18 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		}
 		defer o.sourceAdapter.Close()
 
+		// 按表 WHERE 过滤注入源端适配器（数据读取与行数统计生效，结构全量）
+		if len(o.config.TableFilters) > 0 {
+			if fs, ok := o.sourceAdapter.(types.TableFilterSetter); ok {
+				fs.SetTableFilters(o.config.TableFilters)
+				o.log("INFO", "", fmt.Sprintf("已启用按表过滤条件（%d 张表）", len(o.config.TableFilters)))
+			} else if o.config.DataOnly {
+				// 仅数据模式下目标表已存在：带过滤的迁移会造成部分覆盖，
+				// 结构+数据模式则目标表按过滤建行，需明确提示
+				o.log("WARN", "", "源库不支持按表过滤，过滤条件将被忽略")
+			}
+		}
+
 		version, _ := o.sourceAdapter.GetVersion(runCtx)
 		o.log("INFO", "", fmt.Sprintf("源数据库: %s", version))
 	}
@@ -1064,6 +1076,13 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 		if !useKeyset && !useCompositeKeyset && !usePhysRowID {
 			o.log("WARN", tableName, "表无主键/可用唯一索引，回退 OFFSET 分页：源库存在并发写入或执行计划变化时可能漏行/重复行，建议迁完后核对行数")
 		}
+		// 物理行 ID 游标 + 按表过滤不兼容：ctid 是物理顺序，叠加 WHERE 会让
+		// 游标错位跳行——宁可报错也不能静默迁错数据
+		if usePhysRowID && len(o.config.TableFilters) > 0 {
+			if _, hasFilter := o.config.TableFilters[tableName]; hasFilter {
+				return 0, fmt.Errorf("表 %s 配置了过滤条件但无主键（物理行 ID 分页不支持过滤，会导致漏行/重复），请为其添加主键或移除过滤", tableName)
+			}
+		}
 
 		// ====== 单表并行分段：大表按主键切 N 段并行"读+写" ======
 		// 条件：源适配器支持分段读取 + 表有主键 + 行数达阈值（NTILE 切分
@@ -1261,6 +1280,8 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 	var firstErr error
 	var wg sync.WaitGroup
 
+	// 段 worker：段间并行 + 段内双缓冲流水线（producer 预读下一批与
+	// consumer 写当前批重叠），单段吞吐同样趋近读取/写入较大者
 	prev := []any(nil)
 	for segIdx := range bounds {
 		start, end := prev, bounds[segIdx]
@@ -1268,60 +1289,81 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 		wg.Add(1)
 		go func(segIdx int, start, end []any) {
 			defer wg.Done()
-			// 段游标：首段从头（nil），其余段从上一段末行之后（> start）开始；
-			// 上界 = 本段末行（<= end），段间无缝无重叠
+
+			segCtx, segCancel := context.WithCancel(ctx)
+			defer segCancel()
+
+			type segBatch struct {
+				rows []types.Row
+				err  error
+			}
+			batches := make(chan segBatch, 1)
+
+			// producer：段内游标读取 + 时间值规范化 + 主键 NULL 防御
 			var lastKeys []any
 			if segIdx > 0 {
-				lastKeys = start
+				lastKeys = start // 首段从头，其余段从上一段末行之后（> start）
 			}
-			for {
-				if ctx.Err() != nil {
-					return
-				}
-				rows, err := segReader.ReadDataSegment(ctx, tableName, pkCols, lastKeys, end, o.config.BatchSize)
-				if err != nil {
-					if ctx.Err() != nil {
-						return // 取消中断不算失败
+			go func() {
+				defer close(batches)
+				for {
+					if segCtx.Err() != nil {
+						return
 					}
+					rows, err := segReader.ReadDataSegment(segCtx, tableName, pkCols, lastKeys, end, o.config.BatchSize)
+					if err != nil {
+						if segCtx.Err() != nil {
+							return // 取消中断不算失败
+						}
+						batches <- segBatch{err: fmt.Errorf("读取数据失败: %w", err)}
+						return
+					}
+					if len(rows) == 0 {
+						return // 段内游标靠空批结束
+					}
+
+					// 规范化时间值（同串行流水线）
+					for _, row := range rows {
+						for k, v := range row {
+							if s, ok := v.(string); ok {
+								if nv, changed := typeconv.NormalizeTimeValue(s); changed {
+									row[k] = nv
+								}
+							}
+						}
+					}
+
+					// 段游标推进 + 主键 NULL 防御
+					last := rows[len(rows)-1]
+					lastKeys = make([]any, len(pkCols))
+					for i, c := range pkCols {
+						v := last[c]
+						if v == nil {
+							batches <- segBatch{err: fmt.Errorf("主键列 %s 存在 NULL 值，无法使用游标分页", c)}
+							return
+						}
+						lastKeys[i] = v
+					}
+
+					select {
+					case batches <- segBatch{rows: rows}:
+					case <-segCtx.Done():
+						return
+					}
+				}
+			}()
+
+			// consumer：写入 + 进度汇总
+			for br := range batches {
+				if br.err != nil {
 					mu.Lock()
 					if firstErr == nil {
-						firstErr = fmt.Errorf("段 %d 读取失败: %w", segIdx+1, err)
+						firstErr = fmt.Errorf("段 %d: %w", segIdx+1, br.err)
 					}
 					mu.Unlock()
 					return
 				}
-				if len(rows) == 0 {
-					return // 段内游标靠空批结束
-				}
-
-				// 规范化时间值（同串行流水线）
-				for _, row := range rows {
-					for k, v := range row {
-						if s, ok := v.(string); ok {
-							if nv, changed := typeconv.NormalizeTimeValue(s); changed {
-								row[k] = nv
-							}
-						}
-					}
-				}
-
-				// 主键 NULL 防御：段游标无法推进导致死循环（同串行流水线）
-				last := rows[len(rows)-1]
-				lastKeys = make([]any, len(pkCols))
-				for i, c := range pkCols {
-					v := last[c]
-					if v == nil {
-						mu.Lock()
-						if firstErr == nil {
-							firstErr = fmt.Errorf("主键列 %s 存在 NULL 值，无法使用游标分页", c)
-						}
-						mu.Unlock()
-						return
-					}
-					lastKeys[i] = v
-				}
-
-				if err := o.targetAdapter.WriteData(ctx, targetName, columns, rows); err != nil {
+				if err := o.targetAdapter.WriteData(ctx, targetName, columns, br.rows); err != nil {
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = fmt.Errorf("段 %d 写入失败: %w", segIdx+1, err)
@@ -1329,9 +1371,8 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 					mu.Unlock()
 					return
 				}
-
 				mu.Lock()
-				processed += int64(len(rows))
+				processed += int64(len(br.rows))
 				cur := processed
 				mu.Unlock()
 				o.reportProgress(ctx, "data", tableName, cur, totalRows)

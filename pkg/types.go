@@ -246,6 +246,7 @@ type MigrationConfig struct {
 	DataOnly        bool             `json:"dataOnly"`                // 仅迁移数据
 	BatchSize       int              `json:"batchSize"`               // 批量写入大小
 	LobBatchSize    int              `json:"lobBatchSize,omitempty"`  // 大字段(LOB)表批量大小（0=默认 200；COPY 流式写入下可适当调大）
+	TableFilters    map[string]string `json:"tableFilters,omitempty"` // 按表 WHERE 过滤（源表名 → 条件，如 "created_at >= '2025-01-01'"；仅迁移满足条件的行）
 	DeferIndexes    bool             `json:"deferIndexes,omitempty"`  // 延后二级索引：数据迁移完成后再建索引（bulk load 提速，多索引大表收益明显）
 	Concurrency     int              `json:"concurrency"`             // 并发表迁移数
 	IgnoreErrors    bool             `json:"ignoreErrors"`            // 单表失败是否跳过

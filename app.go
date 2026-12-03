@@ -93,6 +93,7 @@ type StartMigrationRequest struct {
 	BatchSize       int               `json:"batchSize"`
 	LobBatchSize    int               `json:"lobBatchSize,omitempty"`
 	DeferIndexes    bool              `json:"deferIndexes,omitempty"`
+	TableFilters    map[string]string `json:"tableFilters,omitempty"`
 	Concurrency     int               `json:"concurrency"`
 	DropIfExists    bool              `json:"dropIfExists"`
 	IgnoreErrors    bool              `json:"ignoreErrors"`

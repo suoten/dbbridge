@@ -323,6 +323,7 @@ export namespace main {
 	    batchSize: number;
 	    lobBatchSize?: number;
 	    deferIndexes?: boolean;
+	    tableFilters?: {[key: string]: string};
 	    concurrency: number;
 	    dropIfExists: boolean;
 	    ignoreErrors: boolean;
@@ -352,6 +353,9 @@ export namespace main {
 	        this.batchSize = source["batchSize"];
 	        this.lobBatchSize = source["lobBatchSize"];
 	        this.deferIndexes = source["deferIndexes"];
+	        if (source["tableFilters"]) {
+	            this.tableFilters = source["tableFilters"];
+	        }
 	        this.concurrency = source["concurrency"];
 	        this.dropIfExists = source["dropIfExists"];
 	        this.ignoreErrors = source["ignoreErrors"];
@@ -1046,6 +1050,7 @@ export namespace types {
 	    batchSize: number;
 	    lobBatchSize?: number;
 	    deferIndexes?: boolean;
+	    tableFilters?: {[key: string]: string};
 	    concurrency: number;
 	    ignoreErrors: boolean;
 	    dropIfExists: boolean;
@@ -1078,6 +1083,9 @@ export namespace types {
 	        this.batchSize = source["batchSize"];
 	        this.lobBatchSize = source["lobBatchSize"];
 	        this.deferIndexes = source["deferIndexes"];
+	        if (source["tableFilters"]) {
+	            this.tableFilters = source["tableFilters"];
+	        }
 	        this.concurrency = source["concurrency"];
 	        this.ignoreErrors = source["ignoreErrors"];
 	        this.dropIfExists = source["dropIfExists"];

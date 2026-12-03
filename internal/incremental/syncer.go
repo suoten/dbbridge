@@ -78,6 +78,12 @@ func New(source, target types.DatabaseAdapter, config types.MigrationConfig,
 	if onLog == nil {
 		onLog = func(types.LogEntry) {}
 	}
+	// 按表 WHERE 过滤注入源端（水位线读取与行数统计生效）
+	if len(config.TableFilters) > 0 {
+		if fs, ok := source.(types.TableFilterSetter); ok {
+			fs.SetTableFilters(config.TableFilters)
+		}
+	}
 	return &Syncer{
 		source:     source,
 		target:     target,
@@ -283,6 +289,13 @@ func (s *Syncer) syncTable(ctx context.Context, reader types.IncrementalReader,
 	}
 
 	targetName := s.resolveTargetName(tableName)
+
+	// 块 hash + 按表过滤不兼容：指纹比对是全表对全表，过滤会造成假差异
+	if len(s.config.TableFilters) > 0 {
+		if _, hasFilter := s.config.TableFilters[tableName]; hasFilter {
+			return 0, fmt.Errorf("%w: 表 %s 配置了过滤条件但无增量列——块 hash 修复不支持过滤比对，请移除该表过滤或指定增量列", errNoIncrementColumn, tableName)
+		}
+	}
 
 	// 总行数：进度百分比展示用（统计失败为 0，前端降级为按行数展示）
 	totalRows, _ := s.source.GetRowCount(ctx, tableName)
