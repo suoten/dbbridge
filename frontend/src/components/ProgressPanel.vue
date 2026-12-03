@@ -292,9 +292,13 @@ function logColor(level: string): string {
       </div>
 
       <!-- Remaining time bar / Cancel -->
-      <div class="remaining-bar" v-if="isRunning && progress.remaining">
-        <Loader2 :size="13" class="animate-spin" />
-        <span>预计剩余 {{ progress.remaining }}</span>
+      <div class="remaining-bar" v-if="isRunning">
+        <template v-if="progress.remaining">
+          <Loader2 :size="13" class="animate-spin" />
+          <span>预计剩余 {{ progress.remaining }}</span>
+        </template>
+        <!-- 增量基线等无总行数场景：没有剩余时间预估，但取消按钮必须始终可见 -->
+        <span v-else class="remaining-unknown">任务运行中...</span>
         <button
           class="btn btn-danger btn-sm cancel-btn"
           :disabled="cancelling"
@@ -475,6 +479,11 @@ class="log-entry"
 }
 
 /* Remaining / Done bar */
+.remaining-unknown {
+  font-size: 12px;
+  color: var(--color-text-tertiary);
+}
+
 .remaining-bar {
   display: flex;
   align-items: center;
