@@ -3,8 +3,8 @@
 import {main} from '../models';
 import {service} from '../models';
 import {history} from '../models';
-import {sqllint} from '../models';
 import {types} from '../models';
+import {sqllint} from '../models';
 
 export function CancelMigration():Promise<boolean>;
 
@@ -34,9 +34,9 @@ export function GetTables(arg1:main.ConnectionRequest):Promise<main.GetTablesRes
 
 export function GetVersion():Promise<string>;
 
-export function IsMigrating():Promise<boolean>;
+export function IncrementalPreflight(arg1:main.ConnectionRequest,arg2:types.MigrationConfig,arg3:Array<string>):Promise<types.PreflightResult>;
 
-export function IncrementalPreflight(arg1:any,arg2:any,arg3:Array<string>):Promise<any>;
+export function IsMigrating():Promise<boolean>;
 
 export function LintSQL(arg1:main.LintSQLRequest):Promise<sqllint.Report>;
 

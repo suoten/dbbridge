@@ -360,6 +360,16 @@ func (s *Syncer) syncTable(ctx context.Context, reader types.IncrementalReader,
 	lowerIncr, lowerTie := cursorFromWatermark(watermark, overlap)
 	for {
 		if ctx.Err() != nil {
+			// 断点续传：取消时当前游标 = 已成功写入数据的增量列位置，
+			// 保存为水位线后下次运行直接从该位置继续（UPSERT 幂等保证
+			// 与已迁数据精确衔接，不重不漏）。用独立短超时上下文尽力保存
+			// （主 ctx 已取消；保存失败则退化为下次重新基线，无害）。
+			saveCtx, saveCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if saveErr := s.saveWatermark(saveCtx, targetName, incrCol, lowerIncr, synced); saveErr == nil {
+				s.log("INFO", tableName, fmt.Sprintf("已保存断点水位线（%s ≤ %s，已同步 %d 行），下次运行将从该位置继续",
+					incrCol, watermarkText(lowerIncr), synced))
+			}
+			saveCancel()
 			return synced, fmt.Errorf("同步已取消")
 		}
 

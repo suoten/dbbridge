@@ -58,12 +58,12 @@ export function GetVersion() {
   return window['go']['main']['App']['GetVersion']();
 }
 
-export function IsMigrating() {
-  return window['go']['main']['App']['IsMigrating']();
-}
-
 export function IncrementalPreflight(arg1, arg2, arg3) {
   return window['go']['main']['App']['IncrementalPreflight'](arg1, arg2, arg3);
+}
+
+export function IsMigrating() {
+  return window['go']['main']['App']['IsMigrating']();
 }
 
 export function LintSQL(arg1) {
