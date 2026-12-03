@@ -62,6 +62,10 @@ export function IsMigrating() {
   return window['go']['main']['App']['IsMigrating']();
 }
 
+export function IncrementalPreflight(arg1, arg2, arg3) {
+  return window['go']['main']['App']['IncrementalPreflight'](arg1, arg2, arg3);
+}
+
 export function LintSQL(arg1) {
   return window['go']['main']['App']['LintSQL'](arg1);
 }

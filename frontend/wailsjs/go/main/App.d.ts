@@ -36,6 +36,8 @@ export function GetVersion():Promise<string>;
 
 export function IsMigrating():Promise<boolean>;
 
+export function IncrementalPreflight(arg1:any,arg2:any,arg3:Array<string>):Promise<any>;
+
 export function LintSQL(arg1:main.LintSQLRequest):Promise<sqllint.Report>;
 
 export function OpenInFolder(arg1:string):Promise<main.SimpleResult>;

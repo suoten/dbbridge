@@ -15,6 +15,7 @@ import (
 	_ "dbbridge/internal/adapter/oceanbase"
 	_ "dbbridge/internal/adapter/postgres"
 	_ "dbbridge/internal/adapter/sqlite"
+	"dbbridge/internal/incremental"
 	// 第二阶段：云原生与国产化
 	_ "dbbridge/internal/adapter/aurora"
 	_ "dbbridge/internal/adapter/cockroachdb"
@@ -230,25 +231,25 @@ func (a *App) CheckUpdate() *service.UpdateCheckResult {
 // StartMigration 开始迁移（阻塞执行，进度通过事件推送）
 func (a *App) StartMigration(req StartMigrationRequest) *types.MigrationReport {
 	config := types.MigrationConfig{
-		Source:          toConfig(req.Source),
-		Target:          toConfig(req.Target),
-		Tables:          req.Tables,
-		StructureOnly:   req.StructureOnly,
-		DataOnly:        req.DataOnly,
-		BatchSize:       req.BatchSize,
-		LobBatchSize:    req.LobBatchSize,
-		DeferIndexes:    req.DeferIndexes,
-		Concurrency:     req.Concurrency,
-		DropIfExists:    req.DropIfExists,
-		IgnoreErrors:    req.IgnoreErrors,
-		BackupBefore:    req.BackupBefore,
-		AutoRollback:    req.AutoRollback,
-		MigrateTriggers: req.MigrateTriggers,
-		MigrateRoutines: req.MigrateRoutines,
-		MigratePlugins:  req.MigratePlugins,
-		SchemaDefault:   req.SchemaDefault,
-		SchemaTables:    req.SchemaTables,
-		Tablespace:      req.Tablespace,
+		Source:           toConfig(req.Source),
+		Target:           toConfig(req.Target),
+		Tables:           req.Tables,
+		StructureOnly:    req.StructureOnly,
+		DataOnly:         req.DataOnly,
+		BatchSize:        req.BatchSize,
+		LobBatchSize:     req.LobBatchSize,
+		DeferIndexes:     req.DeferIndexes,
+		Concurrency:      req.Concurrency,
+		DropIfExists:     req.DropIfExists,
+		IgnoreErrors:     req.IgnoreErrors,
+		BackupBefore:     req.BackupBefore,
+		AutoRollback:     req.AutoRollback,
+		MigrateTriggers:  req.MigrateTriggers,
+		MigrateRoutines:  req.MigrateRoutines,
+		MigratePlugins:   req.MigratePlugins,
+		SchemaDefault:    req.SchemaDefault,
+		SchemaTables:     req.SchemaTables,
+		Tablespace:       req.Tablespace,
 		SyncMode:         req.SyncMode,
 		IncrementColumns: req.IncrementColumns,
 		SyncIntervalSec:  req.SyncIntervalSec,
@@ -288,6 +289,32 @@ func (a *App) CancelMigration() bool {
 // IsMigrating 当前是否有迁移任务在跑（前端取消反馈轮询用）
 func (a *App) IsMigrating() bool {
 	return a.migrationService.IsRunning()
+}
+
+// IncrementalPreflight 增量同步预检：探测勾选表的增量能力（只读，不发起同步）
+func (a *App) IncrementalPreflight(source ConnectionRequest, config types.MigrationConfig, tables []string) types.PreflightResult {
+	srcCfg := types.ConnectionConfig{
+		Type: types.DatabaseType(source.Type), Host: source.Host, Port: source.Port,
+		Username: source.Username, Password: source.Password,
+		Database: source.Database, SSLMode: source.SSLMode, Charset: source.Charset,
+	}
+	config.Source = srcCfg
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	result := types.PreflightResult{}
+	source2 := types.NewAdapter(srcCfg.Type)
+	if source2 == nil {
+		result.Error = "不支持的源数据库类型"
+		return result
+	}
+	if err := source2.Connect(ctx, srcCfg); err != nil {
+		result.Error = "连接源库失败: " + err.Error()
+		return result
+	}
+	defer source2.Close()
+	result.Preflight = incremental.PreflightTables(ctx, source2, config, tables)
+	return result
 }
 
 // OpenInFolder 在系统文件管理器中打开并选中指定文件（用于跳转迁移日志文件）。

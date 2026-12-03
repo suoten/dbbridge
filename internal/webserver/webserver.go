@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"dbbridge/internal/history"
+	"dbbridge/internal/incremental"
 	"dbbridge/internal/service"
 	"dbbridge/internal/sqllint"
 	types "dbbridge/pkg"
@@ -80,6 +81,7 @@ func Run(port int, assets embed.FS, version string) {
 	mux.HandleFunc("/api/tables", s.handleTables)
 	mux.HandleFunc("/api/schema", s.handleSchema)
 	mux.HandleFunc("/api/migrate", s.handleMigrate)
+	mux.HandleFunc("/api/incremental/preflight", s.handleIncrementalPreflight)
 	mux.HandleFunc("/api/cancel", s.handleCancel)
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/progress", s.handleProgress)
@@ -327,6 +329,38 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"running": s.mig.IsRunning()})
+}
+
+// handleIncrementalPreflight 增量同步预检：探测勾选表的增量能力并给出推荐
+// （只读操作，不发起同步）。前端在增量区展示结果供用户发起前确认。
+func (s *Server) handleIncrementalPreflight(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req struct {
+		Source types.ConnectionConfig `json:"source"`
+		Config types.MigrationConfig  `json:"config"` // Schema 映射/按表增量列覆盖
+		Tables []string               `json:"tables"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+
+	source := types.NewAdapter(req.Source.Type)
+	if source == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不支持的源数据库类型"})
+		return
+	}
+	if err := source.Connect(ctx, req.Source); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "连接源库失败: " + err.Error()})
+		return
+	}
+	defer source.Close()
+
+	result := incremental.PreflightTables(ctx, source, req.Config, req.Tables)
+	writeJSON(w, http.StatusOK, map[string]any{"preflight": result})
 }
 
 // handleProgress 迁移进度快照（Web 模式轮询替代 Wails migration:progress/migration:log 事件）

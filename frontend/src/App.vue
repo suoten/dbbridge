@@ -31,6 +31,7 @@ import {
   Puzzle,
   Layers,
   RefreshCw,
+  Sparkles,
   Timer,
   ArrowUpCircle,
   Download,
@@ -117,6 +118,32 @@ const pgFamilyBoth = computed(
 )
 const incrementEnabled = computed(() => pgFamilyBoth.value && migrationConfig.value.syncMode === 'increment')
 const showSyncAdvanced = ref(false) // 增量同步高级选项折叠（按表增量列/轮询间隔）
+const preflightLoading = ref(false)
+const preflightResult = ref<api.TablePreflight[]>([])
+const preflightError = ref('')
+
+// runIncrementalPreflight 增量预检：探测勾选表的增量能力并展示推荐
+async function runIncrementalPreflight() {
+  if (preflightLoading.value || selectedTables.value.length === 0) return
+  preflightLoading.value = true
+  preflightError.value = ''
+  preflightResult.value = []
+  try {
+    const res = await api.IncrementalPreflight(sourceConfig.value, {
+      ...migrationConfig.value,
+      tables: selectedTables.value,
+    }, selectedTables.value)
+    if (res.error) {
+      preflightError.value = res.error
+    } else {
+      preflightResult.value = res.preflight || []
+    }
+  } catch (e: any) {
+    preflightError.value = e?.message || String(e)
+  } finally {
+    preflightLoading.value = false
+  }
+}
 
 // 按表增量列覆盖编辑器状态
 const incrTableName = ref('')
@@ -903,6 +930,29 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
                         </div>
                       </div>
                     </label>
+                  </div>
+
+                  <!-- 预检：探测勾选表的增量能力，发起前确认（避免跑到一半才发现无法增量） -->
+                  <button class="btn btn-secondary btn-sm" style="margin-top: 8px;"
+                    @click="runIncrementalPreflight" :disabled="preflightLoading || selectedTables.length === 0">
+                    <Loader2 v-if="preflightLoading" :size="13" class="animate-spin" />
+                    <Sparkles v-else :size="13" />
+                    探测增量能力（{{ selectedTables.length }} 张表）
+                  </button>
+                  <div v-if="preflightError" class="option-hint" style="color: var(--color-danger); margin-top: 6px;">
+                    {{ preflightError }}
+                  </div>
+                  <div v-if="preflightResult.length > 0" class="preflight-list">
+                    <div v-for="p in preflightResult" :key="p.tableName" class="preflight-item"
+                      :class="'pf-' + p.mode">
+                      <div class="pf-head">
+                        <span class="pf-table">{{ p.tableName }}</span>
+                        <span class="pf-badge" :class="'pf-badge-' + p.mode">
+                          {{ p.mode === 'watermark' ? '水位线' : p.mode === 'chunkhash' ? '块 hash 修复' : '无法增量' }}
+                        </span>
+                      </div>
+                      <div class="pf-body">{{ p.suggestion }}</div>
+                    </div>
                   </div>
 
                   <!-- 高级选项折叠：按表增量列 + 轮询间隔微调 -->
@@ -2005,6 +2055,73 @@ padding: 8px 4px 4px;
 .schema-override-remove:hover {
   color: var(--color-danger, #ef4444);
 }
+/* ====== 增量预检结果 ====== */
+.preflight-list {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.preflight-item {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: 8px 12px;
+  background: var(--color-bg);
+}
+
+.preflight-item.pf-unsupported {
+  border-color: var(--color-danger);
+}
+
+.preflight-item.pf-chunkhash {
+  border-color: var(--color-warning);
+}
+
+.preflight-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pf-table {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.pf-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 10px;
+  white-space: nowrap;
+}
+
+.pf-badge-watermark {
+  color: var(--color-success);
+  background: var(--color-success-light);
+}
+
+.pf-badge-chunkhash {
+  color: var(--color-warning);
+  background: var(--color-warning-light);
+}
+
+.pf-badge-unsupported {
+  color: var(--color-danger);
+  background: var(--color-danger-light);
+}
+
+.pf-body {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--color-text-secondary);
+  line-height: 1.6;
+}
+
 /* ====== 增量同步方式选择（持续/仅一轮） ====== */
 .sync-mode-radio {
   display: flex;

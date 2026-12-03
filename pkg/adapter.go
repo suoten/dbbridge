@@ -215,3 +215,21 @@ func SupportedDatabases() []DatabaseType {
 	}
 	return dbs
 }
+
+// TablePreflight 增量同步预检结果：单张表的增量能力探测与推荐。
+// 在发起同步前展示，让用户提前知道每张表将采用的模式与局限，
+// 避免跑到一半才发现表无法增量（如无增量列报错、自增主键漏 UPDATE）。
+type TablePreflight struct {
+	TableName     string `json:"tableName"`
+	Mode          string `json:"mode"`          // "watermark"（水位线）| "chunkhash"（块 hash 修复）| "unsupported"（无法增量）
+	IncrementCol  string `json:"incrementCol"`  // 探测到的增量列（unsupported 时为空）
+	IncrementKind string `json:"incrementKind"` // "timestamp" | "number" | ""
+	Capture       string `json:"capture"`       // 能捕获的变更："新增+更新" | "仅新增" | "新增+更新(无删除)" | "无"
+	Suggestion    string `json:"suggestion"`    // 人类可读的建议与说明
+}
+
+// PreflightResult 增量预检响应（桌面绑定/Web 通用）
+type PreflightResult struct {
+	Preflight []TablePreflight `json:"preflight,omitempty"`
+	Error     string           `json:"error,omitempty"`
+}

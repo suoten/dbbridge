@@ -251,6 +251,27 @@ export async function GetMigrationRunning(): Promise<boolean> {
   return !!data.running
 }
 
+// TablePreflight 增量同步预检结果（单表增量能力探测）
+export interface TablePreflight {
+  tableName: string
+  mode: 'watermark' | 'chunkhash' | 'unsupported'
+  incrementCol: string
+  incrementKind: '' | 'timestamp' | 'number'
+  capture: string
+  suggestion: string
+}
+
+// IncrementalPreflight 增量同步预检：探测勾选表的增量能力（只读，不发起同步）
+export async function IncrementalPreflight(
+  source: ConnectionConfig,
+  config: Record<string, unknown>,
+  tables: string[]
+): Promise<{ preflight?: TablePreflight[]; error?: string }> {
+  const app = wailsApp()
+  if (app) return app.IncrementalPreflight(source, config, tables)
+  return postJSON('/api/incremental/preflight', { source, config, tables })
+}
+
 // ====================================================================
 // 迁移历史（Web 端点为本版新增）
 // ====================================================================
