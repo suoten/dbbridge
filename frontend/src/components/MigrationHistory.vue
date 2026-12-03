@@ -235,7 +235,7 @@ onMounted(() => {
               </thead>
               <tbody>
                 <tr v-for="d in r.tableDetails" :key="d.tableName">
-                  <td class="mh-det-table">{{ d.tableName }}</td>
+                  <td class="mh-det-table" :title="d.tableName">{{ d.tableName }}</td>
                   <td class="mh-det-num">{{ formatNumber(d.rows) }}</td>
                   <td class="mh-det-status" :style="{ color: detailStatus(d.status).color }">
                     {{ detailStatus(d.status).label }}
@@ -471,10 +471,8 @@ onMounted(() => {
 .mh-det-table {
   font-family: var(--font-mono);
   color: var(--color-text) !important;
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  /* 表名完整显示：允许换行，不再截断省略（雷诺反馈省略号看不清是哪张表） */
+  word-break: break-all;
 }
 
 .mh-det-num {

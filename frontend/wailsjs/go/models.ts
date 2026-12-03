@@ -323,7 +323,7 @@ export namespace main {
 	    batchSize: number;
 	    lobBatchSize?: number;
 	    deferIndexes?: boolean;
-	    tableFilters?: {[key: string]: string};
+	    tableFilters?: Record<string, string>;
 	    concurrency: number;
 	    dropIfExists: boolean;
 	    ignoreErrors: boolean;
@@ -353,9 +353,7 @@ export namespace main {
 	        this.batchSize = source["batchSize"];
 	        this.lobBatchSize = source["lobBatchSize"];
 	        this.deferIndexes = source["deferIndexes"];
-	        if (source["tableFilters"]) {
-	            this.tableFilters = source["tableFilters"];
-	        }
+	        this.tableFilters = source["tableFilters"];
 	        this.concurrency = source["concurrency"];
 	        this.dropIfExists = source["dropIfExists"];
 	        this.ignoreErrors = source["ignoreErrors"];
@@ -776,6 +774,7 @@ export namespace service {
 	    target: types.ConnectionConfig;
 	    tables?: string[];
 	    sampleSize?: number;
+	    tableFilters?: Record<string, string>;
 	
 	    static createFrom(source: any = {}) {
 	        return new ValidateRequest(source);
@@ -787,6 +786,7 @@ export namespace service {
 	        this.target = this.convertValues(source["target"], types.ConnectionConfig);
 	        this.tables = source["tables"];
 	        this.sampleSize = source["sampleSize"];
+	        this.tableFilters = source["tableFilters"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -1049,8 +1049,8 @@ export namespace types {
 	    dataOnly: boolean;
 	    batchSize: number;
 	    lobBatchSize?: number;
+	    tableFilters?: Record<string, string>;
 	    deferIndexes?: boolean;
-	    tableFilters?: {[key: string]: string};
 	    concurrency: number;
 	    ignoreErrors: boolean;
 	    dropIfExists: boolean;
@@ -1082,10 +1082,8 @@ export namespace types {
 	        this.dataOnly = source["dataOnly"];
 	        this.batchSize = source["batchSize"];
 	        this.lobBatchSize = source["lobBatchSize"];
+	        this.tableFilters = source["tableFilters"];
 	        this.deferIndexes = source["deferIndexes"];
-	        if (source["tableFilters"]) {
-	            this.tableFilters = source["tableFilters"];
-	        }
 	        this.concurrency = source["concurrency"];
 	        this.ignoreErrors = source["ignoreErrors"];
 	        this.dropIfExists = source["dropIfExists"];
