@@ -322,6 +322,7 @@ export namespace main {
 	    dataOnly: boolean;
 	    batchSize: number;
 	    lobBatchSize?: number;
+	    deferIndexes?: boolean;
 	    concurrency: number;
 	    dropIfExists: boolean;
 	    ignoreErrors: boolean;
@@ -350,6 +351,7 @@ export namespace main {
 	        this.dataOnly = source["dataOnly"];
 	        this.batchSize = source["batchSize"];
 	        this.lobBatchSize = source["lobBatchSize"];
+	        this.deferIndexes = source["deferIndexes"];
 	        this.concurrency = source["concurrency"];
 	        this.dropIfExists = source["dropIfExists"];
 	        this.ignoreErrors = source["ignoreErrors"];

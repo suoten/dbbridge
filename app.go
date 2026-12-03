@@ -91,6 +91,7 @@ type StartMigrationRequest struct {
 	DataOnly        bool              `json:"dataOnly"`
 	BatchSize       int               `json:"batchSize"`
 	LobBatchSize    int               `json:"lobBatchSize,omitempty"`
+	DeferIndexes    bool              `json:"deferIndexes,omitempty"`
 	Concurrency     int               `json:"concurrency"`
 	DropIfExists    bool              `json:"dropIfExists"`
 	IgnoreErrors    bool              `json:"ignoreErrors"`
@@ -236,6 +237,7 @@ func (a *App) StartMigration(req StartMigrationRequest) *types.MigrationReport {
 		DataOnly:        req.DataOnly,
 		BatchSize:       req.BatchSize,
 		LobBatchSize:    req.LobBatchSize,
+		DeferIndexes:    req.DeferIndexes,
 		Concurrency:     req.Concurrency,
 		DropIfExists:    req.DropIfExists,
 		IgnoreErrors:    req.IgnoreErrors,

@@ -246,6 +246,7 @@ type MigrationConfig struct {
 	DataOnly        bool             `json:"dataOnly"`                // 仅迁移数据
 	BatchSize       int              `json:"batchSize"`               // 批量写入大小
 	LobBatchSize    int              `json:"lobBatchSize,omitempty"`  // 大字段(LOB)表批量大小（0=默认 200；COPY 流式写入下可适当调大）
+	DeferIndexes    bool             `json:"deferIndexes,omitempty"`  // 延后二级索引：数据迁移完成后再建索引（bulk load 提速，多索引大表收益明显）
 	Concurrency     int              `json:"concurrency"`             // 并发表迁移数
 	IgnoreErrors    bool             `json:"ignoreErrors"`            // 单表失败是否跳过
 	DropIfExists    bool             `json:"dropIfExists"`            // 目标表存在时是否先删除

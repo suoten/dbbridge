@@ -820,6 +820,8 @@ type indexedTable struct {
 // 统一用 "schema.table" 限定名传递。
 func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName string) (int64, error) {
 	var processed int64
+	// 延后索引模式收集的二级索引 DDL（结构迁移时收集，数据迁移完成后统一创建）
+	var deferredIndexDDLs []string
 
 	// 获取源表结构
 	if o.sourceAdapter == nil {
@@ -919,9 +921,18 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 
 		o.log("INFO", tableName, "创建表结构...")
 		// 分割多条 SQL 语句并逐条执行（MySQL DDL 隐式提交，PG 逐语句原子）
+		// 延后索引模式：二级索引（CREATE INDEX / CREATE UNIQUE INDEX）延后到
+		// 数据迁移完成后统一创建——写入时省去逐行索引维护，bulk load 提速。
+		// 主键/唯一约束内联在建表语句中保留（数据完整性与 UPSERT 依赖）。
 		for _, stmt := range splitSQL(createDDL) {
 			stmt = strings.TrimSpace(stmt)
 			if stmt == "" {
+				continue
+			}
+			upper := strings.ToUpper(stmt)
+			if o.config.DeferIndexes && !o.config.StructureOnly &&
+				(strings.HasPrefix(upper, "CREATE INDEX") || strings.HasPrefix(upper, "CREATE UNIQUE INDEX")) {
+				deferredIndexDDLs = append(deferredIndexDDLs, stmt)
 				continue
 			}
 			if err := o.targetAdapter.ExecContext(ctx, stmt); err != nil {
@@ -929,6 +940,9 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			}
 		}
 		o.log("INFO", tableName, "表结构创建完成")
+		if len(deferredIndexDDLs) > 0 {
+			o.log("INFO", tableName, fmt.Sprintf("已延后 %d 个二级索引（数据迁移完成后创建）", len(deferredIndexDDLs)))
+		}
 		if schema.PartitionBy != "" {
 			o.log("INFO", tableName, fmt.Sprintf("分区表 (%s)，已创建 %d 个分区", schema.PartitionBy, len(schema.Partitions)))
 		}
@@ -1051,92 +1065,144 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			o.log("WARN", tableName, "表无主键/可用唯一索引，回退 OFFSET 分页：源库存在并发写入或执行计划变化时可能漏行/重复行，建议迁完后核对行数")
 		}
 
+		// ====== 双缓冲流水线：读取与写入并行 ======
+		// 串行"读一批→写一批"模式下读取与写入互相等待（LOB 大批尤其明显）；
+		// 改为 producer 预读下一批、consumer 写当前批，吞吐趋近两者耗时的较大者。
+		// 缓冲深度 1（最多预读一批）：LOB 大批内存翻倍可控。
+		// 读取侧状态（游标/offset）在 producer 内推进；写入失败或任何出口
+		// 通过 cancelPipeline 让 producer 立即退出，不泄漏 goroutine。
+		pipelineCtx, cancelPipeline := context.WithCancel(ctx)
+		defer cancelPipeline()
+
+		type batchResult struct {
+			rows []types.Row
+			err  error
+		}
+		batches := make(chan batchResult, 1)
+
 		var lastKey any
 		var lastKeys []any
 		var lastPhysRowID any
 		offset := 0
-		for {
-			if ctx.Err() != nil {
-				return processed, fmt.Errorf("迁移已取消")
-			}
 
-			var rows []types.Row
-			var err error
-			if useKeyset {
-				rows, err = o.sourceAdapter.ReadDataKeyset(ctx, tableName, pkCol, lastKey, batchSize)
-			} else if useCompositeKeyset {
-				reader := o.sourceAdapter.(types.CompositeKeysetReader)
-				rows, err = reader.ReadDataKeysetComposite(ctx, tableName, pkCols, lastKeys, batchSize)
-			} else if usePhysRowID {
-				physReader := o.sourceAdapter.(types.PhysicalRowIDReader)
-				rows, err = physReader.ReadDataByPhysicalRowID(ctx, tableName, lastPhysRowID, batchSize)
-			} else {
-				rows, err = o.sourceAdapter.ReadData(ctx, tableName, offset, batchSize)
-			}
-			if err != nil {
-				return processed, fmt.Errorf("读取数据失败 (已处理 %d 行): %w", processed, err)
-			}
-			if len(rows) == 0 {
-				break
-			}
+		go func() {
+			defer close(batches)
+			for {
+				if pipelineCtx.Err() != nil {
+					return
+				}
 
-			// 规范化时间值：SQLite 等库可能把 time.Time 以 Go 字符串形式存入 TEXT 列，
-			// 直接写入目标库会报 1292/22007，这里统一还原为标准 datetime 字符串
-			for _, row := range rows {
-				for k, v := range row {
-					if s, ok := v.(string); ok {
-						if nv, changed := typeconv.NormalizeTimeValue(s); changed {
-							row[k] = nv
+				var rows []types.Row
+				var err error
+				if useKeyset {
+					rows, err = o.sourceAdapter.ReadDataKeyset(pipelineCtx, tableName, pkCol, lastKey, batchSize)
+				} else if useCompositeKeyset {
+					reader := o.sourceAdapter.(types.CompositeKeysetReader)
+					rows, err = reader.ReadDataKeysetComposite(pipelineCtx, tableName, pkCols, lastKeys, batchSize)
+				} else if usePhysRowID {
+					physReader := o.sourceAdapter.(types.PhysicalRowIDReader)
+					rows, err = physReader.ReadDataByPhysicalRowID(pipelineCtx, tableName, lastPhysRowID, batchSize)
+				} else {
+					rows, err = o.sourceAdapter.ReadData(pipelineCtx, tableName, offset, batchSize)
+				}
+				if err != nil {
+					if pipelineCtx.Err() != nil {
+						return // 取消导致的读取中断不作为失败上报
+					}
+					batches <- batchResult{err: fmt.Errorf("读取数据失败: %w", err)}
+					return
+				}
+				if len(rows) == 0 {
+					return // keyset/physRowID 模式靠空批结束
+				}
+
+				// 规范化时间值：SQLite 等库可能把 time.Time 以 Go 字符串形式存入 TEXT 列，
+				// 直接写入目标库会报 1292/22007，这里统一还原为标准 datetime 字符串
+				for _, row := range rows {
+					for k, v := range row {
+						if s, ok := v.(string); ok {
+							if nv, changed := typeconv.NormalizeTimeValue(s); changed {
+								row[k] = nv
+							}
 						}
 					}
 				}
-			}
 
-			// 物理行ID：在写入前提取并移除，避免污染目标数据
-			if usePhysRowID && len(rows) > 0 {
-				lastPhysRowID = rows[len(rows)-1]["_physrowid"]
-				for i := range rows {
-					delete(rows[i], "_physrowid")
-				}
-			}
-
-			// keyset 游标：在写入前提取，避免 WriteData 实现意外修改 row 数据
-			if useKeyset && len(rows) > 0 {
-				lastKey = rows[len(rows)-1][pkCol]
-				// 主键列含 NULL 时游标无法推进，SQL 会退化为无条件的全表首查导致死循环
-				if lastKey == nil {
-					return processed, fmt.Errorf("主键列 %s 存在 NULL 值，无法使用游标分页，请为该列补充 NOT NULL 约束或去除 NULL 数据后重试", pkCol)
-				}
-			}
-			// 复合 keyset 游标：提取本批末行全部主键列的值（主键列 NOT NULL 由约束保证，
-			// 但防御式检查——任何一列为 NULL 行值比较结果为 NULL，游标会停滞死循环）
-			if useCompositeKeyset && len(rows) > 0 {
-				last := rows[len(rows)-1]
-				lastKeys = make([]any, len(pkCols))
-				for i, c := range pkCols {
-					v := last[c]
-					if v == nil {
-						return processed, fmt.Errorf("主键列 %s 存在 NULL 值，无法使用游标分页", c)
+				// 物理行ID：在写入前提取并移除，避免污染目标数据
+				if usePhysRowID {
+					lastPhysRowID = rows[len(rows)-1]["_physrowid"]
+					for i := range rows {
+						delete(rows[i], "_physrowid")
 					}
-					lastKeys[i] = v
+				}
+
+				// keyset 游标：在写入前提取，避免 WriteData 实现意外修改 row 数据
+				if useKeyset {
+					lastKey = rows[len(rows)-1][pkCol]
+					// 主键列含 NULL 时游标无法推进，SQL 会退化为无条件的全表首查导致死循环
+					if lastKey == nil {
+						batches <- batchResult{err: fmt.Errorf("主键列 %s 存在 NULL 值，无法使用游标分页，请为该列补充 NOT NULL 约束或去除 NULL 数据后重试", pkCol)}
+						return
+					}
+				}
+				// 复合 keyset 游标：提取本批末行全部主键列的值（主键列 NOT NULL 由约束保证，
+				// 但防御式检查——任何一列为 NULL 行值比较结果为 NULL，游标会停滞死循环）
+				if useCompositeKeyset {
+					last := rows[len(rows)-1]
+					lastKeys = make([]any, len(pkCols))
+					for i, c := range pkCols {
+						v := last[c]
+						if v == nil {
+							batches <- batchResult{err: fmt.Errorf("主键列 %s 存在 NULL 值，无法使用游标分页", c)}
+							return
+						}
+						lastKeys[i] = v
+					}
+				}
+
+				select {
+				case batches <- batchResult{rows: rows}:
+				case <-pipelineCtx.Done():
+					return // consumer 已退出（写入失败/取消），producer 立即结束
 				}
 			}
+		}()
 
-			if err := o.targetAdapter.WriteData(ctx, targetName, columns, rows); err != nil {
+		for br := range batches {
+			if br.err != nil {
+				return processed, fmt.Errorf("%w (已处理 %d 行)", br.err, processed)
+			}
+
+			if err := o.targetAdapter.WriteData(ctx, targetName, columns, br.rows); err != nil {
 				return processed, fmt.Errorf("写入数据失败 (已处理 %d 行): %w", processed, err)
 			}
 
-			processed += int64(len(rows))
-			offset += len(rows)
+			processed += int64(len(br.rows))
 			o.reportProgress(ctx, "data", tableName, processed, totalRows)
 
-			// keyset/physRowID 模式靠空批结束；OFFSET 模式可提前结束
+			// OFFSET 模式可提前结束；游标类模式靠空批结束
 			if !useKeyset && !useCompositeKeyset && !usePhysRowID && processed >= totalRows {
 				break
 			}
 		}
 
+		// 流水线因取消退出时归类为取消而非成功完成
+		if ctx.Err() != nil {
+			return processed, fmt.Errorf("迁移已取消")
+		}
+
 		o.log("INFO", tableName, fmt.Sprintf("数据迁移完成, 已迁移 %d 行", processed))
+
+		// 延后索引：数据迁移完成后统一创建（DeferIndexes 模式）
+		if len(deferredIndexDDLs) > 0 {
+			o.log("INFO", tableName, fmt.Sprintf("开始创建 %d 个延后索引...", len(deferredIndexDDLs)))
+			for _, stmt := range deferredIndexDDLs {
+				if err := o.targetAdapter.ExecContext(ctx, stmt); err != nil {
+					o.log("WARN", tableName, fmt.Sprintf("创建延后索引失败（数据已迁移，可手动补建）: %v (SQL: %s)", err, truncate(stmt, 200)))
+				}
+			}
+			o.log("INFO", tableName, "延后索引创建完成")
+		}
 
 		// 自增序列修复：显式插入自增列不会推进种子（MSSQL IDENTITY / PG SERIAL），
 		// 不修复的话目标库下一条自动 INSERT 会主键冲突。失败只告警不阻断迁移结果。

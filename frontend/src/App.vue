@@ -88,6 +88,7 @@ const filteredTables = computed(() => {
 const migrationConfig = ref({
   structureOnly: false,
   dataOnly: false,
+  deferIndexes: false, // 数据迁完再建索引：bulk load 提速（多索引大表推荐）
   batchSize: 5000,
   lobBatchSize: 200, // 大字段(LOB)表批量：检测到 LOB 列时生效（默认 200，COPY 流式写入可调大）
   concurrency: 4, // 并发表数：同时迁移几张表（后端上限 8）
@@ -271,6 +272,7 @@ async function startMigration() {
       // v-model.number 在输入框清空时得到空串，原样传出去会让后端 JSON 解析整数失败
       batchSize: positiveInt(migrationConfig.value.batchSize),
       lobBatchSize: positiveInt(migrationConfig.value.lobBatchSize),
+      deferIndexes: migrationConfig.value.deferIndexes,
       concurrency: positiveInt(migrationConfig.value.concurrency),
       // 过滤空值，避免向后端传递无效覆盖项
       schemaTables: Object.fromEntries(
@@ -775,6 +777,17 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
                     <div>
                       <span class="option-label">迁移存储过程</span>
                       <span class="option-hint">转换函数/过程语法</span>
+                    </div>
+                  </div>
+                </label>
+
+                <label class="option-item" :class="{ checked: migrationConfig.deferIndexes }">
+                  <input type="checkbox" v-model="migrationConfig.deferIndexes" />
+                  <div class="option-content">
+                    <Rocket :size="16" class="option-icon" />
+                    <div>
+                      <span class="option-label">数据迁完再建索引</span>
+                      <span class="option-hint">写入提速，多索引大表推荐</span>
                     </div>
                   </div>
                 </label>

@@ -67,7 +67,8 @@ func TestCompositeKeysetMigration(t *testing.T) {
 	}()
 	ctx := context.Background()
 
-	// 复合主键 (device_id, seq) + LOB 列（模拟 device_status_task_result 场景）
+	// 复合主键 (device_id, seq) + LOB 列（模拟 device_status_task_result 场景）+
+	// 二级索引（验证 DeferIndexes 延后路径：数据迁移后统一创建）
 	stmts := []string{
 		`CREATE TABLE device_status_task_result (
 			device_id bigint NOT NULL,
@@ -76,6 +77,7 @@ func TestCompositeKeysetMigration(t *testing.T) {
 			payload text,
 			PRIMARY KEY (device_id, seq)
 		)`,
+		`CREATE INDEX idx_dstr_status ON device_status_task_result (status)`,
 	}
 	// 60 行：device_id 1~3 × seq 1~20，插入顺序打乱（验证 ORDER BY 游标与插入序无关）
 	for d := 1; d <= 3; d++ {
@@ -100,8 +102,9 @@ func TestCompositeKeysetMigration(t *testing.T) {
 			Type: types.PostgreSQL, Host: "127.0.0.1", Port: ckTestPort,
 			Username: "postgres", Password: "pgpass", Database: "ck_tgt", SSLMode: "disable",
 		},
-		Tables:    []string{"device_status_task_result"},
-		BatchSize: 7, // 故意不整除 60：最后一批不满，验证边界
+		Tables:       []string{"device_status_task_result"},
+		BatchSize:    7, // 故意不整除 60：最后一批不满，验证边界
+		DeferIndexes: true, // 验证延后索引路径：数据迁移后统一创建二级索引
 	}
 	orch := NewOrchestrator(config, nil, func(e types.LogEntry) {
 		logs = append(logs, e.Message)
@@ -141,5 +144,11 @@ func TestCompositeKeysetMigration(t *testing.T) {
 	var payload string
 	if err := tgt.QueryRow(`SELECT payload FROM device_status_task_result WHERE device_id = 3 AND seq = 20`).Scan(&payload); err != nil || payload != "payload-3-20" {
 		t.Errorf("边界行内容错误: %q (err=%v)", payload, err)
+	}
+
+	// DeferIndexes：延后的二级索引应在数据迁移完成后创建成功
+	var idxCount int
+	if err := tgt.QueryRow(`SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'device_status_task_result' AND indexname = 'idx_dstr_status'`).Scan(&idxCount); err != nil || idxCount != 1 {
+		t.Errorf("延后索引未创建: idx_dstr_status count=%d (err=%v)", idxCount, err)
 	}
 }
