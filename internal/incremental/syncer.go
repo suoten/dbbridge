@@ -162,6 +162,19 @@ func (s *Syncer) Run(ctx context.Context) (*types.MigrationReport, error) {
 	if ctx.Err() != nil {
 		report.Error = "增量同步已取消"
 	}
+	// 终态上报：与 orchestrator 对齐（此前增量完成后 phase 停留在 data，
+	// 前端判定为"运行中"，取消按钮与运行中文案在完成后仍然残留）
+	finalPhase := "done"
+	if ctx.Err() != nil {
+		finalPhase = "cancelled"
+	}
+	s.onProgress(types.ProgressInfo{
+		Phase:         finalPhase,
+		CurrentTable:  "",
+		ProcessedRows: report.TotalRows,
+		TotalRows:     report.TotalRows,
+		Percent:       100,
+	})
 	return report, nil
 }
 
