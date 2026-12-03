@@ -263,7 +263,7 @@ function logColor(level: string): string {
           <div class="stat-item">
             <div class="stat-icon current"><Activity :size="16" /></div>
             <div class="stat-body">
-              <span class="stat-value">{{ progress.currentTable || '—' }}</span>
+              <span class="stat-value stat-value-table" :title="progress.currentTable">{{ progress.currentTable || '—' }}</span>
               <span class="stat-label">当前表</span>
             </div>
           </div>
@@ -470,6 +470,13 @@ class="log-entry"
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 当前表名完整显示：允许换行，不再截断（长表名如 device_history_status） */
+.stat-value-table {
+  white-space: normal;
+  word-break: break-all;
+  line-height: 1.4;
   max-width: 140px;
 }
 

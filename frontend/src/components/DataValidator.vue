@@ -14,6 +14,7 @@ import {
   CheckSquare,
   Square,
   Search,
+  Download,
 } from '@lucide/vue'
 
 const props = defineProps<{
@@ -108,6 +109,41 @@ function switchMode(m: 'validate' | 'compat') {
   report.value = null
   compatReport.value = null
   validateError.value = ''
+}
+
+// ====== 校验结果按状态筛选 + CSV 导出（雷诺反馈） ======
+const resultFilter = ref<'all' | 'match' | 'bad' | 'error'>('all')
+const filteredResults = computed(() => {
+  const tables = report.value?.tables || []
+  if (resultFilter.value === 'all') return tables
+  if (resultFilter.value === 'match') return tables.filter((t: any) => t.status === 'match')
+  if (resultFilter.value === 'bad') return tables.filter((t: any) => t.status !== 'match' && t.status !== 'error')
+  return tables.filter((t: any) => t.status === 'error')
+})
+
+function exportResults() {
+  const tables = report.value?.tables || []
+  if (tables.length === 0) return
+  const header = ['表名', '状态', '源行数', '目标行数', '抽样行数', '比对行数', '说明']
+  const rows = tables.map((t: any) => [
+    t.table,
+    statusLabel(t.status),
+    t.sourceRows ?? '',
+    t.targetRows ?? '',
+    t.sampled ?? '',
+    t.compared ?? '',
+    (t.error || '') + (t.missingRows?.length ? ` 目标库缺失 ${t.missingRows.length} 条主键` : '') + (t.fieldMismatch?.length ? ` 字段差异 ${t.fieldMismatch.length} 处` : ''),
+  ])
+  // BOM 头保证 Excel 打开中文不乱码；引号内双引号转义
+  const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`
+  const csv = '\uFEFF' + [header, ...rows].map(r => r.map(esc).join(',')).join('\r\n')
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `数据校验结果_${new Date().toISOString().slice(0, 10)}.csv`
+  a.click()
+  URL.revokeObjectURL(url)
 }
 
 function statusLabel(status: string) {
@@ -271,8 +307,30 @@ const compatAllOk = computed(() =>
         </span>
       </div>
 
+      <!-- 按状态筛选 + 导出 CSV（雷诺反馈） -->
+      <div class="result-toolbar">
+        <div class="result-filters">
+          <button class="result-filter-btn" :class="{ active: resultFilter === 'all' }" @click="resultFilter = 'all'">
+            全部 ({{ (report.tables || []).length }})
+          </button>
+          <button class="result-filter-btn" :class="{ active: resultFilter === 'match' }" @click="resultFilter = 'match'">
+            一致 ({{ report.matchCount }})
+          </button>
+          <button class="result-filter-btn" :class="{ active: resultFilter === 'bad' }" @click="resultFilter = 'bad'">
+            不一致 ({{ report.mismatchCount }})
+          </button>
+          <button class="result-filter-btn" :class="{ active: resultFilter === 'error' }" @click="resultFilter = 'error'">
+            出错 ({{ report.errorCount }})
+          </button>
+        </div>
+        <button class="btn btn-ghost btn-sm" @click="exportResults" title="导出全部结果为 CSV（Excel 可直接打开）">
+          <Download :size="13" />
+          导出 CSV
+        </button>
+      </div>
+
       <div class="report-table">
-        <div v-for="t in report.tables" :key="t.table" class="report-row" :class="{ 'row-bad': t.status !== 'match' }">
+        <div v-for="t in filteredResults" :key="t.table" class="report-row" :class="{ 'row-bad': t.status !== 'match' }">
           <div class="report-row-head">
             <Table2 :size="14" />
             <span class="report-table-name">{{ t.table }}</span>
@@ -696,3 +754,40 @@ const compatAllOk = computed(() =>
   }
 }
 </style>
+
+/* ====== 校验结果筛选与导出 ====== */
+.result-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.result-filters {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.result-filter-btn {
+  padding: 4px 12px;
+  font-size: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 14px;
+  background: var(--color-bg);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition: all var(--transition-fast);
+}
+
+.result-filter-btn:hover {
+  border-color: var(--color-primary);
+}
+
+.result-filter-btn.active {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: #fff;
+}
