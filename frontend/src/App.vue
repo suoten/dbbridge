@@ -105,7 +105,8 @@ const migrationConfig = ref({
   schemaTables: {} as Record<string, string>,
   // 增量同步（水位线轮询，仅 PG 系 → PG 系生效；''=一次性全量迁移）
   syncMode: '' as '' | 'increment',
-  syncIntervalSec: 30, // >0 持续轮询间隔（秒）；0=只同步一轮
+  syncOnce: false, // 同步方式：false=持续同步（推荐，每 30 秒一轮）；true=仅同步一轮后停止
+  syncIntervalSec: 30, // 持续同步的轮询间隔（秒）；「仅同步一轮」时后端按 0 处理
   incrementColumns: {} as Record<string, string>, // 按表指定增量列；未指定的自动探测
 })
 
@@ -115,6 +116,7 @@ const pgFamilyBoth = computed(
   () => PG_FAMILY.includes(sourceConfig.value.type) && PG_FAMILY.includes(targetConfig.value.type)
 )
 const incrementEnabled = computed(() => pgFamilyBoth.value && migrationConfig.value.syncMode === 'increment')
+const showSyncAdvanced = ref(false) // 增量同步高级选项折叠（按表增量列/轮询间隔）
 
 // 按表增量列覆盖编辑器状态
 const incrTableName = ref('')
@@ -280,10 +282,11 @@ async function startMigration() {
       ),
       schemaDefault: migrationConfig.value.schemaDefault.trim(),
       tablespace: migrationConfig.value.tablespace.trim(),
-      // 增量同步：仅 PG→PG 且勾选时生效；增量列覆盖过滤空值
+      // 增量同步：仅 PG→PG 且勾选时生效；同步方式映射——持续同步传轮询间隔
+      //（默认 30），仅一轮传 0（后端语义：0=跑一轮后结束）；增量列覆盖过滤空值
       syncMode: incrementEnabled.value ? 'increment' : undefined,
       syncIntervalSec: incrementEnabled.value
-        ? (positiveInt(migrationConfig.value.syncIntervalSec) ?? 0)
+        ? (migrationConfig.value.syncOnce ? 0 : (positiveInt(migrationConfig.value.syncIntervalSec) ?? 30))
         : undefined,
       incrementColumns: incrementEnabled.value
         ? Object.fromEntries(
@@ -878,45 +881,76 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
                 </label>
 
                 <template v-if="incrementEnabled">
-                  <div class="schema-override-editor" style="margin-top: 8px;">
-                    <div class="option-item option-input" style="flex: 1;">
+                  <!-- 同步方式：两个明确选项，替代裸的轮询间隔数字（0/30 语义坑） -->
+                  <div class="sync-mode-radio" style="margin-top: 8px;">
+                    <label class="sync-mode-option" :class="{ checked: !migrationConfig.syncOnce }">
+                      <input type="radio" :checked="!migrationConfig.syncOnce"
+                        @change="migrationConfig.syncOnce = false" name="syncMode" />
                       <div class="option-content">
-                        <Timer :size="16" class="option-icon" />
                         <div>
-                          <span class="option-label">轮询间隔（秒）</span>
-                          <span class="option-hint">0 = 只同步一轮后结束</span>
+                          <span class="option-label">持续同步（推荐）</span>
+                          <span class="option-hint">每轮自动同步新增/更新的数据，保持两端一致</span>
                         </div>
                       </div>
-                      <input class="input batch-input" type="number" min="0" step="1"
-                        v-model.number="migrationConfig.syncIntervalSec" />
-                    </div>
+                    </label>
+                    <label class="sync-mode-option" :class="{ checked: migrationConfig.syncOnce }">
+                      <input type="radio" :checked="migrationConfig.syncOnce"
+                        @change="migrationConfig.syncOnce = true" name="syncMode" />
+                      <div class="option-content">
+                        <div>
+                          <span class="option-label">仅同步一轮</span>
+                          <span class="option-hint">完成基线/一轮同步后自动停止</span>
+                        </div>
+                      </div>
+                    </label>
                   </div>
+
+                  <!-- 高级选项折叠：按表增量列 + 轮询间隔微调 -->
+                  <button class="btn btn-ghost sync-advanced-toggle" style="margin-top: 8px;"
+                    @click="showSyncAdvanced = !showSyncAdvanced">
+                    {{ showSyncAdvanced ? '▾ 收起高级选项' : '▸ 高级选项（按表指定增量列、轮询间隔）' }}
+                  </button>
+                  <template v-if="showSyncAdvanced">
+                    <div class="schema-override-editor" style="margin-top: 8px;">
+                      <div class="option-item option-input" style="flex: 1;">
+                        <div class="option-content">
+                          <Timer :size="16" class="option-icon" />
+                          <div>
+                            <span class="option-label">轮询间隔（秒）</span>
+                            <span class="option-hint">持续同步模式下每轮的间隔，默认 30</span>
+                          </div>
+                        </div>
+                        <input class="input batch-input" type="number" min="1" step="1"
+                          v-model.number="migrationConfig.syncIntervalSec" />
+                      </div>
+                    </div>
+                    <div class="schema-override-editor" style="margin-top: 8px;">
+                      <select class="input schema-override-table" v-model="incrTableName">
+                        <option value="" disabled>选择表（可选）</option>
+                        <option v-for="t in tables" :key="t.name" :value="t.name">{{ t.name }}</option>
+                      </select>
+                      <input
+                        class="input schema-override-schema"
+                        type="text"
+                        v-model="incrColumnName"
+                        placeholder="增量列名"
+                        @keyup.enter="addIncrementColumn"
+                      />
+                      <button class="btn btn-ghost schema-override-add" @click="addIncrementColumn" :disabled="!incrTableName || !incrColumnName.trim()">
+                        添加
+                      </button>
+                    </div>
+                    <div v-if="incrementColumnOverrides.length > 0" class="schema-override-list">
+                      <div v-for="[table, col] in incrementColumnOverrides" :key="table" class="schema-override-item">
+                        <span class="schema-override-mapping">{{ table }} → {{ col }}</span>
+                        <button class="schema-override-remove" @click="removeIncrementColumn(table)" title="移除">×</button>
+                      </div>
+                    </div>
+                  </template>
                   <p class="option-hint" style="margin: 6px 0 0;">
-                    增量列自动探测：优先 updated_at/modify_time 等时间戳列，其次自增主键；也可按表指定。
-                    源端 DELETE 不会同步。
+                    增量列自动探测：优先 updated_at/modify_time 等时间戳列（能捕获更新），其次自增主键（仅新增）。
+                    源端 DELETE 不会同步；首次运行自动完成全量基线。
                   </p>
-                  <div class="schema-override-editor" style="margin-top: 8px;">
-                    <select class="input schema-override-table" v-model="incrTableName">
-                      <option value="" disabled>选择表（可选）</option>
-                      <option v-for="t in tables" :key="t.name" :value="t.name">{{ t.name }}</option>
-                    </select>
-                    <input
-                      class="input schema-override-schema"
-                      type="text"
-                      v-model="incrColumnName"
-                      placeholder="增量列名"
-                      @keyup.enter="addIncrementColumn"
-                    />
-                    <button class="btn btn-ghost schema-override-add" @click="addIncrementColumn" :disabled="!incrTableName || !incrColumnName.trim()">
-                      添加
-                    </button>
-                  </div>
-                  <div v-if="incrementColumnOverrides.length > 0" class="schema-override-list">
-                    <div v-for="[table, col] in incrementColumnOverrides" :key="table" class="schema-override-item">
-                      <span class="schema-override-mapping">{{ table }} → {{ col }}</span>
-                      <button class="schema-override-remove" @click="removeIncrementColumn(table)" title="移除">×</button>
-                    </div>
-                  </div>
                 </template>
               </div>
 
@@ -1970,5 +2004,52 @@ padding: 8px 4px 4px;
 
 .schema-override-remove:hover {
   color: var(--color-danger, #ef4444);
+}
+/* ====== 增量同步方式选择（持续/仅一轮） ====== */
+.sync-mode-radio {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sync-mode-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition: border-color var(--transition-fast), background var(--transition-fast);
+}
+
+.sync-mode-option:hover {
+  border-color: var(--color-primary);
+}
+
+.sync-mode-option.checked {
+  border-color: var(--color-primary);
+  background: var(--color-primary-light);
+}
+
+.sync-mode-option .option-content {
+  display: flex;
+  align-items: center;
+}
+
+.sync-mode-option .option-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text);
+  margin-right: 8px;
+}
+
+.sync-mode-option .option-hint {
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+}
+
+.sync-advanced-toggle {
+  font-size: 12px;
 }
 </style>
