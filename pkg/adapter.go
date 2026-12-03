@@ -165,6 +165,29 @@ type ChunkRow struct {
 	Hash string `json:"hash"` // 整行指纹（服务端计算）
 }
 
+// SegmentParallelReader 可选能力：按主键范围切段的单表并行分页读取（PG 系实现）。
+//
+// 背景：大表迁移单线程"读→写"流水线受限于单连接吞吐。本接口支持将表
+// 按主键字典序均分为 N 段（NTILE 边界，一次索引扫描），N 个 worker 并行
+// "游标读取 + 写入"各自段内数据——单表迁移提速 N 倍（受源库 IO 与目标
+// 库写入吞吐上限约束）。范围条件使用与 v2.1.8 相同的"索引友好骨架"形式，
+// 确保段边界与游标都完整利用复合主键索引。
+//
+// 适用前提：表有主键（复合主键亦可）；行数达到并行阈值（切分扫描的
+// 成本在大表上才值得）；源库为 PG 系（写入端任意支持 UPSERT/INSERT 的库）。
+type SegmentParallelReader interface {
+	// SegmentBoundaries 将表按主键顺序均分为 segments 段，返回每段的
+	// 上界键（段 i 的字典序最大主键值，按段序排列；末段上界即全表最大值）。
+	// 实际返回段数可能少于请求（表行数少于段数时）。
+	SegmentBoundaries(ctx context.Context, tableName string, keyColumns []string, segments int) ([][]any, error)
+
+	// ReadDataSegment 按主键游标读取段内数据。
+	// lastKeys 为上一批末行主键值（nil 表示从段首开始），与 keyColumns 对应；
+	// endKeys 为本段上界键（nil 表示无上界），段内数据满足
+	// (start, end] 字典序范围且 ORDER BY keyColumns ASC。
+	ReadDataSegment(ctx context.Context, tableName string, keyColumns []string, lastKeys, endKeys []any, limit int) ([]Row, error)
+}
+
 // AdapterFactory 适配器工厂函数类型
 type AdapterFactory func() DatabaseAdapter
 

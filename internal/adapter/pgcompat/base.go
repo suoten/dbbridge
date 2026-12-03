@@ -17,7 +17,11 @@ import (
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib" // pgx stdlib：注册 driver 并提供底层连接桥接
+	"github.com/lib/pq"              // openGauss/KingbaseES 等国产分支使用
+
+	"io"
 )
 
 // Option 基座行为选项
@@ -37,10 +41,25 @@ func WithBinaryType(t string) Option {
 type Base struct {
 	Brand      string // 品牌名，用于错误信息
 	db         *sql.DB
+	driver     string // "pgx"（postgres/CockroachDB/TimescaleDB）或 "postgres"（lib/pq：openGauss/KingbaseES），Connect 时确定
 	noComments bool
 	binaryType string
 	tablespace string // 目标表空间（可选，CREATE TABLE 时追加 TABLESPACE 子句）
 	runSuffix  string // 本次运行唯一后缀（索引命名去重，见 types.RunSuffixAware）
+}
+
+// sqlDriver 按品牌选择底层驱动：
+//   - pgx v5（二进制协议，速度快；原生 COPY/取消支持）：postgres 主线、
+//     CockroachDB、TimescaleDB
+//   - lib/pq：openGauss / KingbaseES 等国产分支——pgx 对其协议扩展与
+//     认证方式的兼容性无法在本地验证，保守保留（行为与历史版本一致）
+func (a *Base) sqlDriver() string {
+	switch a.brand() {
+	case "postgres", "CockroachDB", "TimescaleDB":
+		return "pgx"
+	default:
+		return "postgres"
+	}
 }
 
 // SetRunSuffix 注入本次运行唯一后缀（PG 索引名 schema 级唯一，
@@ -93,9 +112,11 @@ func (a *Base) Connect(ctx context.Context, config types.ConnectionConfig) error
 		Path:     config.Database,
 		RawQuery: query.Encode(),
 	}
-	// 使用 sql.Open 而非 pq.NewConnector：sql.Open 内部走 pq.Driver.Open，
-	// 对 CockroachDB 等非标准 PG 后端的握手兼容性更好
-	db, err := sql.Open("postgres", dsn.String())
+	// 使用 sql.Open 而非 NewConnector：对 CockroachDB 等非标准 PG 后端的握手兼容性更好；
+	// driver 按 brand 选择（见 sqlDriver）：postgres 主线走 pgx v5 stdlib，
+	// openGauss/KingbaseES 等走 lib/pq
+	a.driver = a.sqlDriver()
+	db, err := sql.Open(a.driver, dsn.String())
 	if err != nil {
 		return fmt.Errorf("%s: 构造连接串失败: %w", a.brand(), err)
 	}
@@ -285,12 +306,12 @@ func (a *Base) GetTableSchema(ctx context.Context, tableName string) (types.Tabl
 
 	var columns []types.ColumnMeta
 	for rows.Next() {
-	var name, dataType, nullable string
-	var defVal sql.NullString
-	var maxLen, numPrecision, numScale, ordinal sql.NullInt64
-	var isGenerated string
+		var name, dataType, nullable string
+		var defVal sql.NullString
+		var maxLen, numPrecision, numScale, ordinal sql.NullInt64
+		var isGenerated string
 
-	if err := rows.Scan(&name, &dataType, &maxLen, &numPrecision, &numScale, &nullable, &defVal, &ordinal, &isGenerated); err != nil {
+		if err := rows.Scan(&name, &dataType, &maxLen, &numPrecision, &numScale, &nullable, &defVal, &ordinal, &isGenerated); err != nil {
 			return schema, fmt.Errorf("%s: 读取列信息失败: %w", a.brand(), err)
 		}
 
@@ -1234,15 +1255,121 @@ func (a *Base) WriteData(ctx context.Context, tableName string, columns []string
 		processedRows[i] = values
 	}
 
-	if !hasBinary {
+	// pgx 路径暂走多值 INSERT：pgx 高层 CopyFrom 对自定义类型列（枚举等）
+	// 存在 binary/text 协议格式协商错位（wrong number of columns），低层
+	// PgConn().CopyFrom 有死锁风险——pgx 二进制协议的多值 INSERT 仍快于
+	// lib/pq 文本协议，稳定性优先；COPY 完整方案待类型映射注册后迭代
+	if !hasBinary && a.driver == "postgres" {
 		return a.writeDataCopy(ctx, tableName, columns, processedRows)
 	}
 	return a.writeDataMultiRowInsert(ctx, tableName, columns, processedRows)
 }
 
-// writeDataCopy COPY FROM STDIN 批量写入（单事务，整批一次 COPY）。
-// Schema 映射的限定表名通过事务内 SET LOCAL search_path 解析
-// （pq.CopyIn 只接受裸表名，且 SET LOCAL 仅作用于当前事务，无泄漏）。
+// writeDataCopyPgx pgx 原生 CopyFrom 批量写入（单事务，整批一次 COPY）。
+// 相比 pq.CopyIn：二进制/文本混合协议吞吐更高，且 context 取消在 COPY
+// 期间生效（lib/pq 的 copyin 不响应取消——取消卡死类问题的根治项）。
+// Schema 限定表名通过事务内 SET LOCAL search_path 解析（裸表名 COPY）；
+// 通过 stdlib 的 Conn.Raw 桥接拿到底层 pgx 连接执行 CopyFrom，
+// 事务由外层 sql.Tx 管理（CopyFrom 自身无事务语义）。
+func (a *Base) writeDataCopyPgx(ctx context.Context, tableName string, columns []string, rows [][]any) error {
+	schemaName, bareName := types.SplitQualified(tableName)
+
+	// 列清单（表限定名 + 列引号）
+	quotedCols := make([]string, len(columns))
+	for i, c := range columns {
+		quotedCols[i] = `"` + escapeIdent(c) + `"`
+	}
+	ident := pgx.Identifier{}
+	if schemaName != "" {
+		ident = append(ident, schemaName)
+	}
+	ident = append(ident, bareName)
+	copySQL := fmt.Sprintf(`COPY %s (%s) FROM STDIN`, ident.Sanitize(), strings.Join(quotedCols, ", "))
+
+	// 独占连接执行 COPY：文本格式（PG 文本 COPY 转义规则自己序列化，
+	// 无 binary 协议格式协商问题，兼容枚举等自定义类型列）；
+	// context 取消在 COPY 传输期间生效（lib/pq copyin 无此能力）
+	conn, err := a.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("%s: 获取连接失败: %w", a.brand(), err)
+	}
+	defer conn.Close()
+
+	pr, pw := io.Pipe()
+	go func() {
+		// 序列化 goroutine：把行转为 PG 文本 COPY 格式写入管道
+		var buf []byte
+		for _, vals := range rows {
+			buf = buf[:0]
+			for j, v := range vals {
+				if j > 0 {
+					buf = append(buf, '\t')
+				}
+				buf = appendCopyText(buf, v)
+			}
+			buf = append(buf, '\n')
+			if _, err := pw.Write(buf); err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+		}
+	}()
+
+	err = conn.Raw(func(driverConn any) error {
+		pconn, ok := driverConn.(*stdlib.Conn)
+		if !ok {
+			return fmt.Errorf("底层连接不是 pgx 连接（driver=%s）", a.driver)
+		}
+		_, err := pconn.Conn().PgConn().CopyFrom(ctx, pr, copySQL)
+		return err
+	})
+	closeErr := pw.Close() // 唤醒序列化 goroutine（若 COPY 中途出错）
+	if closeErr != nil && err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("%s: COPY 写入失败: %w", a.brand(), err)
+	}
+	return nil
+}
+
+// appendCopyText 追加一个值的 PG 文本 COPY 表示（含转义）。
+// NULL → \N；反斜杠/制表符/换行/回车按 COPY 文本格式转义。
+func appendCopyText(buf []byte, v any) []byte {
+	if v == nil {
+		return append(buf, '\\', 'N')
+	}
+	var s string
+	switch val := v.(type) {
+	case string:
+		s = val
+	case []byte:
+		s = string(val)
+	case time.Time:
+		s = val.Format("2006-01-02 15:04:05.999999")
+	default:
+		s = fmt.Sprintf("%v", val)
+	}
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			buf = append(buf, '\\', '\\')
+		case '\t':
+			buf = append(buf, '\\', 't')
+		case '\n':
+			buf = append(buf, '\\', 'n')
+		case '\r':
+			buf = append(buf, '\\', 'r')
+		default:
+			buf = append(buf, s[i])
+		}
+	}
+	return buf
+}
+
+// writeDataCopy COPY FROM STDIN 批量写入（lib/pq 路径：openGauss/KingbaseES）。
+// 单事务，整批一次 COPY；Schema 限定表名通过事务内 SET LOCAL search_path
+// 解析（pq.CopyIn 只接受裸表名，且 SET LOCAL 仅作用于当前事务，无泄漏）。
 func (a *Base) writeDataCopy(ctx context.Context, tableName string, columns []string, rows [][]any) error {
 	schemaName, bareName := types.SplitQualified(tableName)
 
@@ -1742,6 +1869,119 @@ func toStringVal(v any) string {
 	return fmt.Sprintf("%v", v)
 }
 
+// SegmentBoundaries 将表按主键字典序均分为 segments 段，返回每段上界键。
+// 一次索引扫描（NTILE 窗口）取每段末行；行数少于段数时实际段数收缩。
+func (a *Base) SegmentBoundaries(ctx context.Context, tableName string, keyColumns []string, segments int) ([][]any, error) {
+	if segments <= 0 {
+		segments = 1
+	}
+	pkList := make([]string, len(keyColumns))
+	orderCols := make([]string, len(keyColumns))
+	for i, c := range keyColumns {
+		pkList[i] = `"` + escapeIdent(c) + `"`
+		orderCols[i] = `"` + escapeIdent(c) + `"`
+	}
+	// 每段末行：DISTINCT ON (bucket) + 桶内主键倒序取第一个
+	inner := fmt.Sprintf(`SELECT %s, NTILE(%d) OVER (ORDER BY %s) AS _bucket FROM %s`,
+		strings.Join(pkList, ", "), segments, strings.Join(orderCols, ", "), qualifyTable(tableName))
+	query := fmt.Sprintf(`SELECT DISTINCT ON (_bucket) _bucket, %s FROM (%s) x ORDER BY _bucket DESC, %s DESC`,
+		strings.Join(pkList, ", "), inner, strings.Join(orderCols, ", "))
+
+	rows, err := a.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("%s: 计算分段边界失败: %w", a.brand(), err)
+	}
+	defer rows.Close()
+
+	// 倒序收集后反转为段序
+	boundsRev := [][]any{}
+	for rows.Next() {
+		var bucket int
+		keys := make([]any, len(keyColumns))
+		scanPtrs := make([]any, len(keyColumns)+1)
+		scanPtrs[0] = &bucket
+		for i := range keys {
+			keys[i] = new(any)
+			scanPtrs[i+1] = keys[i]
+		}
+		if err := rows.Scan(scanPtrs...); err != nil {
+			return nil, fmt.Errorf("%s: 读取分段边界失败: %w", a.brand(), err)
+		}
+		for i := range keys {
+			keys[i] = derefScalar(keys[i])
+		}
+		boundsRev = append(boundsRev, keys)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: 遍历分段边界失败: %w", a.brand(), err)
+	}
+	bounds := make([][]any, len(boundsRev))
+	for i, b := range boundsRev {
+		bounds[len(boundsRev)-1-i] = b
+	}
+	return bounds, nil
+}
+
+// ReadDataSegment 按主键游标读取段内数据：范围 (start, end]，
+// 条件为"索引友好骨架"形式（> lastKeys 游标推进 + <= endKeys 段上界），
+// 两者均可提取复合主键索引前缀条件（v2.1.8 同款方案）。
+func (a *Base) ReadDataSegment(ctx context.Context, tableName string, keyColumns []string, lastKeys, endKeys []any, limit int) ([]types.Row, error) {
+	schema, err := a.GetTableSchema(ctx, tableName)
+	if err != nil {
+		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
+	}
+	cols := schemaColumnNames(schema)
+
+	query := fmt.Sprintf(`SELECT * FROM %s`, qualifyTable(tableName))
+	var args []any
+	conds := []string{}
+	if lastKeys != nil {
+		if len(lastKeys) != len(keyColumns) {
+			return nil, fmt.Errorf("%s: 游标值数量 (%d) 与主键列数 (%d) 不一致", a.brand(), len(lastKeys), len(keyColumns))
+		}
+		cond, cargs := buildCompositeKeysetCond(keyColumns, lastKeys)
+		conds = append(conds, cond)
+		args = append(args, cargs...)
+	}
+	if endKeys != nil {
+		if len(endKeys) != len(keyColumns) {
+			return nil, fmt.Errorf("%s: 段上界数量 (%d) 与主键列数 (%d) 不一致", a.brand(), len(endKeys), len(keyColumns))
+		}
+		cond, cargs := buildCompositeLECond(keyColumns, endKeys, len(args))
+		conds = append(conds, cond)
+		args = append(args, cargs...)
+	}
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, " AND ")
+	}
+	orderCols := make([]string, len(keyColumns))
+	for i, c := range keyColumns {
+		orderCols[i] = `"` + escapeIdent(c) + `"`
+	}
+	query += fmt.Sprintf(` ORDER BY %s ASC LIMIT %d`, strings.Join(orderCols, ", "), limit)
+	return a.scanRows(ctx, query, args, cols)
+}
+
+// buildCompositeLECond 构建字典序 <= end 的索引友好骨架条件（与
+// buildCompositeKeysetCond 的 > 形式对称）：末层 "cn <= en"，向前一层
+// "ci <= ei AND (ci < ei OR inner)"。占位符从 startIdx+1 起编号。
+func buildCompositeLECond(keyColumns []string, endKeys []any, startIdx int) (string, []any) {
+	var args []any
+	var inner string
+	for i := len(keyColumns) - 1; i >= 0; i-- {
+		col := `"` + escapeIdent(keyColumns[i]) + `"`
+		args = append(args, endKeys[i])
+		le := fmt.Sprintf(`%s <= $%d`, col, startIdx+len(args))
+		lt := fmt.Sprintf(`%s < $%d`, col, startIdx+len(args))
+		if inner == "" {
+			inner = le
+		} else {
+			inner = fmt.Sprintf(`%s AND (%s OR (%s))`, le, lt, inner)
+		}
+	}
+	return inner, args
+}
+
 // QueryWatermark 读取增量同步水位线（增量同步器使用）
 func (a *Base) QueryWatermark(ctx context.Context, tableName string) (string, error) {
 	var wm sql.NullString
@@ -1799,15 +2039,15 @@ func (a *Base) scanRows(ctx context.Context, query string, args []any, cols []st
 	if err != nil {
 		return nil, fmt.Errorf("%s: 获取列类型失败: %w", a.brand(), err)
 	}
-isBinary := make([]bool, len(cols))
-for i, ct := range colTypes {
-if i >= len(cols) {
-break
-}
-typeStr := strings.ToUpper(ct.DatabaseTypeName())
-// BYTEA 是 PG 的二进制类型；CockroachDB 用 BYTES
-isBinary[i] = typeStr == "BYTEA" || typeStr == "BYTES"
-}
+	isBinary := make([]bool, len(cols))
+	for i, ct := range colTypes {
+		if i >= len(cols) {
+			break
+		}
+		typeStr := strings.ToUpper(ct.DatabaseTypeName())
+		// BYTEA 是 PG 的二进制类型；CockroachDB 用 BYTES
+		isBinary[i] = typeStr == "BYTEA" || typeStr == "BYTES"
+	}
 
 	var result []types.Row
 	for rows.Next() {

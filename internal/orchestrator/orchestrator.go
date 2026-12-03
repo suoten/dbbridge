@@ -1065,6 +1065,22 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			o.log("WARN", tableName, "表无主键/可用唯一索引，回退 OFFSET 分页：源库存在并发写入或执行计划变化时可能漏行/重复行，建议迁完后核对行数")
 		}
 
+		// ====== 单表并行分段：大表按主键切 N 段并行"读+写" ======
+		// 条件：源适配器支持分段读取 + 表有主键 + 行数达阈值（NTILE 切分
+		// 要全表扫一遍主键，小表不值得）；不满足时回退串行流水线。
+		// 段数取并发表数配置（clamp 2~8），段间行不相交可安全并发写入。
+		if segReader, okSeg := o.sourceAdapter.(types.SegmentParallelReader); okSeg &&
+			len(pkCols) > 0 && totalRows >= segmentParallelMinRows {
+			rows, err := o.migrateTableParallel(ctx, segReader, tableName, targetName, pkCols, totalRows)
+			if err != nil {
+				return processed, err
+			}
+			processed += rows
+			o.log("INFO", tableName, fmt.Sprintf("数据迁移完成, 已迁移 %d 行（分段并行）", processed))
+			o.finalizeTableData(ctx, tableName, targetName, schema, deferredIndexDDLs)
+			return processed, nil
+		}
+
 		// ====== 双缓冲流水线：读取与写入并行 ======
 		// 串行"读一批→写一批"模式下读取与写入互相等待（LOB 大批尤其明显）；
 		// 改为 producer 预读下一批、consumer 写当前批，吞吐趋近两者耗时的较大者。
@@ -1193,29 +1209,168 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 
 		o.log("INFO", tableName, fmt.Sprintf("数据迁移完成, 已迁移 %d 行", processed))
 
-		// 延后索引：数据迁移完成后统一创建（DeferIndexes 模式）
-		if len(deferredIndexDDLs) > 0 {
-			o.log("INFO", tableName, fmt.Sprintf("开始创建 %d 个延后索引...", len(deferredIndexDDLs)))
-			for _, stmt := range deferredIndexDDLs {
-				if err := o.targetAdapter.ExecContext(ctx, stmt); err != nil {
-					o.log("WARN", tableName, fmt.Sprintf("创建延后索引失败（数据已迁移，可手动补建）: %v (SQL: %s)", err, truncate(stmt, 200)))
-				}
-			}
-			o.log("INFO", tableName, "延后索引创建完成")
-		}
-
-		// 自增序列修复：显式插入自增列不会推进种子（MSSQL IDENTITY / PG SERIAL），
-		// 不修复的话目标库下一条自动 INSERT 会主键冲突。失败只告警不阻断迁移结果。
-		if fixer, ok := o.targetAdapter.(types.SequenceFixer); ok {
-			if err := fixer.FixAutoIncrementSequences(ctx, targetName, schema.Columns); err != nil {
-				o.log("WARN", tableName, fmt.Sprintf("自增序列修复失败（后续 INSERT 可能主键冲突）: %v", err))
-			} else {
-				o.log("INFO", tableName, "自增序列已重置到当前最大值")
-			}
-		}
+		// 公共收尾：延后索引 + 自增序列修复（并行分段路径同样调用）
+		o.finalizeTableData(ctx, tableName, targetName, schema, deferredIndexDDLs)
 	}
 
 	return processed, nil
+}
+
+// segmentParallelMinRows 单表并行分段的行数阈值：NTILE 切分要全表扫一遍
+// 主键，小表上切分成本高于收益，行数不足时走串行流水线。
+const segmentParallelMinRows = 50000
+
+// migrateTableParallel 单表并行分段迁移：按主键字典序切 N 段
+//（NTILE 边界一次索引扫描），每段一个 worker 并行"游标读取 + 写入"。
+// 段间行不相交（(prev, cur] 半开区间）可安全并发写入；
+// 任一段失败即整表失败，其余段跑完后返回首个错误。
+func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types.SegmentParallelReader,
+	tableName, targetName string, pkCols []string, totalRows int64) (int64, error) {
+
+	segments := o.config.Concurrency
+	if segments < 2 {
+		segments = 2
+	}
+	if segments > 8 {
+		segments = 8
+	}
+	bounds, err := segReader.SegmentBoundaries(ctx, tableName, pkCols, segments)
+	if err != nil {
+		return 0, fmt.Errorf("计算分段边界失败: %w", err)
+	}
+	if len(bounds) < 2 {
+		// 行数不足以切分（理论上不会到此：入口有行数阈值），回退串行由调用方处理
+		return 0, fmt.Errorf("分段数不足 (%d)，请重试", len(bounds))
+	}
+	o.log("INFO", tableName, fmt.Sprintf("大表启用分段并行迁移：%d 段（每段 %d 行均值）", len(bounds), totalRows/int64(len(bounds))))
+
+	schema, err := o.sourceAdapter.GetTableSchema(ctx, tableName)
+	if err != nil {
+		return 0, fmt.Errorf("获取源表结构失败: %w", err)
+	}
+	// 写入列：排除生成列
+	columns := make([]string, 0, len(schema.Columns))
+	for _, c := range schema.Columns {
+		if !c.Generated {
+			columns = append(columns, c.Name)
+		}
+	}
+
+	var mu sync.Mutex
+	var processed int64
+	var firstErr error
+	var wg sync.WaitGroup
+
+	prev := []any(nil)
+	for segIdx := range bounds {
+		start, end := prev, bounds[segIdx]
+		prev = bounds[segIdx]
+		wg.Add(1)
+		go func(segIdx int, start, end []any) {
+			defer wg.Done()
+			// 段游标：首段从头（nil），其余段从上一段末行之后（> start）开始；
+			// 上界 = 本段末行（<= end），段间无缝无重叠
+			var lastKeys []any
+			if segIdx > 0 {
+				lastKeys = start
+			}
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				rows, err := segReader.ReadDataSegment(ctx, tableName, pkCols, lastKeys, end, o.config.BatchSize)
+				if err != nil {
+					if ctx.Err() != nil {
+						return // 取消中断不算失败
+					}
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("段 %d 读取失败: %w", segIdx+1, err)
+					}
+					mu.Unlock()
+					return
+				}
+				if len(rows) == 0 {
+					return // 段内游标靠空批结束
+				}
+
+				// 规范化时间值（同串行流水线）
+				for _, row := range rows {
+					for k, v := range row {
+						if s, ok := v.(string); ok {
+							if nv, changed := typeconv.NormalizeTimeValue(s); changed {
+								row[k] = nv
+							}
+						}
+					}
+				}
+
+				// 主键 NULL 防御：段游标无法推进导致死循环（同串行流水线）
+				last := rows[len(rows)-1]
+				lastKeys = make([]any, len(pkCols))
+				for i, c := range pkCols {
+					v := last[c]
+					if v == nil {
+						mu.Lock()
+						if firstErr == nil {
+							firstErr = fmt.Errorf("主键列 %s 存在 NULL 值，无法使用游标分页", c)
+						}
+						mu.Unlock()
+						return
+					}
+					lastKeys[i] = v
+				}
+
+				if err := o.targetAdapter.WriteData(ctx, targetName, columns, rows); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("段 %d 写入失败: %w", segIdx+1, err)
+					}
+					mu.Unlock()
+					return
+				}
+
+				mu.Lock()
+				processed += int64(len(rows))
+				cur := processed
+				mu.Unlock()
+				o.reportProgress(ctx, "data", tableName, cur, totalRows)
+			}
+		}(segIdx, start, end)
+	}
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return processed, fmt.Errorf("迁移已取消")
+	}
+	return processed, firstErr
+}
+
+// finalizeTableData 数据迁移完成后的公共收尾：延后索引创建 + 自增序列修复。
+// 并行分段路径与串行流水线路径共用。
+func (o *Orchestrator) finalizeTableData(ctx context.Context, tableName, targetName string,
+	schema types.TableSchema, deferredIndexDDLs []string) {
+
+	// 延后索引：数据迁移完成后统一创建（DeferIndexes 模式）
+	if len(deferredIndexDDLs) > 0 {
+		o.log("INFO", tableName, fmt.Sprintf("开始创建 %d 个延后索引...", len(deferredIndexDDLs)))
+		for _, stmt := range deferredIndexDDLs {
+			if err := o.targetAdapter.ExecContext(ctx, stmt); err != nil {
+				o.log("WARN", tableName, fmt.Sprintf("创建延后索引失败（数据已迁移，可手动补建）: %v (SQL: %s)", err, truncate(stmt, 200)))
+			}
+		}
+		o.log("INFO", tableName, "延后索引创建完成")
+	}
+
+	// 自增序列修复：显式插入自增列不会推进种子（MSSQL IDENTITY / PG SERIAL），
+	// 不修复的话目标库下一条自动 INSERT 会主键冲突。失败只告警不阻断迁移结果。
+	if fixer, ok := o.targetAdapter.(types.SequenceFixer); ok {
+		if err := fixer.FixAutoIncrementSequences(ctx, targetName, schema.Columns); err != nil {
+			o.log("WARN", tableName, fmt.Sprintf("自增序列修复失败（后续 INSERT 可能主键冲突）: %v", err))
+		} else {
+			o.log("INFO", tableName, "自增序列已重置到当前最大值")
+		}
+	}
 }
 
 // tryRollback 尝试回滚单张表到迁移前状态
