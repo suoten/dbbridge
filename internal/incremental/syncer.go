@@ -271,6 +271,9 @@ func (s *Syncer) syncTable(ctx context.Context, reader types.IncrementalReader,
 
 	targetName := s.resolveTargetName(tableName)
 
+	// 总行数：进度百分比展示用（统计失败为 0，前端降级为按行数展示）
+	totalRows, _ := s.source.GetRowCount(ctx, tableName)
+
 	// 增量列：显式配置优先，否则自动探测
 	incrCol, incrKind, err := s.pickIncrementColumn(tableName, schema)
 	if err != nil {
@@ -378,7 +381,7 @@ func (s *Syncer) syncTable(ctx context.Context, reader types.IncrementalReader,
 			return synced, fmt.Errorf("UPSERT 写入失败 (已同步 %d 行): %w", synced, err)
 		}
 		synced += int64(len(rows))
-		s.reportProgress(tableName, synced)
+		s.reportProgress(tableName, synced, totalRows)
 
 		// 游标推进：取本批末行的增量列与 tie 列组值
 		last := rows[len(rows)-1]
@@ -619,12 +622,14 @@ func cursorFromWatermark(watermark string, overlap time.Duration) (any, []any) {
 	return watermark, nil
 }
 
-// reportProgress 上报单表进度（增量轮询无固定总行数，按已处理行数展示）
-func (s *Syncer) reportProgress(tableName string, synced int64) {
+// reportProgress 上报单表进度（totalRows 从源表行数统计获取，失败为 0 时
+// 前端按"已处理行数"展示而非百分比）
+func (s *Syncer) reportProgress(tableName string, synced int64, totalRows int64) {
 	s.onProgress(types.ProgressInfo{
 		Phase:         "data",
 		CurrentTable:  tableName,
 		ProcessedRows: synced,
+		TotalRows:     totalRows,
 	})
 }
 

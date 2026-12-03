@@ -250,8 +250,10 @@ function logColor(level: string): string {
             />
           </svg>
           <div class="circular-center">
-            <!-- 保留两位小数：99.7% 四舍五入成 100% 会让用户误以为迁移已完成 -->
-            <span class="circular-percent">{{ progress.percent.toFixed(2) }}<small>%</small></span>
+            <!-- 保留两位小数：99.7% 四舍五入成 100% 会让用户误以为迁移已完成；
+                 总行数未知（0）时无法计算百分比，显示已处理行数避免误导性的 0.00% -->
+            <span v-if="progress.totalRows > 0" class="circular-percent">{{ progress.percent.toFixed(2) }}<small>%</small></span>
+            <span v-else class="circular-percent">{{ formatNumber(progress.processedRows) }}<small> 行</small></span>
             <span class="circular-phase">{{ getPhaseInfo(progress.phase).label }}</span>
           </div>
         </div>
