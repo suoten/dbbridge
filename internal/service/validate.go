@@ -45,6 +45,7 @@ type TableValidation struct {
 	Status        string   `json:"status"` // match / row_count_mismatch / sample_mismatch / missing_target / error
 	SourceRows    int64    `json:"sourceRows"`
 	TargetRows    int64    `json:"targetRows"`
+	Estimated     bool     `json:"estimated,omitempty"` // 行数为估算值（pg_class.reltuples），非精确 COUNT
 	Sampled       int      `json:"sampled"`                 // 实际抽样行数
 	Compared      int      `json:"compared"`                // 成功在目标库找到并比对的行数
 	MissingRows   []string `json:"missingRows,omitempty"`   // 目标库缺失的主键值
@@ -186,25 +187,37 @@ func (s *SQLService) validateTable(ctx context.Context, src, tgt types.DatabaseA
 		return tv
 	}
 
-	// 行数对比
-	srcRows, err := src.GetRowCount(ctx, table)
-	if err != nil {
-		tv.Status = "error"
-		tv.Error = "读取源库行数失败: " + err.Error()
-		return tv
-	}
-	tgtRows, err := tgt.GetRowCount(ctx, table)
-	if err != nil {
-		tv.Status = "error"
-		tv.Error = "读取目标库行数失败: " + err.Error()
-		return tv
-	}
-	tv.SourceRows = srcRows
-	tv.TargetRows = tgtRows
-	if srcRows != tgtRows {
-		tv.Status = "row_count_mismatch"
-		tv.Error = fmt.Sprintf("行数不一致: 源 %d, 目标 %d（可能迁移中断或迁移后源库有新写入）", srcRows, tgtRows)
-		// 行数不一致仍然继续抽样，帮用户定位差异范围
+	// 行数对比——"估算优先、精确复核"混合策略：
+	// 大表精确 COUNT(*) 是全表扫描（千万行秒级~分钟级），是全库校验慢的大头。
+	// 两侧先取优化器估算值（reltuples，毫秒级），估算一致（±2%）即视为行数
+	// 一致（标注 estimated，抽样比对仍逐行进行，数据正确性不降级）；估算不可用
+	// 或超容忍带时才回退精确 COUNT 复核。
+	srcEst, srcEstErr := estimatedRows(src, table)
+	tgtEst, tgtEstErr := estimatedRows(tgt, table)
+	if srcEstErr == nil && tgtEstErr == nil && withinTolerance(srcEst, tgtEst) {
+		tv.SourceRows = srcEst
+		tv.TargetRows = tgtEst
+		tv.Estimated = true
+	} else {
+		srcRows, err := src.GetRowCount(ctx, table)
+		if err != nil {
+			tv.Status = "error"
+			tv.Error = "读取源库行数失败: " + err.Error()
+			return tv
+		}
+		tgtRows, err := tgt.GetRowCount(ctx, table)
+		if err != nil {
+			tv.Status = "error"
+			tv.Error = "读取目标库行数失败: " + err.Error()
+			return tv
+		}
+		tv.SourceRows = srcRows
+		tv.TargetRows = tgtRows
+		if srcRows != tgtRows {
+			tv.Status = "row_count_mismatch"
+			tv.Error = fmt.Sprintf("行数不一致: 源 %d, 目标 %d（可能迁移中断或迁移后源库有新写入）", srcRows, tgtRows)
+			// 行数不一致仍然继续抽样，帮用户定位差异范围
+		}
 	}
 
 	// 抽样比对：需要单列主键/唯一列做行对齐
@@ -456,4 +469,38 @@ func formatValue(v any) string {
 		s = s[:47] + "..."
 	}
 	return s
+}
+
+// estimatedRows 获取表行数估算值（适配器支持且统计信息可用时）。
+// 估算值为 0 视为"无可靠统计"（从未 ANALYZE / 空表无法区分）返回错误，
+// 让调用方回退精确 COUNT。
+func estimatedRows(adapter types.DatabaseAdapter, table string) (int64, error) {
+	est, ok := adapter.(types.EstimatedRowCounter)
+	if !ok {
+		return 0, fmt.Errorf("不支持估算")
+	}
+	v, err := est.GetEstimatedRowCount(context.Background(), table)
+	if err != nil {
+		return 0, err
+	}
+	if v <= 0 {
+		return 0, fmt.Errorf("无可靠统计信息")
+	}
+	return v, nil
+}
+
+// withinTolerance 两侧估算是否在 ±2% 容忍带内
+func withinTolerance(a, b int64) bool {
+	if a == b {
+		return true
+	}
+	bigger := a
+	if b > a {
+		bigger = b
+	}
+	diff := a - b
+	if diff < 0 {
+		diff = -diff
+	}
+	return float64(diff)/float64(bigger) <= 0.02
 }

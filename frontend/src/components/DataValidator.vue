@@ -335,10 +335,12 @@ const compatAllOk = computed(() =>
             <Table2 :size="14" />
             <span class="report-table-name">{{ t.table }}</span>
             <span class="report-status" :class="'st-' + t.status">{{ statusLabel(t.status) }}</span>
+            <span v-if="t.estimated" class="report-estimated" title="行数为优化器估算值（统计信息），非精确 COUNT">≈</span>
           </div>
           <div class="report-row-detail">
             <span>源 {{ t.sourceRows }} 行</span>
             <span>目标 {{ t.targetRows }} 行</span>
+            <span v-if="t.estimated" style="color: var(--color-text-tertiary);">（行数为估算值，±2% 容忍）</span>
             <span v-if="t.sampled > 0">抽样 {{ t.sampled }} 行</span>
             <span v-if="t.compared > 0">比对 {{ t.compared }} 行</span>
           </div>
@@ -790,4 +792,11 @@ const compatAllOk = computed(() =>
   background: var(--color-primary);
   border-color: var(--color-primary);
   color: #fff;
+}
+
+/* 估算标注 */
+.report-estimated {
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+  margin-left: 4px;
 }

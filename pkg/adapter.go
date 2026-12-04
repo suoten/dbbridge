@@ -241,3 +241,11 @@ type PreflightResult struct {
 type TableFilterSetter interface {
 	SetTableFilters(filters map[string]string)
 }
+
+// EstimatedRowCounter 可选能力：返回表行数估算值（来自优化器统计信息，
+// 毫秒级返回，不扫描表）。校验等场景先按估算值快速比对，差异超出
+// 容忍带再回退精确 COUNT 复核。估算值依赖统计信息新鲜度（ANALYZE），
+// 返回 0 表示无可靠统计（调用方应回退精确计数）。
+type EstimatedRowCounter interface {
+	GetEstimatedRowCount(ctx context.Context, tableName string) (int64, error)
+}

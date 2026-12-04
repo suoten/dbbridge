@@ -582,6 +582,26 @@ ORDER BY kcu.ordinal_position
 }
 
 // GetRowCount 获取表的行数
+// GetEstimatedRowCount 返回表行数估算值（pg_class.reltuples，毫秒级）。
+// 依赖统计信息新鲜度：迁移后需 ANALYZE 更新；从未收集（-1）时归 0 返回
+//（调用方应回退精确 COUNT，避免用不可靠估算造成误判）。
+func (a *Base) GetEstimatedRowCount(ctx context.Context, tableName string) (int64, error) {
+	schemaName, bare := types.SplitQualified(tableName)
+	var regclass string
+	if schemaName != "" {
+		regclass = fmt.Sprintf(`"%s"."%s"`, escapeIdent(schemaName), escapeIdent(bare))
+	} else {
+		regclass = fmt.Sprintf(`"%s"`, escapeIdent(bare))
+	}
+	query := fmt.Sprintf(`SELECT GREATEST(reltuples, 0)::bigint FROM pg_class WHERE oid = to_regclass('%s')::oid`, regclass)
+	var est int64
+	err := a.db.QueryRowContext(ctx, query).Scan(&est)
+	if err != nil {
+		return 0, fmt.Errorf("%s: 获取估算行数失败: %w", a.brand(), err)
+	}
+	return est, nil
+}
+
 func (a *Base) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	var count int64
 	where, _ := a.whereFilterFor(tableName)

@@ -1412,6 +1412,15 @@ func (o *Orchestrator) finalizeTableData(ctx context.Context, tableName, targetN
 			o.log("INFO", tableName, "自增序列已重置到当前最大值")
 		}
 	}
+
+	// 目标端统计信息更新（ANALYZE）：数据校验的估算行数与目标端查询计划
+	// 都依赖 pg_class.reltuples——COPY 大量数据后统计信息是旧的，不更新会导致
+	// 校验的估算比对全部回退精确 COUNT（慢）甚至误报不一致。失败仅告警。
+	if err := o.targetAdapter.ExecContext(ctx, fmt.Sprintf(`ANALYZE %s`, targetName)); err != nil {
+		o.log("WARN", tableName, fmt.Sprintf("更新目标表统计信息失败（不影响迁移结果，可手动 ANALYZE）: %v", err))
+	} else {
+		o.log("INFO", tableName, "目标表统计信息已更新（ANALYZE）")
+	}
 }
 
 // tryRollback 尝试回滚单张表到迁移前状态
