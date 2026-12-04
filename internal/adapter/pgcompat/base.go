@@ -1962,8 +1962,14 @@ func (a *Base) SegmentBoundaries(ctx context.Context, tableName string, keyColum
 	// 每段末行：DISTINCT ON (bucket) + 桶内主键倒序取第一个
 	inner := fmt.Sprintf(`SELECT %s, NTILE(%d) OVER (ORDER BY %s) AS _bucket FROM %s`,
 		strings.Join(pkList, ", "), segments, strings.Join(orderCols, ", "), qualifyTable(tableName))
-	query := fmt.Sprintf(`SELECT DISTINCT ON (_bucket) _bucket, %s FROM (%s) x ORDER BY _bucket DESC, %s DESC`,
-		strings.Join(pkList, ", "), inner, strings.Join(orderCols, ", "))
+	// 每列独立附加 DESC——不能只在末列加（此前 "ORDER BY _bucket DESC, c1, c2 DESC"
+	// 的 c1 是 ASC，组内排序错乱导致段边界错误、段范围交错，静默漏迁一半数据）
+	orderColsDesc := make([]string, len(orderCols))
+	for i, c := range orderCols {
+		orderColsDesc[i] = c + ` DESC`
+	}
+	query := fmt.Sprintf(`SELECT DISTINCT ON (_bucket) _bucket, %s FROM (%s) x ORDER BY _bucket DESC, %s`,
+		strings.Join(pkList, ", "), inner, strings.Join(orderColsDesc, ", "))
 
 	rows, err := a.db.QueryContext(ctx, query)
 	if err != nil {
