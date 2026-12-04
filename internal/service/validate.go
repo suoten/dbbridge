@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	types "dbbridge/pkg"
@@ -31,10 +32,10 @@ func NewSQLService() *SQLService {
 
 // ValidateRequest 数据校验请求
 type ValidateRequest struct {
-	Source     types.ConnectionConfig `json:"source"`
-	Target     types.ConnectionConfig `json:"target"`
-	Tables       []string               `json:"tables,omitempty"`     // 空 = 源库全部表
-	SampleSize   int                    `json:"sampleSize,omitempty"` // 每表抽样行数，默认 100
+	Source       types.ConnectionConfig `json:"source"`
+	Target       types.ConnectionConfig `json:"target"`
+	Tables       []string               `json:"tables,omitempty"`       // 空 = 源库全部表
+	SampleSize   int                    `json:"sampleSize,omitempty"`   // 每表抽样行数，默认 100
 	TableFilters map[string]string      `json:"tableFilters,omitempty"` // 按表 WHERE 过滤（与迁移配置一致，源/目标同条件比对）
 }
 
@@ -123,15 +124,34 @@ func (s *SQLService) ValidateData(ctx context.Context, req ValidateRequest) *Val
 		}
 	}
 
-	for _, table := range tables {
+	// 多表并行校验：全库校验时每表要在源/目标各做一次精确 COUNT（PG 的
+	// COUNT 是全表扫描），几十张表串行累加特别慢——并发后整体耗时约降为
+	// 最慢一批的耗时。并发度 4（与迁移的并发表数对齐，避免两端连接过载）。
+	const validateConcurrency = 4
+	results := make([]TableValidation, len(tables))
+	sem := make(chan struct{}, validateConcurrency)
+	var wg sync.WaitGroup
+	cancelled := false
+	for i, table := range tables {
+		// 取消检查：发现取消即停止派发新任务，剩余表标记为已取消
 		if ctx.Err() != nil {
-			report.ErrorCount++
-			report.Tables = append(report.Tables, TableValidation{
-				Table: table, Status: "error", Error: "校验已取消",
-			})
-			break
+			cancelled = true
 		}
-		tv := s.validateTable(ctx, srcAdapter, tgtAdapter, table, req.SampleSize)
+		if cancelled {
+			results[i] = TableValidation{Table: table, Status: "error", Error: "校验已取消"}
+			continue
+		}
+		wg.Add(1)
+		go func(i int, table string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[i] = s.validateTable(ctx, srcAdapter, tgtAdapter, table, req.SampleSize)
+		}(i, table)
+	}
+	wg.Wait()
+
+	for _, tv := range results {
 		report.Tables = append(report.Tables, tv)
 		switch tv.Status {
 		case "match":
