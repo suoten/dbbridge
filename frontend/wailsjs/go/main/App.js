@@ -62,6 +62,18 @@ export function IncrementalPreflight(arg1, arg2, arg3) {
   return window['go']['main']['App']['IncrementalPreflight'](arg1, arg2, arg3);
 }
 
+export function ListWatermarks(arg1) {
+  return window['go']['main']['App']['ListWatermarks'](arg1);
+}
+
+export function SetWatermark(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['SetWatermark'](arg1, arg2, arg3, arg4);
+}
+
+export function DeleteWatermark(arg1, arg2) {
+  return window['go']['main']['App']['DeleteWatermark'](arg1, arg2);
+}
+
 export function IsMigrating() {
   return window['go']['main']['App']['IsMigrating']();
 }

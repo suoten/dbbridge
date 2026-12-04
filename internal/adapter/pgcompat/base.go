@@ -2453,3 +2453,58 @@ func quoteIdentifiers(cols []string) string {
 	}
 	return strings.Join(quoted, ", ")
 }
+
+// ListWatermarks 列出水位线状态表全部记录（按表名排序）
+func (a *Base) ListWatermarks(ctx context.Context) ([]types.WatermarkRecord, error) {
+	query := fmt.Sprintf(`SELECT table_name, incr_column, COALESCE(watermark, ''), COALESCE(updated_at::text, ''), COALESCE(synced_rows, 0)
+		FROM %s ORDER BY table_name`, types.SyncStateTableName)
+	rows, err := a.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("%s: 读取水位线失败: %w", a.brand(), err)
+	}
+	defer rows.Close()
+	var out []types.WatermarkRecord
+	for rows.Next() {
+		var r types.WatermarkRecord
+		if err := rows.Scan(&r.TableName, &r.IncrColumn, &r.Watermark, &r.UpdatedAt, &r.SyncedRows); err != nil {
+			return nil, fmt.Errorf("%s: 读取水位线行失败: %w", a.brand(), err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SetWatermark 手工设置基线（无状态表记录依赖唯一约束的顾虑：
+// 先删后插，兼容无唯一约束的历史状态表）
+func (a *Base) SetWatermark(ctx context.Context, tableName, incrColumn, watermark string) error {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("%s: 开启事务失败: %w", a.brand(), err)
+	}
+	fail := func(err error) error {
+		tx.Rollback()
+		return fmt.Errorf("%s: 设置水位线失败: %w", a.brand(), err)
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE table_name = $1`,
+		types.SyncStateTableName), tableName); err != nil {
+		return fail(err)
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (table_name, incr_column, watermark, updated_at, synced_rows)
+		VALUES ($1, $2, NULLIF($3, ''), now(), 0)`, types.SyncStateTableName),
+		tableName, incrColumn, watermark); err != nil {
+		return fail(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%s: 提交失败: %w", a.brand(), err)
+	}
+	return nil
+}
+
+// DeleteWatermark 删除指定表的水位线记录（下次增量将重新做基线）
+func (a *Base) DeleteWatermark(ctx context.Context, tableName string) error {
+	if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE table_name = $1`,
+		types.SyncStateTableName), tableName); err != nil {
+		return fmt.Errorf("%s: 删除水位线失败: %w", a.brand(), err)
+	}
+	return nil
+}

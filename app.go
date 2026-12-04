@@ -523,3 +523,87 @@ func (a *App) CheckCompatibility(req CheckCompatibilityRequest) *service.CompatR
 func (a *App) GenerateConnStrings(req ConnectionRequest) *service.ConnStrResult {
 	return a.sqlService.GenerateConnStrings(toConfig(req))
 }
+
+// ListWatermarks 列出目标库水位线记录
+func (a *App) ListWatermarks(target ConnectionRequest) types.WatermarkResult {
+	tgtCfg := toConfig(target)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	result := types.WatermarkResult{}
+	tgt := types.NewAdapter(tgtCfg.Type)
+	if tgt == nil {
+		result.Error = "不支持的目标数据库类型"
+		return result
+	}
+	if err := tgt.Connect(ctx, tgtCfg); err != nil {
+		result.Error = "连接目标库失败: " + err.Error()
+		return result
+	}
+	defer tgt.Close()
+	wm, ok := tgt.(types.WatermarkManager)
+	if !ok {
+		result.Error = "目标库不支持水位线管理（仅 PG 系）"
+		return result
+	}
+	records, err := wm.ListWatermarks(ctx)
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+	result.Records = records
+	return result
+}
+
+// SetWatermark 手工设置基线（列名+值）
+func (a *App) SetWatermark(target ConnectionRequest, tableName, incrColumn, watermark string) types.SimpleResult {
+	tgtCfg := toConfig(target)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	result := types.SimpleResult{}
+	tgt := types.NewAdapter(tgtCfg.Type)
+	if tgt == nil {
+		result.Error = "不支持的目标数据库类型"
+		return result
+	}
+	if err := tgt.Connect(ctx, tgtCfg); err != nil {
+		result.Error = "连接目标库失败: " + err.Error()
+		return result
+	}
+	defer tgt.Close()
+	wm, ok := tgt.(types.WatermarkManager)
+	if !ok {
+		result.Error = "目标库不支持水位线管理（仅 PG 系）"
+		return result
+	}
+	if err := wm.SetWatermark(ctx, tableName, incrColumn, watermark); err != nil {
+		result.Error = err.Error()
+	}
+	return result
+}
+
+// DeleteWatermark 删除水位线记录（下次增量重新做基线）
+func (a *App) DeleteWatermark(target ConnectionRequest, tableName string) types.SimpleResult {
+	tgtCfg := toConfig(target)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	result := types.SimpleResult{}
+	tgt := types.NewAdapter(tgtCfg.Type)
+	if tgt == nil {
+		result.Error = "不支持的目标数据库类型"
+		return result
+	}
+	if err := tgt.Connect(ctx, tgtCfg); err != nil {
+		result.Error = "连接目标库失败: " + err.Error()
+		return result
+	}
+	defer tgt.Close()
+	wm, ok := tgt.(types.WatermarkManager)
+	if !ok {
+		result.Error = "目标库不支持水位线管理（仅 PG 系）"
+		return result
+	}
+	if err := wm.DeleteWatermark(ctx, tableName); err != nil {
+		result.Error = err.Error()
+	}
+	return result
+}

@@ -137,6 +137,71 @@ const pgFamilyBoth = computed(
 )
 const incrementEnabled = computed(() => pgFamilyBoth.value && migrationConfig.value.syncMode === 'increment')
 const showSyncAdvanced = ref(false) // 增量同步高级选项折叠（按表增量列/轮询间隔）
+// ====== 水位线管理（查看/手工设置基线/删除）——雷诺建议"基线属性自定义" ======
+const showWatermarkPanel = ref(false)
+const wmLoading = ref(false)
+const wmRecords = ref<api.WatermarkRecord[]>([])
+const wmError = ref('')
+const wmTargetTable = ref('')
+const wmIncrColumn = ref('last_modified_date')
+const wmValue = ref('')
+const wmSaving = ref(false)
+
+async function loadWatermarks() {
+  if (wmLoading.value) return
+  wmLoading.value = true
+  wmError.value = ''
+  try {
+    const res = await api.ListWatermarks(targetConfig.value)
+    if (res.error) {
+      wmError.value = res.error
+      wmRecords.value = []
+    } else {
+      wmRecords.value = res.records || []
+    }
+  } catch (e: any) {
+    wmError.value = e?.message || String(e)
+  } finally {
+    wmLoading.value = false
+  }
+}
+
+async function saveWatermark() {
+  const t = wmTargetTable.value.trim()
+  const c = wmIncrColumn.value.trim()
+  const v = wmValue.value.trim()
+  if (!t || !c || !v) return
+  if (!confirm(`确认为 ${t} 设置基线？\n\n前提：目标端该表数据已完整（请先用数据校验确认），\n否则缺失数据将被永久跳过！`)) return
+  wmSaving.value = true
+  wmError.value = ''
+  try {
+    const res = await api.SetWatermark(targetConfig.value, t, c, v)
+    if (res.error) {
+      wmError.value = res.error
+    } else {
+      await loadWatermarks()
+    }
+  } catch (e: any) {
+    wmError.value = e?.message || String(e)
+  } finally {
+    wmSaving.value = false
+  }
+}
+
+async function removeWatermark(tableName: string) {
+  if (!confirm(`删除 ${tableName} 的水位线？下次增量同步将重新做全量基线。`)) return
+  wmError.value = ''
+  try {
+    const res = await api.DeleteWatermark(targetConfig.value, tableName)
+    if (res.error) {
+      wmError.value = res.error
+    } else {
+      await loadWatermarks()
+    }
+  } catch (e: any) {
+    wmError.value = e?.message || String(e)
+  }
+}
 const preflightLoading = ref(false)
 const preflightResult = ref<api.TablePreflight[]>([])
 const preflightError = ref('')
@@ -1020,6 +1085,46 @@ const isMigrationFlow = computed(() => activeTab.value !== 'backup')
                       </div>
                     </div>
                   </template>
+                  <!-- 水位线管理：查看/手工设置基线/删除（雷诺建议"基线属性自定义"） -->
+                  <button class="btn btn-ghost btn-sm" style="margin-top: 8px;"
+                    @click="showWatermarkPanel = !showWatermarkPanel; if (showWatermarkPanel) loadWatermarks()">
+                    <Database :size="13" />
+                    水位线管理（手工设置基线 / 清理记录）
+                  </button>
+                  <div v-if="showWatermarkPanel" class="watermark-panel">
+                    <p class="option-hint" style="margin: 0 0 8px;">
+                      手工设置基线 = 跳过基线直接进入增量。⚠️ 设置前必须确认目标端该表数据完整
+                      （用「数据校验」验证），否则缺失数据将被永久跳过。
+                    </p>
+                    <div v-if="wmError" class="option-hint" style="color: var(--color-danger); margin-bottom: 6px;">{{ wmError }}</div>
+                    <div class="wm-editor">
+                      <select class="input schema-override-table" v-model="wmTargetTable">
+                        <option value="" disabled>选择表</option>
+                        <option v-for="t in tables" :key="t.name" :value="t.name">{{ t.name }}</option>
+                      </select>
+                      <input class="input schema-override-schema" type="text" v-model="wmIncrColumn" placeholder="增量列名" />
+                      <input class="input schema-override-schema" type="text" v-model="wmValue" placeholder="基线值（如 2026-12-04 00:00:00）" />
+                      <button class="btn btn-ghost schema-override-add" @click="saveWatermark"
+                        :disabled="!wmTargetTable || !wmIncrColumn.trim() || !wmValue.trim() || wmSaving">
+                        {{ wmSaving ? '保存中...' : '设置基线' }}
+                      </button>
+                    </div>
+                    <div class="wm-list" v-if="wmRecords.length > 0">
+                      <div class="wm-row wm-head">
+                        <span>表名</span><span>增量列</span><span>水位线</span><span>更新时间</span><span>行数</span><span></span>
+                      </div>
+                      <div v-for="r in wmRecords" :key="r.tableName" class="wm-row">
+                        <span class="wm-table">{{ r.tableName }}</span>
+                        <span>{{ r.incrColumn }}</span>
+                        <span>{{ r.watermark || '（未基线）' }}</span>
+                        <span>{{ r.updatedAt }}</span>
+                        <span>{{ r.syncedRows }}</span>
+                        <button class="schema-override-remove" @click="removeWatermark(r.tableName)" title="删除（下次增量重新基线）">×</button>
+                      </div>
+                    </div>
+                    <p v-else-if="!wmLoading" class="option-hint" style="margin: 6px 0 0;">暂无水位线记录</p>
+                  </div>
+
                   <p class="option-hint" style="margin: 6px 0 0;">
                     增量列自动探测：优先 updated_at/modify_time 等时间戳列（能捕获更新），其次自增主键（仅新增）。
                     源端 DELETE 不会同步；首次运行自动完成全量基线。
@@ -2111,6 +2216,49 @@ padding: 8px 4px 4px;
 .schema-override-remove:hover {
   color: var(--color-danger, #ef4444);
 }
+/* ====== 水位线管理面板 ====== */
+.watermark-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+}
+
+.wm-editor {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.wm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wm-row {
+  display: grid;
+  grid-template-columns: 2fr 1.2fr 1.6fr 1.6fr 0.8fr 30px;
+  gap: 8px;
+  align-items: center;
+  font-size: 12px;
+  padding: 4px 8px;
+}
+
+.wm-row.wm-head {
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  border-bottom: 1px solid var(--color-border-light);
+}
+
+.wm-table {
+  font-family: var(--font-mono);
+  word-break: break-all;
+}
+
 /* ====== 增量预检结果 ====== */
 .preflight-list {
   margin-top: 8px;

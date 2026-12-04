@@ -485,3 +485,33 @@ function subscribePoller(
     releasePoller()
   }
 }
+
+// WatermarkRecord 水位线记录
+export interface WatermarkRecord {
+  tableName: string
+  incrColumn: string
+  watermark: string
+  updatedAt: string
+  syncedRows: number
+}
+
+// ListWatermarks 列出目标库水位线记录
+export async function ListWatermarks(target: ConnectionConfig): Promise<{ records?: WatermarkRecord[]; error?: string }> {
+  const app = wailsApp()
+  if (app) return app.ListWatermarks(target)
+  return postJSON('/api/incremental/watermarks/list', { target })
+}
+
+// SetWatermark 手工设置基线（列名+值）
+export async function SetWatermark(target: ConnectionConfig, tableName: string, incrColumn: string, watermark: string): Promise<{ ok?: boolean; error?: string }> {
+  const app = wailsApp()
+  if (app) return app.SetWatermark(target, tableName, incrColumn, watermark)
+  return postJSON('/api/incremental/watermarks/set', { target, tableName, incrColumn, watermark })
+}
+
+// DeleteWatermark 删除水位线记录（下次增量重新做基线）
+export async function DeleteWatermark(target: ConnectionConfig, tableName: string): Promise<{ ok?: boolean; error?: string }> {
+  const app = wailsApp()
+  if (app) return app.DeleteWatermark(target, tableName)
+  return postJSON('/api/incremental/watermarks/delete', { target, tableName })
+}

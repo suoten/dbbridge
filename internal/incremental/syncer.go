@@ -38,7 +38,7 @@ var errNoIncrementColumn = errors.New("no increment column")
 
 // 增量同步状态表：水位线按表持久化在目标库。
 // watermark 存文本形式（时间戳/数值统一），绑定参数时 PG 按列类型隐式转换。
-const stateTableName = "_dbbridge_sync_state"
+const stateTableName = types.SyncStateTableName // 水位线状态表名（常量收敛到 types，供水位线管理共用）
 
 const createStateTableSQL = `CREATE TABLE IF NOT EXISTS ` + stateTableName + ` (
 	table_name  text PRIMARY KEY,

@@ -82,6 +82,9 @@ func Run(port int, assets embed.FS, version string) {
 	mux.HandleFunc("/api/schema", s.handleSchema)
 	mux.HandleFunc("/api/migrate", s.handleMigrate)
 	mux.HandleFunc("/api/incremental/preflight", s.handleIncrementalPreflight)
+	mux.HandleFunc("/api/incremental/watermarks/list", s.handleWatermarkList)
+	mux.HandleFunc("/api/incremental/watermarks/set", s.handleWatermarkSet)
+	mux.HandleFunc("/api/incremental/watermarks/delete", s.handleWatermarkDelete)
 	mux.HandleFunc("/api/cancel", s.handleCancel)
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/progress", s.handleProgress)
@@ -329,6 +332,126 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"running": s.mig.IsRunning()})
+}
+
+// handleWatermarkList 列出目标库水位线状态表记录
+func (s *Server) handleWatermarkList(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req struct {
+		Target types.ConnectionConfig `json:"target"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+
+	tgt := types.NewAdapter(req.Target.Type)
+	if tgt == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "不支持的目标数据库类型"})
+		return
+	}
+	if err := tgt.Connect(ctx, req.Target); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "连接目标库失败: " + err.Error()})
+		return
+	}
+	defer tgt.Close()
+
+	wm, ok := tgt.(types.WatermarkManager)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "目标库不支持水位线管理（仅 PG 系）"})
+		return
+	}
+	records, err := wm.ListWatermarks(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"records": records})
+}
+
+// handleWatermarkSet 手工设置基线（列名+值），跳过基线直接进入增量
+func (s *Server) handleWatermarkSet(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req struct {
+		Target     types.ConnectionConfig `json:"target"`
+		TableName  string                 `json:"tableName"`
+		IncrColumn string                 `json:"incrColumn"`
+		Watermark  string                 `json:"watermark"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if req.TableName == "" || req.IncrColumn == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "表名与增量列不能为空"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+
+	tgt := types.NewAdapter(req.Target.Type)
+	if tgt == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "不支持的目标数据库类型"})
+		return
+	}
+	if err := tgt.Connect(ctx, req.Target); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "连接目标库失败: " + err.Error()})
+		return
+	}
+	defer tgt.Close()
+
+	wm, ok := tgt.(types.WatermarkManager)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "目标库不支持水位线管理（仅 PG 系）"})
+		return
+	}
+	if err := wm.SetWatermark(ctx, req.TableName, req.IncrColumn, req.Watermark); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleWatermarkDelete 删除水位线记录（下次增量重新做基线）
+func (s *Server) handleWatermarkDelete(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req struct {
+		Target    types.ConnectionConfig `json:"target"`
+		TableName string                 `json:"tableName"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+
+	tgt := types.NewAdapter(req.Target.Type)
+	if tgt == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "不支持的目标数据库类型"})
+		return
+	}
+	if err := tgt.Connect(ctx, req.Target); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "连接目标库失败: " + err.Error()})
+		return
+	}
+	defer tgt.Close()
+
+	wm, ok := tgt.(types.WatermarkManager)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{"error": "目标库不支持水位线管理（仅 PG 系）"})
+		return
+	}
+	if err := wm.DeleteWatermark(ctx, req.TableName); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // handleIncrementalPreflight 增量同步预检：探测勾选表的增量能力并给出推荐

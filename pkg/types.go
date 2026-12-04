@@ -342,3 +342,37 @@ type BackupInfo struct {
 	CreatedAt     string `json:"createdAt"`
 	Restored      bool   `json:"restored,omitempty"` // 是否已恢复
 }
+
+// SyncStateTableName 增量同步水位线状态表名（PG 系目标库）
+const SyncStateTableName = "_dbbridge_sync_state"
+
+// WatermarkRecord 水位线记录（增量同步状态表的一行）
+type WatermarkRecord struct {
+	TableName  string `json:"tableName"`
+	IncrColumn string `json:"incrColumn"`
+	Watermark  string `json:"watermark"` // 空串 = 已登记、基线未完成
+	UpdatedAt  string `json:"updatedAt"`
+	SyncedRows int64  `json:"syncedRows"`
+}
+
+// WatermarkManager 可选能力：水位线状态表的查询与手工管理
+// （查看 / 手工设置基线 / 删除记录）。手工设置基线用于"目标端数据
+// 已通过其他方式就位、跳过基线直接进入增量"的场景——调用方须先
+// 确认目标端数据完整，否则缺失数据将被永久跳过。
+type WatermarkManager interface {
+	ListWatermarks(ctx context.Context) ([]WatermarkRecord, error)
+	SetWatermark(ctx context.Context, tableName, incrColumn, watermark string) error
+	DeleteWatermark(ctx context.Context, tableName string) error
+}
+
+// WatermarkResult 水位线列表响应（桌面绑定）
+type WatermarkResult struct {
+	Records []WatermarkRecord `json:"records,omitempty"`
+	Error   string            `json:"error,omitempty"`
+}
+
+// SimpleResult 通用操作结果（桌面绑定）
+type SimpleResult struct {
+	OK    bool   `json:"ok,omitempty"`
+	Error string `json:"error,omitempty"`
+}
