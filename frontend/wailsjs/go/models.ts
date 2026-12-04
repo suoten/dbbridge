@@ -684,6 +684,7 @@ export namespace service {
 	    status: string;
 	    sourceRows: number;
 	    targetRows: number;
+	    estimated?: boolean;
 	    sampled: number;
 	    compared: number;
 	    missingRows?: string[];
@@ -700,6 +701,7 @@ export namespace service {
 	        this.status = source["status"];
 	        this.sourceRows = source["sourceRows"];
 	        this.targetRows = source["targetRows"];
+	        this.estimated = source["estimated"];
 	        this.sampled = source["sampled"];
 	        this.compared = source["compared"];
 	        this.missingRows = source["missingRows"];

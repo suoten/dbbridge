@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"dbbridge/internal/typeconv"
@@ -87,52 +88,87 @@ func (s *SQLService) CheckCompatibility(ctx context.Context, req CheckCompatPara
 		want[strings.TrimSpace(t)] = true
 	}
 
-	okCount, warnCount, errCount := 0, 0, 0
+	// 多表并行检查：每表要做 TableExists + 两侧 GetTableSchema（多次子
+	// 查询），几十张表串行累加慢——并发派发（度 4）后整体耗时约降为最慢
+	// 一批的耗时。结果按原表序保持。
+	const compatConcurrency = 4
+	type tableResult struct {
+		tr    CompatTableReport
+		count int // 状态计数：0=ok, 1=warning, 2=error
+	}
+	allTables := make([]string, 0, len(srcTables))
 	for _, tm := range srcTables {
 		if len(want) > 0 && !want[tm.Name] {
 			continue
 		}
-		tr := CompatTableReport{Table: tm.Name}
+		allTables = append(allTables, tm.Name)
+	}
 
-		exists, err := tgtAdapter.TableExists(ctx, tm.Name)
-		if err != nil {
-			tr.Items = append(tr.Items, CompatItem{
-				Category: "schema", Severity: "error",
-				Message: "检查目标表是否存在失败: " + err.Error(),
-			})
-		} else if !exists {
-			tr.Items = append(tr.Items, CompatItem{
-				Category: "schema", Severity: "error",
-				Message:    "目标库缺少该表",
-				Suggestion: "确认该表是否被排除在迁移范围外；若是意外缺失请重新迁移",
-			})
-		}
+	results := make([]tableResult, len(allTables))
+	sem := make(chan struct{}, compatConcurrency)
+	var wg sync.WaitGroup
+	for i, table := range allTables {
+		wg.Add(1)
+		go func(i int, table string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 
-		if len(tr.Items) == 0 {
-			tr.Items = append(tr.Items, compareTableSchemas(ctx, srcAdapter, tgtAdapter, tm.Name)...)
-		}
+			tr := CompatTableReport{Table: table}
 
-		// 表级状态：有 error 记 error，否则有 warning 记 warning，否则 ok
-		tr.Status = "ok"
-		for _, it := range tr.Items {
-			switch it.Severity {
-			case "error":
-				tr.Status = "error"
-			case "warning":
-				if tr.Status != "error" {
-					tr.Status = "warning"
+			exists, err := tgtAdapter.TableExists(ctx, table)
+			if err != nil {
+				tr.Items = append(tr.Items, CompatItem{
+					Category: "schema", Severity: "error",
+					Message: "检查目标表是否存在失败: " + err.Error(),
+				})
+			} else if !exists {
+				tr.Items = append(tr.Items, CompatItem{
+					Category: "schema", Severity: "error",
+					Message:    "目标库缺少该表",
+					Suggestion: "确认该表是否被排除在迁移范围外；若是意外缺失请重新迁移",
+				})
+			}
+
+			if len(tr.Items) == 0 {
+				tr.Items = append(tr.Items, compareTableSchemas(ctx, srcAdapter, tgtAdapter, table)...)
+			}
+
+			// 表级状态：有 error 记 error，否则有 warning 记 warning，否则 ok
+			tr.Status = "ok"
+			count := 0
+			for _, it := range tr.Items {
+				switch it.Severity {
+				case "error":
+					tr.Status = "error"
+				case "warning":
+					if tr.Status != "error" {
+						tr.Status = "warning"
+					}
 				}
 			}
-		}
-		switch tr.Status {
-		case "error":
+			switch tr.Status {
+			case "error":
+				count = 2
+			case "warning":
+				count = 1
+			}
+			results[i] = tableResult{tr: tr, count: count}
+		}(i, table)
+	}
+	wg.Wait()
+
+	okCount, warnCount, errCount := 0, 0, 0
+	for _, r := range results {
+		report.Tables = append(report.Tables, r.tr)
+		switch r.count {
+		case 2:
 			errCount++
-		case "warning":
+		case 1:
 			warnCount++
 		default:
 			okCount++
 		}
-		report.Tables = append(report.Tables, tr)
 	}
 
 	report.Summary = fmt.Sprintf("共检查 %d 张表：结构一致 %d / 有差异需关注 %d / 存在缺失或错误 %d",
