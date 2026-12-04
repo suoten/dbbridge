@@ -1290,6 +1290,20 @@ export namespace types {
 		}
 	}
 	
+	export class SimpleResult {
+	    ok?: boolean;
+	    error?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new SimpleResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.ok = source["ok"];
+	        this.error = source["error"];
+	    }
+	}
 	export class TableMeta {
 	    name: string;
 	    comment?: string;
@@ -1362,6 +1376,59 @@ export namespace types {
 	        this.triggers = this.convertValues(source["triggers"], TriggerMeta);
 	        this.partitionBy = source["partitionBy"];
 	        this.partitions = this.convertValues(source["partitions"], PartitionMeta);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
+	export class WatermarkRecord {
+	    tableName: string;
+	    incrColumn: string;
+	    watermark: string;
+	    updatedAt: string;
+	    syncedRows: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new WatermarkRecord(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.tableName = source["tableName"];
+	        this.incrColumn = source["incrColumn"];
+	        this.watermark = source["watermark"];
+	        this.updatedAt = source["updatedAt"];
+	        this.syncedRows = source["syncedRows"];
+	    }
+	}
+	export class WatermarkResult {
+	    records?: WatermarkRecord[];
+	    error?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new WatermarkResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.records = this.convertValues(source["records"], WatermarkRecord);
+	        this.error = source["error"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

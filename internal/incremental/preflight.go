@@ -5,11 +5,25 @@ package incremental
 
 import (
 	"context"
+	"strings"
 	"errors"
 	"fmt"
 
 	types "dbbridge/pkg"
 )
+
+// appendOnlyLikely 按表名特征猜测"只追加不修改"表型（日志/报文/时序类）。
+// 这类表自增主键即可安全做增量列（无 UPDATE 需要捕获）；业务表
+// （订单/配置/状态类）则必须时间戳列才能捕获 UPDATE。
+func appendOnlyLikely(table string) bool {
+	name := strings.ToLower(table)
+	for _, kw := range []string{"log", "message", "receive", "history", "record", "trace", "event", "_data", "raw"} {
+		if strings.Contains(name, kw) {
+			return true
+		}
+	}
+	return false
+}
 
 // PreflightTables 探测一批表的增量能力（只读，不做任何同步动作）。
 // source 必须已连接；config 用于解析按表增量列覆盖与目标表名映射。
@@ -40,10 +54,17 @@ func PreflightTables(ctx context.Context, source types.DatabaseAdapter, config t
 				pf.IncrementKind = "timestamp"
 				pf.Capture = "新增+更新"
 				pf.Suggestion = fmt.Sprintf("自动推荐增量列 %s（时间戳列）：可捕获新增与更新，推荐保持自动探测", incrCol)
+				if appendOnlyLikely(tableName) {
+					pf.Suggestion += "。该表名特征疑似只追加型（日志/报文/时序类），若确认无业务修改，也可改用自增主键（语义更简单，但仅捕获新增）"
+				}
 			} else {
 				pf.IncrementKind = "number"
 				pf.Capture = "仅新增"
-				pf.Suggestion = fmt.Sprintf("增量列 %s（自增主键）：只能捕获新增行，UPDATE 不会同步；若该表会被更新，建议增加 updated_at 类时间戳列", incrCol)
+				if appendOnlyLikely(tableName) {
+					pf.Suggestion = fmt.Sprintf("增量列 %s（自增主键）：该表名特征（日志/报文/时序类）表明大概率只追加不修改——若确认只追加，自增主键完全适用且不受业务改写影响", incrCol)
+				} else {
+					pf.Suggestion = fmt.Sprintf("增量列 %s（自增主键）：只能捕获新增行，UPDATE 不会同步；该表名不像只追加型（订单/配置类），若存在业务修改，请为表增加 updated_at 类时间戳列", incrCol)
+				}
 			}
 			out = append(out, pf)
 			continue

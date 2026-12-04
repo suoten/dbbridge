@@ -26,6 +26,10 @@ export function DeleteMigrationHistory(arg1) {
   return window['go']['main']['App']['DeleteMigrationHistory'](arg1);
 }
 
+export function DeleteWatermark(arg1, arg2) {
+  return window['go']['main']['App']['DeleteWatermark'](arg1, arg2);
+}
+
 export function GenerateConnStrings(arg1) {
   return window['go']['main']['App']['GenerateConnStrings'](arg1);
 }
@@ -62,24 +66,16 @@ export function IncrementalPreflight(arg1, arg2, arg3) {
   return window['go']['main']['App']['IncrementalPreflight'](arg1, arg2, arg3);
 }
 
-export function ListWatermarks(arg1) {
-  return window['go']['main']['App']['ListWatermarks'](arg1);
-}
-
-export function SetWatermark(arg1, arg2, arg3, arg4) {
-  return window['go']['main']['App']['SetWatermark'](arg1, arg2, arg3, arg4);
-}
-
-export function DeleteWatermark(arg1, arg2) {
-  return window['go']['main']['App']['DeleteWatermark'](arg1, arg2);
-}
-
 export function IsMigrating() {
   return window['go']['main']['App']['IsMigrating']();
 }
 
 export function LintSQL(arg1) {
   return window['go']['main']['App']['LintSQL'](arg1);
+}
+
+export function ListWatermarks(arg1) {
+  return window['go']['main']['App']['ListWatermarks'](arg1);
 }
 
 export function OpenInFolder(arg1) {
@@ -92,6 +88,10 @@ export function RestoreAllTables(arg1) {
 
 export function RestoreTable(arg1) {
   return window['go']['main']['App']['RestoreTable'](arg1);
+}
+
+export function SetWatermark(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['SetWatermark'](arg1, arg2, arg3, arg4);
 }
 
 export function StartMigration(arg1) {
