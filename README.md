@@ -18,6 +18,10 @@
 
 <p align="center"><strong>数据库迁移工具</strong></p>
 
+<p align="center">
+  <strong>简体中文</strong> | <a href="README.en.md">English</a>
+</p>
+
 > **填好连接信息，点击"开始迁移"，5 分钟搞定异构数据库迁移。**
 >
 > 无需安装 JDK，无需写配置文件，无需命令行操作——**双击运行，所见即所得**。
