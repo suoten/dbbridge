@@ -219,7 +219,11 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		var colDefault sql.NullString
 		var maxLen, numPrecision, numScale, ordinal, isIdentity sql.NullInt64
 		var comment sql.NullString
-		var isComputed sql.NullInt64
+		// sys.columns.is_computed 是 BIT：go-mssqldb 返回 bool，Scan 到
+		// NullInt64 会报 "converting driver.Value type bool to a int64"
+		//（Issue #4，SQL Server 2012 实测）——scan 到 any 再转换，
+		// 兼容不同驱动版本返回 bool 或 int64 的情况
+		var isComputed any
 
 		if err := rows.Scan(&name, &dataType, &nullable, &colDefault, &maxLen, &numPrecision, &numScale, &ordinal, &isIdentity, &comment, &isComputed); err != nil {
 			return schema, fmt.Errorf("MSSQL: 读取列信息失败: %w", err)
@@ -231,7 +235,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 			BaseType:  strings.ToUpper(dataType),
 			Nullable:  nullable == "YES",
 			Comment:   comment.String,
-			Generated: isComputed.Valid && isComputed.Int64 == 1,
+			Generated: boolFromDriverValue(isComputed),
 		}
 
 		// MSSQL 的 timestamp 类型是 rowversion（8 字节行版本二进制），
@@ -1230,4 +1234,21 @@ func buildPhysicalRowIDQuery(colList, escapedTable string, hasLastRowID bool) st
 	return fmt.Sprintf(
 		"SELECT %s, CONVERT(bigint, %s) AS _physrowid FROM %s ORDER BY CONVERT(bigint, %s) OFFSET 0 ROWS FETCH NEXT @p1 ROWS ONLY",
 		colList, mssqlPhysLoc, escapedTable, mssqlPhysLoc)
+}
+
+// boolFromDriverValue 将驱动返回的 BIT 列值统一转为 bool。
+// go-mssqldb 对 BIT 可能返回 bool（常见）或 []byte/int64（取决于
+// 连接参数与服务器版本），NULL 返回 nil。
+func boolFromDriverValue(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case int64:
+		return t == 1
+	case []byte:
+		s := strings.ToUpper(strings.TrimSpace(string(t)))
+		return s == "TRUE" || s == "1"
+	default:
+		return false
+	}
 }
