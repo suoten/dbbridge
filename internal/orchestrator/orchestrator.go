@@ -404,6 +404,11 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	if o.config.SQLFilePath != "" {
 		return report, fmt.Errorf("SQL 文件迁移模式暂未支持，请使用直连模式")
 	}
+	// 仅源库适配器（如 IoTDB）不能作为目标库：在连接任何数据库之前快速失败，
+	// 避免先建表/写入后才发现只读能力缺口，留下半成品。
+	if types.IsSourceOnly(o.config.Target.Type) {
+		return report, fmt.Errorf("目标数据库类型 %s 当前仅支持作为源库（只读），不能作为迁移目标", o.config.Target.Type)
+	}
 	// runCtx：fail-fast 或用户取消均可中止整个流水线；
 	// 父 ctx 仅在用户主动取消时关闭。
 	runCtx, runCancel := context.WithCancel(ctx)

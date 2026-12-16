@@ -229,4 +229,32 @@ func TestToMSSQLToSizeNVarChar(t *testing.T) {
 	}
 }
 
+func TestToIoTDB(t *testing.T) {
+	cases := []struct {
+		kind Kind
+		want string
+	}{
+		{KindTinyInt, "INT32"},
+		{KindInt, "INT32"},
+		{KindBigInt, "INT64"},
+		{KindDecimal, "DOUBLE"},
+		{KindFloat, "FLOAT"},
+		{KindDouble, "DOUBLE"},
+		{KindBool, "BOOLEAN"},
+		{KindVarChar, "STRING"},
+		{KindText, "TEXT"},
+		{KindBlob, "BLOB"},
+		{KindDate, "DATE"},
+		{KindDateTime, "TIMESTAMP"},
+		{KindTimestamp, "TIMESTAMP"},
+		{KindJSON, "TEXT"},
+		{KindUUID, "STRING"},
+	}
+	for _, c := range cases {
+		if got := ToIoTDB(c.kind, types.ColumnMeta{}); got != c.want {
+			t.Errorf("ToIoTDB(%s) = %q, want %q", c.kind, got, c.want)
+		}
+	}
+}
+
 func intPtr(i int) *int { return &i }

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go&logoColor=white" alt="Go">
+  <img src="https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white" alt="Go">
   <img src="https://img.shields.io/badge/Vue-3.5+-42b883?logo=vue.js&logoColor=white" alt="Vue">
   <img src="https://img.shields.io/badge/Wails-2.x-f6ad55?logo=go&logoColor=white" alt="Wails">
   <img src="https://img.shields.io/badge/License-AGPLv3-blue.svg" alt="License">
@@ -94,15 +94,23 @@ DBBridge 是一款**开源、免费、零依赖**的数据库迁移与 SQL 转�
 | **ScyllaDB** | ✅ | ✅ |
 | **InfluxDB** | ✅ | ✅ |
 | **TDengine** | ✅ | ✅ |
+| **Apache IoTDB** (2.0.x 表模型) | ✅（只读） | — |
 
 #### 第四阶段：桌面/文件型数据库
 | 数据库 | 作为源库 | 作为目标库 |
 |--------|:--------:|:--------:|
 | **Microsoft Access** (.mdb/.accdb) | ✅ (仅 Windows) | ✅ (仅 Windows) |
 
-> 以上 23 种数据库可以**任意两两互转**（N × N 组合）。
-> NoSQL/时序数据库（MongoDB/Redis/Cassandra/ScyllaDB/InfluxDB/TDengine）通过语义映射实现与关系型数据库的互转。
+> 以上 24 种数据库中，Apache IoTDB 当前仅支持作为只读源库；其余 23 种可以**任意两两互转**（N × N 组合）。
+> NoSQL/时序数据库（MongoDB/Redis/Cassandra/ScyllaDB/InfluxDB/TDengine/IoTDB）通过语义映射与关系型数据库互转；IoTDB 例外，仅支持作为源库。
 > Microsoft Access 仅在 Windows 上可用（需安装 Microsoft Access Database Engine ODBC 驱动），Linux/macOS 用户请先将 .mdb/.accdb 导出为 SQLite 或 MySQL 再迁移。
+
+#### Apache IoTDB（仅源库）
+
+- **版本与协议**：Apache IoTDB 2.0.x 表模型（在 2.0.8、2.0.10、2.0.12 上验证），使用官方 Go Native API，默认端口为 **6667**（不是 REST 端口 18080）；数据库名填写 IoTDB database，账号需具备读取权限。当前未提供 TLS 证书和多节点 NodeUrls 配置。
+- **能力范围**：当前只支持作为迁移**源库（只读）**。不能作为目标库，不支持写入、建表、备份恢复、触发器和存储过程；亦不支持 1.3.x/树模型、增量同步与 SQL 脚本转换/方言体检。
+- **数据映射**：TIME 列映射为 TIMESTAMP，并与全部 TAG 组成复合主键；ATTRIBUTE/FIELD 映射为普通可空列。TAG 的 STRING 按可索引的 VARCHAR 表达，其余 STRING 按 TEXT 表达，因此目标表的 TAG 列仍受目标数据库的索引长度限制。
+- **空 TAG**：IoTDB 物理上允许 TAG 为 NULL，但本适配器会拒绝包含 NULL TAG 的行并明确报错，不会静默补空值。
 
 ### 🛡️ 安全可靠
 - **迁移前自动备份**：目标库的同名表自动重命名为 `_bak_` 前缀
@@ -381,7 +389,7 @@ release/
 
 | 工具 | 版本 | 说明 |
 |------|------|------|
-| **Go** | 1.21+ | 后端语言 |
+| **Go** | 1.25+ | 后端语言 |
 | **Node.js** | 18+ | 前端构建 |
 | **Wails CLI** | v2.10+ | 桌面框架（开发模式用） |
 
@@ -750,6 +758,7 @@ powershell -ExecutionPolicy Bypass -File make-release.ps1 -Version 2.0.0
 - [go-sql-driver/mysql](https://github.com/go-sql-driver/mysql) — MySQL 驱动
 - [lib/pq](https://github.com/lib/pq) — PostgreSQL 驱动
 - [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) — 纯 Go 实现的 SQLite
+- [apache/iotdb-client-go](https://github.com/apache/iotdb-client-go) — Apache IoTDB Go Native API（只读源库）
 
 ---
 

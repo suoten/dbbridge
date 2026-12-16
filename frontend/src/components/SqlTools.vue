@@ -13,12 +13,13 @@ import {
 } from '@lucide/vue'
 import * as api from '../api'
 
-// 支持的方言列表（与后端 GetSupportedDatabases 一致）
+// 支持的方言列表（与后端 GetSupportedDatabases 一致，排除尚未支持 SQL 转换的只读源库）
 const dialects = ref<string[]>([])
 onMounted(async () => {
   try {
     const list = await api.GetSupportedDatabases()
-    if (Array.isArray(list)) dialects.value = list
+    // IoTDB 表模型当前只作为迁移源库接入，尚未实现 SQL 脚本转换/方言体检。
+    if (Array.isArray(list)) dialects.value = list.filter((d: string) => d !== 'iotdb')
   } catch {
     dialects.value = ['mysql', 'mariadb', 'tidb', 'oceanbase', 'dameng', 'postgres', 'opengauss', 'kingbase', 'cockroachdb', 'sqlite', 'mssql']
   }

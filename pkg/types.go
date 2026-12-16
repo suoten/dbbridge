@@ -36,6 +36,7 @@ const (
 	InfluxDB    DatabaseType = "influxdb"
 	TimescaleDB DatabaseType = "timescaledb"
 	TDengine    DatabaseType = "tdengine"
+	IoTDB       DatabaseType = "iotdb"
 
 	// 第四阶段：桌面/文件型数据库
 	Access DatabaseType = "access"

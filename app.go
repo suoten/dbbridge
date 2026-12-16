@@ -28,6 +28,7 @@ import (
 	_ "dbbridge/internal/adapter/cassandra"
 	_ "dbbridge/internal/adapter/db2"
 	_ "dbbridge/internal/adapter/influxdb"
+	_ "dbbridge/internal/adapter/iotdb"
 	_ "dbbridge/internal/adapter/mongodb"
 	_ "dbbridge/internal/adapter/mssql"
 	_ "dbbridge/internal/adapter/oracle"

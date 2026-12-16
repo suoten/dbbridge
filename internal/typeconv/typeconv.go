@@ -784,3 +784,39 @@ func ToTDengine(k Kind, col types.ColumnMeta) string {
 		return fallback(col, "NCHAR(255)")
 	}
 }
+
+// ToIoTDB 中立类型 → Apache IoTDB 2.0 表模型类型。
+//
+// 当前 IoTDB 适配器仅支持作为只读源库，MapType 由 DatabaseAdapter 接口要求保留；
+// 若未来补齐目标库写入，再按 TIME/TAG/FIELD 类别细分 STRING/TEXT。
+func ToIoTDB(k Kind, col types.ColumnMeta) string {
+	switch k {
+	case KindTinyInt, KindSmallInt, KindInt, KindYear:
+		return "INT32"
+	case KindBigInt:
+		return "INT64"
+	case KindDecimal:
+		// IoTDB 表模型没有 DECIMAL，用 DOUBLE 近似
+		return "DOUBLE"
+	case KindFloat:
+		return "FLOAT"
+	case KindDouble:
+		return "DOUBLE"
+	case KindBool, KindBit:
+		return "BOOLEAN"
+	case KindChar, KindVarChar, KindUUID:
+		return "STRING"
+	case KindText, KindJSON:
+		return "TEXT"
+	case KindBlob, KindBinary:
+		return "BLOB"
+	case KindDate:
+		return "DATE"
+	case KindTime, KindDateTime, KindTimestamp:
+		return "TIMESTAMP"
+	case KindEnum, KindSet:
+		return "STRING"
+	default:
+		return fallback(col, "STRING")
+	}
+}

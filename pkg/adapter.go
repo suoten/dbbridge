@@ -59,6 +59,14 @@ type DatabaseAdapter interface {
 	GenerateRoutineDDL(routine RoutineMeta, targetDialect DatabaseType) (string, error)
 }
 
+// SourceOnlyAdapter 可选能力：适配器仅支持作为迁移源库（只读），不能作为目标库。
+//
+// 用于当前只开放数据导出/读取能力的数据库（如 IoTDB 表模型）。编排器和备份服务
+// 会在启动前检查该能力，避免跑到目标建表或写入阶段才失败、留下半成品。
+type SourceOnlyAdapter interface {
+	SourceOnly() bool
+}
+
 // ForeignKeyDDLGenerator 可选能力：延后添加外键约束。
 //
 // 背景多张表并发迁移时，若建表 DDL 内联外键，被引用表可能尚未创建
@@ -214,6 +222,17 @@ func SupportedDatabases() []DatabaseType {
 		dbs = append(dbs, t)
 	}
 	return dbs
+}
+
+// IsSourceOnly 报告数据库类型是否声明为仅源库。未注册或未实现声明时返回 false，
+// 由后续的适配器注册/连接错误正常处理。
+func IsSourceOnly(dbType DatabaseType) bool {
+	adapter := NewAdapter(dbType)
+	if adapter == nil {
+		return false
+	}
+	sourceOnly, ok := adapter.(SourceOnlyAdapter)
+	return ok && sourceOnly.SourceOnly()
 }
 
 // TablePreflight 增量同步预检结果：单张表的增量能力探测与推荐。

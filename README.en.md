@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go&logoColor=white" alt="Go">
+  <img src="https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white" alt="Go">
   <img src="https://img.shields.io/badge/Vue-3.5+-42b883?logo=vue.js&logoColor=white" alt="Vue">
   <img src="https://img.shields.io/badge/Wails-2.x-f6ad55?logo=Wails" alt="Wails">
   <img src="https://img.shields.io/badge/License-AGPLv3-blue.svg" alt="License">
@@ -94,15 +94,23 @@ Ever run into these scenarios?
 | **ScyllaDB** | ✅ | ✅ |
 | **InfluxDB** | ✅ | ✅ |
 | **TDengine** | ✅ | ✅ |
+| **Apache IoTDB** (2.0.x table model) | ✅ (read-only) | — |
 
 #### Phase 4: Desktop/File Databases
 | Database | As Source | As Target |
 |----------|:---------:|:---------:|
 | **Microsoft Access** (.mdb/.accdb) | ✅ (Windows only) | ✅ (Windows only) |
 
-> All 23+ databases above support **any-to-any migration** (N × N combinations).
-> NoSQL/time-series databases (MongoDB/Redis/Cassandra/ScyllaDB/InfluxDB/TDengine) interoperate with relational databases via semantic mapping.
+> Of the 24 databases above, Apache IoTDB is currently supported only as a read-only source; the other 23 support **any-to-any migration** (N × N combinations).
+> NoSQL/time-series databases (MongoDB/Redis/Cassandra/ScyllaDB/InfluxDB/TDengine/IoTDB) interoperate with relational databases via semantic mapping; IoTDB is the exception and is source-only.
 > Microsoft Access is Windows-only (requires Microsoft Access Database Engine ODBC driver); Linux/macOS users should export .mdb/.accdb to SQLite or MySQL first.
+
+#### Apache IoTDB (source-only)
+
+- **Version and protocol**: Apache IoTDB 2.0.x table model (validated on 2.0.8, 2.0.10, and 2.0.12) through the official Go Native API. The default port is **6667** (not the REST port 18080). Set the database name to the IoTDB database; the account needs read access. TLS certificate settings and multi-node NodeUrls are not exposed yet.
+- **Scope**: Supported only as a **read-only source**. It cannot be a target and does not support writes, DDL, backup/restore, triggers, or routines. IoTDB 1.3.x/tree model, incremental sync, and SQL script conversion/dialect linting are not supported.
+- **Mapping**: TIME becomes TIMESTAMP and forms a composite key with all TAG columns; ATTRIBUTE/FIELD become ordinary nullable columns. STRING TAGs map to an indexable VARCHAR; other STRINGs map to TEXT, so target index key-length limits still apply to tag columns.
+- **Null tags**: IoTDB permits NULL tags, but this adapter rejects rows with a NULL primary-key tag and reports an explicit error instead of filling a value.
 
 ### 🛡️ Safe & Reliable
 - **Automatic pre-migration backup**: same-name tables in the target are renamed with a `_bak_` prefix
@@ -379,7 +387,7 @@ To compile from source (developers or security review):
 
 | Tool | Version | Notes |
 |------|---------|-------|
-| **Go** | 1.21+ | Backend language |
+| **Go** | 1.25+ | Backend language |
 | **Node.js** | 18+ | Frontend build |
 | **Wails CLI** | v2.10+ | Desktop framework (dev mode) |
 
@@ -752,6 +760,7 @@ This project is licensed under [AGPLv3](LICENSE).
 - [go-sql-driver/mysql](https://github.com/go-sql-driver/mysql) — MySQL driver
 - [jackc/pgx](https://github.com/jackc/pgx) / [lib/pq](https://github.com/lib/pq) — PostgreSQL drivers
 - [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) — Pure-Go SQLite
+- [apache/iotdb-client-go](https://github.com/apache/iotdb-client-go) — Apache IoTDB Go Native API (read-only source)
 
 ---
 

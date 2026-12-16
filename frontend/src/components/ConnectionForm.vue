@@ -69,6 +69,7 @@ const dbTypes = [
   { value: 'scylladb', label: 'ScyllaDB', icon: Database, group: '商业/NoSQL', experimental: true },
   { value: 'influxdb', label: 'InfluxDB', icon: Database, group: '商业/NoSQL', experimental: true },
   { value: 'tdengine', label: 'TDengine', icon: Database, group: '商业/NoSQL', experimental: true },
+  { value: 'iotdb', label: 'Apache IoTDB', icon: Database, group: '商业/NoSQL', experimental: true, sourceOnly: true },
   // 第四阶段：桌面/文件型数据库
   { value: 'access', label: 'Microsoft Access', icon: HardDrive, group: '桌面/文件型', experimental: true },
 ]
@@ -81,10 +82,18 @@ const isPostgresLike = computed(() => ['postgres', 'opengauss', 'kingbase', 'coc
 const isPostgres = isPostgresLike
 
 const selectedDbType = computed(() => dbTypes.find(t => t.value === props.modelValue.type))
+const isSourceOnlySelected = computed(
+  () => props.role === 'target' && (dbTypes.find(t => t.value === props.modelValue.type) as any)?.sourceOnly === true
+)
+// 只读源库（如 IoTDB 表模型）不允许作为目标库，目标侧隐藏入口，
+// 后端仍会做能力校验，防止 API/历史记录绕过前端。
+const visibleDbTypes = computed(() =>
+  props.role === 'target' ? dbTypes.filter(t => !(t as any).sourceOnly) : dbTypes
+)
 
 const groupedTypes = computed(() => {
   const groups: Record<string, typeof dbTypes> = {}
-  for (const t of dbTypes) {
+  for (const t of visibleDbTypes.value) {
     const g = (t as any).group || '其他'
     if (!groups[g]) groups[g] = []
     groups[g].push(t)
@@ -119,6 +128,8 @@ function update(field: keyof ConnectionConfig, value: any) {
       newConfig.port = 8086
     } else if (value === 'tdengine') {
       newConfig.port = 6030
+    } else if (value === 'iotdb') {
+      newConfig.port = 6667
     } else if (value === 'access') {
       // Access 是文件型数据库，不需要端口
       newConfig.port = 0
@@ -183,6 +194,9 @@ async function handleTest() {
 
     <!-- Body -->
     <div class="form-body">
+      <div v-if="isSourceOnlySelected" class="source-only-warning">
+        该数据库当前仅支持作为源库（只读），不能作为目标库，请改选其他目标数据库。
+      </div>
       <!-- DB Type Selector -->
       <div class="db-type-selector">
         <div class="db-type-group" v-for="grp in groupedTypes" :key="grp.name">
@@ -199,6 +213,7 @@ async function handleTest() {
               <component :is="t.icon" :size="16" />
               {{ t.label }}
               <span v-if="(t as any).experimental" class="experimental-badge" title="实验性支持：数据模型与关系型数据库差异较大，迁移时可能有类型映射限制">实验</span>
+              <span v-if="(t as any).sourceOnly" class="source-only-badge" title="当前仅支持作为迁出源库（只读），不能作为目标库">仅源库</span>
             </button>
           </div>
         </div>
@@ -527,6 +542,28 @@ async function handleTest() {
   color: var(--color-warning, #d97706);
   line-height: 1.2;
   margin-left: 2px;
+}
+
+.source-only-badge {
+  display: inline-block;
+  font-size: 9px;
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--color-info-light);
+  color: var(--color-info);
+  line-height: 1.2;
+  margin-left: 2px;
+}
+
+.source-only-warning {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--color-danger-light);
+  color: var(--color-danger);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 /* Form rows */
