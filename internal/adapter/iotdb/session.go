@@ -40,6 +40,9 @@ type rowSet interface {
 	Next() (bool, error)
 	Columns() []string
 	Value(column string) (any, error)
+	// StringValue 按列读取客户端原始字符串形式；TIMESTAMP 列会带服务端配置的小数秒位数，
+	// 用于识别 IoTDB 的 timestamp_precision（ms/us/ns）。
+	StringValue(column string) (string, error)
 	Close() error
 }
 
@@ -162,6 +165,10 @@ func (r *clientRowSet) Columns() []string {
 
 func (r *clientRowSet) Value(column string) (any, error) {
 	return r.ds.GetObject(column)
+}
+
+func (r *clientRowSet) StringValue(column string) (string, error) {
+	return r.ds.GetString(column)
 }
 
 func (r *clientRowSet) Close() error {

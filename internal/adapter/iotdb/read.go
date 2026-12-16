@@ -29,7 +29,7 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 	}
 	query := selectSQL(tableName, columns)
 	if pk := primaryKeyColumns(schema); len(pk) > 0 {
-		query += " ORDER BY " + quoteIdentList(pk)
+		query += " ORDER BY " + orderByNullsLast(pk)
 	}
 	query += fmt.Sprintf(" LIMIT %d OFFSET %d", limit, offset)
 
@@ -74,7 +74,7 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 		}
 		query += " WHERE " + quoteIdent(pk[0]) + " > " + literal
 	}
-	query += " ORDER BY " + quoteIdentList(pk) + " LIMIT " + strconv.Itoa(limit)
+	query += " ORDER BY " + orderByNullsLast(pk) + " LIMIT " + strconv.Itoa(limit)
 
 	rows, err := a.readRows(ctx, query, schema)
 	if err != nil {
@@ -110,7 +110,9 @@ func (a *Adapter) ReadDataKeysetComposite(ctx context.Context, tableName string,
 
 	query := selectSQL(tableName, columns)
 	if len(lastKeys) > 0 {
-		// 构造 (k1 > v1) OR (k1 = v1 AND k2 > v2) OR ...
+		// 按主键升序、NULLS LAST 的字典序构造续页条件：
+		// (k1 > v1 OR k1 IS NULL) OR (k1 = v1 AND (k2 > v2 OR k2 IS NULL)) OR ...
+		// 若漏掉 OR k IS NULL，同一时间后出现空 TAG 的行会被游标跳过，导致迁移“成功”但漏行。
 		conditions := make([]string, 0, len(keyColumns))
 		for i, key := range keyColumns {
 			col, ok := schemaColumn(schema, key)
@@ -133,12 +135,16 @@ func (a *Adapter) ReadDataKeysetComposite(ctx context.Context, tableName string,
 			if err != nil {
 				return nil, fmt.Errorf("IoTDB: 表 %s: %w", tableName, err)
 			}
-			parts = append(parts, quoteIdent(key)+" > "+literal)
-			conditions = append(conditions, "("+strings.Join(parts, " AND ")+")")
+			parts = append(parts, "("+quoteIdent(key)+" > "+literal+" OR "+quoteIdent(key)+" IS NULL)")
+			if i == 0 {
+				conditions = append(conditions, strings.Join(parts, " AND "))
+			} else {
+				conditions = append(conditions, "("+strings.Join(parts, " AND ")+")")
+			}
 		}
 		query += " WHERE (" + strings.Join(conditions, " OR ") + ")"
 	}
-	query += " ORDER BY " + quoteIdentList(pk) + " LIMIT " + strconv.Itoa(limit)
+	query += " ORDER BY " + orderByNullsLast(pk) + " LIMIT " + strconv.Itoa(limit)
 
 	rows, err := a.readRows(ctx, query, schema)
 	if err != nil {
@@ -170,7 +176,7 @@ func (a *Adapter) readRows(ctx context.Context, query string, schema types.Table
 					return fmt.Errorf("读取列 %s 失败: %w", col.Name, err)
 				}
 				if col.IsPrimaryKey && value == nil {
-					return fmt.Errorf("表 %s 的主键列 %s 存在 NULL；IoTDB 允许 NULL TAG，但当前适配器拒绝空 TAG 以避免向关系型主键写入空值", schema.Name, col.Name)
+					return errNullPrimaryKey(schema.Name, col.Name)
 				}
 				if data, ok := value.([]byte); ok {
 					value = append([]byte(nil), data...)
@@ -189,6 +195,19 @@ func (a *Adapter) readRows(ctx context.Context, query string, schema types.Table
 
 func selectSQL(tableName string, columns []string) string {
 	return "SELECT " + quoteIdentList(columns) + " FROM " + quoteIdent(tableName)
+}
+
+// orderByNullsLast 保证空 TAG 一定排在非空 TAG 之后，与复合游标里 OR k IS NULL 的语义一致。
+func orderByNullsLast(columns []string) string {
+	parts := make([]string, len(columns))
+	for i, column := range columns {
+		parts[i] = quoteIdent(column) + " ASC NULLS LAST"
+	}
+	return strings.Join(parts, ", ")
+}
+
+func errNullPrimaryKey(tableName, column string) error {
+	return fmt.Errorf("表 %s 的主键列 %s 存在 NULL；IoTDB 允许 NULL TAG，但当前适配器拒绝空 TAG 以避免向关系型主键写入空值", tableName, column)
 }
 
 func quoteIdent(name string) string {

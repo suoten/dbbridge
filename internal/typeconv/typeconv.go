@@ -234,6 +234,25 @@ func needsDegrade(col types.ColumnMeta) bool {
 	return v != "" && !strings.EqualFold(v, "NULL")
 }
 
+// MaxMySQLTemporalPrecision MySQL/TiDB 等目标可表示的最大小数秒位数。
+const MaxMySQLTemporalPrecision = 6
+
+// mysqlTemporalType 生成带小数秒精度的 MySQL 时间类型；无精度信息时保持原行为。
+func mysqlTemporalType(name string, col types.ColumnMeta) string {
+	if col.TimePrecision == nil {
+		return name
+	}
+	precision := *col.TimePrecision
+	if precision <= 0 {
+		return name
+	}
+	if precision > MaxMySQLTemporalPrecision {
+		// 超过上限时由 MySQL 系适配器的建表前置检查拒绝，这里仅做安全的类型展示。
+		precision = MaxMySQLTemporalPrecision
+	}
+	return fmt.Sprintf("%s(%d)", name, precision)
+}
+
 // ToMySQL 中立类型 → MySQL/MariaDB/TiDB/OceanBase/DM(兼容模式) 类型
 func ToMySQL(k Kind, col types.ColumnMeta) string {
 	switch k {
@@ -286,11 +305,11 @@ func ToMySQL(k Kind, col types.ColumnMeta) string {
 	case KindDate:
 		return "DATE"
 	case KindTime:
-		return "TIME"
+		return mysqlTemporalType("TIME", col)
 	case KindDateTime:
-		return "DATETIME"
+		return mysqlTemporalType("DATETIME", col)
 	case KindTimestamp:
-		return "TIMESTAMP"
+		return mysqlTemporalType("TIMESTAMP", col)
 	case KindJSON:
 		// 同上：JSON 列不能有非 NULL 默认值，有则降级为 VARCHAR
 		if needsDegrade(col) {

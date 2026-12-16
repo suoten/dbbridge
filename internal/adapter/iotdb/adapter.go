@@ -32,8 +32,9 @@ const (
 
 // Adapter Apache IoTDB 表模型适配器（只读源库）。
 type Adapter struct {
-	mu       sync.Mutex
-	provider sessionProvider
+	mu            sync.Mutex
+	provider      sessionProvider
+	timePrecision int // IoTDB 服务端 timestamp_precision 对应的小数秒位数（3/6/9）
 }
 
 func init() {
@@ -46,12 +47,13 @@ var (
 	_ types.DatabaseAdapter       = (*Adapter)(nil)
 	_ types.CompositeKeysetReader = (*Adapter)(nil)
 	_ types.SourceOnlyAdapter     = (*Adapter)(nil)
+	_ types.SourceTableValidator  = (*Adapter)(nil)
 )
 
 // SourceOnly 声明该适配器只能作为迁移源库使用。
 func (a *Adapter) SourceOnly() bool { return true }
 
-// Connect 连接 IoTDB 2.0.x 实例并选择配置中的 database，随后执行一次 SHOW VERSION 验证连通性。
+// Connect 连接 IoTDB 2.0.x 实例并选择配置中的 database，验证表访问并读取服务端时间精度。
 func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("IoTDB: 连接已取消: %w", err)
@@ -95,9 +97,7 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 	a.provider = provider
 	a.mu.Unlock()
 
-	// 用 SHOW TABLES 验证所选 database 存在且当前账号可访问。
-	// 官方客户端允许在不存在的 database 上建立会话并执行 SHOW VERSION，只在访问表时失败。
-	if _, err := a.queryTables(ctx); err != nil {
+	failConnect := func(err error) error {
 		a.mu.Lock()
 		if a.provider == provider {
 			a.provider = nil
@@ -109,6 +109,19 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		}
 		return fmt.Errorf("IoTDB: 连接失败: %w", err)
 	}
+
+	// 用 SHOW TABLES 验证所选 database 存在且当前账号可访问。
+	// 官方客户端允许在不存在的 database 上建立会话并执行 SHOW VERSION，只在访问表时失败。
+	if _, err := a.queryTables(ctx); err != nil {
+		return failConnect(err)
+	}
+	precision, err := a.queryTimePrecision(ctx)
+	if err != nil {
+		return failConnect(err)
+	}
+	a.mu.Lock()
+	a.timePrecision = precision
+	a.mu.Unlock()
 	return nil
 }
 
@@ -128,6 +141,12 @@ func (a *Adapter) currentProvider() sessionProvider {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.provider
+}
+
+func (a *Adapter) currentTimePrecision() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.timePrecision
 }
 
 // withRows 获取会话、执行查询并在回调返回后归还会话/释放结果集。
@@ -218,6 +237,67 @@ func (a *Adapter) showVersionRaw(ctx context.Context) (string, error) {
 	return version, nil
 }
 
+// queryTimePrecision 通过 SHOW CURRENT_TIMESTAMP 的客户端字符串表示识别服务端时间精度。
+// 客户端的 GetString 按 timestamp_precision 固定输出 3/6/9 位小数秒，且该命令对只读账号可用；
+// SHOW VARIABLES 需要 SYSTEM 权限，不适合作为所有连接的前提。
+func (a *Adapter) queryTimePrecision(ctx context.Context) (int, error) {
+	var precision int
+	err := a.withRows(ctx, "SHOW CURRENT_TIMESTAMP", func(rows rowSet) error {
+		columns := rows.Columns()
+		if len(columns) == 0 {
+			return errors.New("SHOW CURRENT_TIMESTAMP 未返回列")
+		}
+		column := columns[0]
+		for _, name := range columns {
+			if strings.EqualFold(name, "CurrentTimestamp") {
+				column = name
+				break
+			}
+		}
+		ok, err := rows.Next()
+		if err != nil {
+			return fmt.Errorf("读取 CurrentTimestamp 失败: %w", err)
+		}
+		if !ok {
+			return errors.New("SHOW CURRENT_TIMESTAMP 未返回结果")
+		}
+		text, err := rows.StringValue(column)
+		if err != nil {
+			return fmt.Errorf("读取 CurrentTimestamp 字符串失败: %w", err)
+		}
+		p, err := parseTimePrecision(text)
+		if err != nil {
+			return err
+		}
+		precision = p
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return precision, nil
+}
+
+// parseTimePrecision 从 ISO 时间字符串的小数秒部分解析精度（3/6/9 对应 ms/us/ns）。
+func parseTimePrecision(text string) (int, error) {
+	text = strings.TrimSpace(text)
+	dot := strings.IndexByte(text, '.')
+	if dot < 0 {
+		return 0, fmt.Errorf("无法解析 IoTDB 时间精度：%q 缺少小数秒", text)
+	}
+	end := dot + 1
+	for end < len(text) && text[end] >= '0' && text[end] <= '9' {
+		end++
+	}
+	digits := end - dot - 1
+	switch digits {
+	case 3, 6, 9:
+		return digits, nil
+	default:
+		return 0, fmt.Errorf("不支持的 IoTDB 时间精度：%q 的小数秒位数为 %d（应为 3、6 或 9）", text, digits)
+	}
+}
+
 // GetTables 列出当前 database 下的表。
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	tables, err := a.queryTables(ctx)
@@ -274,6 +354,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	if strings.TrimSpace(tableName) == "" {
 		return schema, errors.New("IoTDB: 表名不能为空")
 	}
+	timePrecision := a.currentTimePrecision()
 
 	err := a.withRows(ctx, "DESC "+quoteIdent(tableName), func(rows rowSet) error {
 		data, err := readAllRows(ctx, rows)
@@ -334,6 +415,10 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 				// 使目标库主键和 keyset 语义与可迁移数据保持一致。
 				Nullable:     columnCategory != "TIME" && columnCategory != "TAG",
 				IsPrimaryKey: columnCategory == "TIME" || columnCategory == "TAG",
+			}
+			if baseType == "TIMESTAMP" && timePrecision > 0 {
+				p := timePrecision
+				col.TimePrecision = &p
 			}
 			switch columnCategory {
 			case "TIME":

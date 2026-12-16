@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -214,6 +215,9 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 
 		if col.IsPrimaryKey {
 			pkColumns = append(pkColumns, name)
+		}
+		if precision := mysqlTemporalPrecision(colType, dataType); precision != nil {
+			col.TimePrecision = precision
 		}
 
 		columns = append(columns, col)
@@ -428,6 +432,14 @@ func (a *Base) DropBackup(ctx context.Context, backupName string) error {
 // 数据库静默跳过，掩盖前置的备份/删除判断失效，导致数据重复追加。
 // 表存在性由 orchestrator 通过 TableExists 显式判断并执行备份/删除/报错。
 func (a *Base) GenerateCreateTableDDL(table types.TableSchema) (string, error) {
+	for _, col := range table.Columns {
+		if col.TimePrecision == nil || *col.TimePrecision <= typeconv.MaxMySQLTemporalPrecision {
+			continue
+		}
+		return "", fmt.Errorf("%s: 列 %s 需要 %d 位小数秒精度，超过该目标支持的 %d 位，无法无损迁移",
+			a.brand(), col.Name, *col.TimePrecision, typeconv.MaxMySQLTemporalPrecision)
+	}
+
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("CREATE TABLE %s (\n", qualifyTable(table.Name)))
 
@@ -702,6 +714,26 @@ func (a *Base) ExecContext(ctx context.Context, sqlText string) error {
 // MapType 将源数据库的列类型映射为 MySQL 类型
 func (a *Base) MapType(col types.ColumnMeta) string {
 	return typeconv.ToMySQL(typeconv.Normalize(col.BaseType), col)
+}
+
+// mysqlTemporalPrecision 从 COLUMN_TYPE（如 timestamp(3)）解析 MySQL 日期时间列的小数秒位数。
+// 仅对可能带小数秒的类型返回，其余类型返回 nil；无小数秒声明的 TIME/DATETIME/TIMESTAMP 返回 0。
+func mysqlTemporalPrecision(columnType, dataType string) *int {
+	switch strings.ToUpper(strings.TrimSpace(dataType)) {
+	case "TIME", "DATETIME", "TIMESTAMP":
+	default:
+		return nil
+	}
+	precision := 0
+	if open := strings.IndexByte(columnType, '('); open >= 0 {
+		rest := columnType[open+1:]
+		if close := strings.IndexByte(rest, ')'); close >= 0 {
+			if n, err := strconv.Atoi(strings.TrimSpace(rest[:close])); err == nil {
+				precision = n
+			}
+		}
+	}
+	return &precision
 }
 
 // scanRows 执行查询并按列名映射为 Row。

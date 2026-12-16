@@ -110,7 +110,8 @@ Ever run into these scenarios?
 - **Version and protocol**: Apache IoTDB 2.0.x table model (validated on 2.0.8, 2.0.10, and 2.0.12) through the official Go Native API. The default port is **6667** (not the REST port 18080). Set the database name to the IoTDB database; the account needs read access. TLS certificate settings and multi-node NodeUrls are not exposed yet.
 - **Scope**: Supported only as a **read-only source**. It cannot be a target and does not support writes, DDL, backup/restore, triggers, or routines. IoTDB 1.3.x/tree model, incremental sync, and SQL script conversion/dialect linting are not supported.
 - **Mapping**: TIME becomes TIMESTAMP and forms a composite key with all TAG columns; ATTRIBUTE/FIELD become ordinary nullable columns. STRING TAGs map to an indexable VARCHAR; other STRINGs map to TEXT, so target index key-length limits still apply to tag columns.
-- **Null tags**: IoTDB permits NULL tags, but this adapter rejects rows with a NULL primary-key tag and reports an explicit error instead of filling a value.
+- **Time precision**: The adapter reads IoTDB's server-side `timestamp_precision` (ms/us/ns) and passes it to target columns. MySQL targets use `TIMESTAMP(n)` / `DATETIME(n)`; precision above 6 fractional digits is rejected before DDL. In DataOnly mode, a pre-existing target column with insufficient precision is rejected before writing.
+- **Null tags**: IoTDB permits NULL tags, but this adapter rejects rows with a NULL primary-key tag and reports an explicit error instead of filling a value. Before any target data is written, all selected source tables are validated; keyset paging also treats NULLs as last, so batch size cannot skip null-tag rows and report success.
 
 ### 🛡️ Safe & Reliable
 - **Automatic pre-migration backup**: same-name tables in the target are renamed with a `_bak_` prefix

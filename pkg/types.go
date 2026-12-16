@@ -80,6 +80,10 @@ type ColumnMeta struct {
 	// （PG 扩展类型 geometry、枚举、复合类型、数组 text[] 等）。
 	// PG 系目标原样使用该类型；其他目标库退回通用类型（值按文本迁移）。
 	ExactType bool `json:"exactType,omitempty"`
+
+	// TimePrecision 日期时间列的小数秒位数（0-9）；nil 表示源类型未提供该信息。
+	// 例如 MySQL TIMESTAMP(3) 为 3，IoTDB 按服务端 timestamp_precision（ms/us/ns）映射为 3/6/9。
+	TimePrecision *int `json:"timePrecision,omitempty"`
 }
 
 // IndexMeta 索引的元数据

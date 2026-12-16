@@ -108,6 +108,17 @@ func (r *fakeRowSet) Value(column string) (any, error) {
 	return nil, fmt.Errorf("column %q not found", column)
 }
 
+func (r *fakeRowSet) StringValue(column string) (string, error) {
+	value, err := r.Value(column)
+	if err != nil {
+		return "", err
+	}
+	if t, ok := value.(time.Time); ok {
+		return t.Format("2006-01-02T15:04:05.000Z07:00"), nil
+	}
+	return fmt.Sprint(value), nil
+}
+
 func (r *fakeRowSet) Close() error {
 	r.closed = true
 	return nil
@@ -138,7 +149,7 @@ func eventsDataResult(rows ...[]any) fakeResult {
 }
 
 func newTestAdapter(provider *fakeProvider) *Adapter {
-	return &Adapter{provider: provider}
+	return &Adapter{provider: provider, timePrecision: 3}
 }
 
 func TestRegistrationAndSourceOnly(t *testing.T) {
@@ -242,18 +253,19 @@ func TestGetTableSchemaMapsTimeTagsAndFields(t *testing.T) {
 		byName[col.Name] = col
 	}
 	cases := []struct {
-		name     string
-		baseType string
-		primary  bool
-		nullable bool
+		name      string
+		baseType  string
+		primary   bool
+		nullable  bool
+		precision int
 	}{
-		{"event_ts", "TIMESTAMP", true, false},
-		{"site", "VARCHAR", true, false},
-		{"model", "TEXT", false, true},
-		{"temp", "FLOAT", false, true},
-		{"note", "TEXT", false, true},
-		{"raw", "BLOB", false, true},
-		{"day", "DATE", false, true},
+		{"event_ts", "TIMESTAMP", true, false, 3},
+		{"site", "VARCHAR", true, false, 0},
+		{"model", "TEXT", false, true, 0},
+		{"temp", "FLOAT", false, true, 0},
+		{"note", "TEXT", false, true, 0},
+		{"raw", "BLOB", false, true, 0},
+		{"day", "DATE", false, true, 0},
 	}
 	for _, c := range cases {
 		col, ok := byName[c.name]
@@ -263,6 +275,13 @@ func TestGetTableSchemaMapsTimeTagsAndFields(t *testing.T) {
 		if col.BaseType != c.baseType || col.IsPrimaryKey != c.primary || col.Nullable != c.nullable {
 			t.Errorf("列 %s = base=%s primary=%v nullable=%v, want base=%s primary=%v nullable=%v",
 				c.name, col.BaseType, col.IsPrimaryKey, col.Nullable, c.baseType, c.primary, c.nullable)
+		}
+		if c.precision == 0 {
+			if col.TimePrecision != nil {
+				t.Errorf("列 %s 不应携带时间精度: %d", c.name, *col.TimePrecision)
+			}
+		} else if col.TimePrecision == nil || *col.TimePrecision != c.precision {
+			t.Errorf("列 %s 时间精度 = %v, want %d", c.name, col.TimePrecision, c.precision)
 		}
 	}
 	if got := provider.executed[0]; got != `DESC "events"` {
@@ -365,7 +384,7 @@ func TestReadDataBuildsOrderedOffsetQueryAndRows(t *testing.T) {
 	if got, ok := row["temp"].(float32); !ok || got != 90.5 {
 		t.Fatalf("temp = %#v", row["temp"])
 	}
-	wantSQL := `SELECT "event_ts", "site", "device", "model", "temp", "note", "raw", "day" FROM "events" ORDER BY "event_ts", "site", "device" LIMIT 10 OFFSET 5`
+	wantSQL := `SELECT "event_ts", "site", "device", "model", "temp", "note", "raw", "day" FROM "events" ORDER BY "event_ts" ASC NULLS LAST, "site" ASC NULLS LAST, "device" ASC NULLS LAST LIMIT 10 OFFSET 5`
 	if len(provider.executed) != 2 || provider.executed[1] != wantSQL {
 		t.Fatalf("数据查询 SQL = %q, want %q", provider.executed, wantSQL)
 	}
@@ -416,7 +435,7 @@ func TestReadDataKeysetCompositeBuildsLexicographicCursor(t *testing.T) {
 	if len(rows) != 1 || rows[0]["site"] != "Shanghai" {
 		t.Fatalf("行数据不正确: %+v", rows)
 	}
-	wantSQL := `SELECT "event_ts", "site", "device", "model", "temp", "note", "raw", "day" FROM "events" WHERE (("event_ts" > 2024-11-26T13:37:00.123) OR ("event_ts" = 2024-11-26T13:37:00.123 AND "site" > 'O''Reilly') OR ("event_ts" = 2024-11-26T13:37:00.123 AND "site" = 'O''Reilly' AND "device" > 'd1')) ORDER BY "event_ts", "site", "device" LIMIT 2`
+	wantSQL := `SELECT "event_ts", "site", "device", "model", "temp", "note", "raw", "day" FROM "events" WHERE (("event_ts" > 2024-11-26T13:37:00.123 OR "event_ts" IS NULL) OR ("event_ts" = 2024-11-26T13:37:00.123 AND ("site" > 'O''Reilly' OR "site" IS NULL)) OR ("event_ts" = 2024-11-26T13:37:00.123 AND "site" = 'O''Reilly' AND ("device" > 'd1' OR "device" IS NULL))) ORDER BY "event_ts" ASC NULLS LAST, "site" ASC NULLS LAST, "device" ASC NULLS LAST LIMIT 2`
 	if len(provider.executed) != 2 || provider.executed[1] != wantSQL {
 		t.Fatalf("复合游标 SQL = %q\nwant %q", provider.executed, wantSQL)
 	}
@@ -459,7 +478,7 @@ func TestReadDataKeysetSingleColumn(t *testing.T) {
 	if len(rows) != 1 || rows[0]["ts"] != ts {
 		t.Fatalf("行数据不正确: %+v", rows)
 	}
-	wantSQL := `SELECT "ts", "temp" FROM "simple" WHERE "ts" > 2024-11-26T13:37:00.123 ORDER BY "ts" LIMIT 10`
+	wantSQL := `SELECT "ts", "temp" FROM "simple" WHERE "ts" > 2024-11-26T13:37:00.123 ORDER BY "ts" ASC NULLS LAST LIMIT 10`
 	if provider.executed[1] != wantSQL {
 		t.Fatalf("单列游标 SQL = %q, want %q", provider.executed[1], wantSQL)
 	}
@@ -564,5 +583,108 @@ func TestCloseClearsProvider(t *testing.T) {
 	}
 	if _, err := a.GetTables(context.Background()); !errors.Is(err, errNotConnected) && !strings.Contains(err.Error(), "尚未连接") {
 		t.Fatalf("关闭后查询应报未连接，got: %v", err)
+	}
+}
+
+func TestParseTimePrecision(t *testing.T) {
+	cases := []struct {
+		text    string
+		want    int
+		wantErr bool
+	}{
+		{"2024-11-26T13:37:00.123Z", 3, false},
+		{"2024-11-26T13:37:00.123456+08:00", 6, false},
+		{"2024-11-26T13:37:00.123456789Z", 9, false},
+		{"2024-11-26T13:37:00Z", 0, true},
+		{"2024-11-26T13:37:00.12Z", 0, true},
+	}
+	for _, c := range cases {
+		got, err := parseTimePrecision(c.text)
+		if (err != nil) != c.wantErr {
+			t.Errorf("parseTimePrecision(%q) err = %v, wantErr=%v", c.text, err, c.wantErr)
+			continue
+		}
+		if !c.wantErr && got != c.want {
+			t.Errorf("parseTimePrecision(%q) = %d, want %d", c.text, got, c.want)
+		}
+	}
+}
+
+func TestGetTableSchemaSetsTimePrecisionForTimestampColumns(t *testing.T) {
+	provider := (&fakeProvider{}).script(fakeResult{
+		columns: []string{"ColumnName", "DataType", "Category"},
+		rows: [][]any{
+			{"ts", "TIMESTAMP", "TIME"},
+			{"site", "STRING", "TAG"},
+			{"seen_at", "TIMESTAMP", "FIELD"},
+			{"day", "DATE", "FIELD"},
+		},
+	})
+	a := &Adapter{provider: provider, timePrecision: 6}
+	schema, err := a.GetTableSchema(context.Background(), "events")
+	if err != nil {
+		t.Fatalf("GetTableSchema 失败: %v", err)
+	}
+	byName := map[string]types.ColumnMeta{}
+	for _, col := range schema.Columns {
+		byName[col.Name] = col
+	}
+	for _, name := range []string{"ts", "seen_at"} {
+		col := byName[name]
+		if col.TimePrecision == nil || *col.TimePrecision != 6 {
+			t.Errorf("列 %s 时间精度 = %v, want 6", name, col.TimePrecision)
+		}
+	}
+	for _, name := range []string{"site", "day"} {
+		if col := byName[name]; col.TimePrecision != nil {
+			t.Errorf("列 %s 不应携带时间精度: %d", name, *col.TimePrecision)
+		}
+	}
+}
+
+func TestValidateSourceTableRejectsNullTag(t *testing.T) {
+	provider := (&fakeProvider{}).script(
+		eventsDescResult(),
+		fakeResult{columns: []string{"site", "device"}, rows: [][]any{{nil, "d1"}}},
+	)
+	a := newTestAdapter(provider)
+	err := a.ValidateSourceTable(context.Background(), "events")
+	if err == nil {
+		t.Fatal("含 NULL TAG 的表预检应报错")
+	}
+	if !strings.Contains(err.Error(), "events") || !strings.Contains(err.Error(), "site") || !strings.Contains(err.Error(), "NULL") {
+		t.Fatalf("预检错误未指出表名和空 TAG 列: %v", err)
+	}
+	wantSQL := `SELECT "site", "device" FROM "events" WHERE "site" IS NULL OR "device" IS NULL LIMIT 1`
+	if len(provider.executed) != 2 || provider.executed[1] != wantSQL {
+		t.Fatalf("空 TAG 预检 SQL = %q, want %q", provider.executed, wantSQL)
+	}
+}
+
+func TestValidateSourceTablePassesWithoutNullTag(t *testing.T) {
+	provider := (&fakeProvider{}).script(
+		eventsDescResult(),
+		fakeResult{columns: []string{"site", "device"}},
+	)
+	a := newTestAdapter(provider)
+	if err := a.ValidateSourceTable(context.Background(), "events"); err != nil {
+		t.Fatalf("无空 TAG 时预检不应失败: %v", err)
+	}
+}
+
+func TestValidateSourceTableSkipsTablesWithoutTags(t *testing.T) {
+	provider := (&fakeProvider{}).script(fakeResult{
+		columns: []string{"ColumnName", "DataType", "Category"},
+		rows: [][]any{
+			{"ts", "TIMESTAMP", "TIME"},
+			{"temp", "FLOAT", "FIELD"},
+		},
+	})
+	a := newTestAdapter(provider)
+	if err := a.ValidateSourceTable(context.Background(), "simple"); err != nil {
+		t.Fatalf("无 TAG 表预检不应失败: %v", err)
+	}
+	if len(provider.executed) != 1 {
+		t.Fatalf("无 TAG 表不应执行空 TAG 查询: %v", provider.executed)
 	}
 }
