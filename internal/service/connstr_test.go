@@ -104,3 +104,29 @@ func TestGenerateConnStringsEmptyDatabase(t *testing.T) {
 		t.Errorf("数据库名为空应报错: %+v", r)
 	}
 }
+
+func TestGenerateConnStringsIoTDB(t *testing.T) {
+	r := (&SQLService{}).GenerateConnStrings(types.ConnectionConfig{
+		Type: types.IoTDB, Host: "iotdb.local", Username: "root", Password: "root", Database: "factory",
+	})
+	if !r.Success {
+		t.Fatalf("生成失败: %s", r.Error)
+	}
+	jdbc := r.Templates["Java (JDBC)"]
+	if !strings.Contains(jdbc, "jdbc:iotdb://iotdb.local:6667/factory?sql_dialect=table") {
+		t.Errorf("IoTDB JDBC 模板错误: %s", jdbc)
+	}
+	goSnippet := r.Templates["Go (iotdb-client-go)"]
+	if !strings.Contains(goSnippet, `Port: "6667"`) || !strings.Contains(goSnippet, `TimeZone: "UTC"`) {
+		t.Errorf("IoTDB Go 模板错误: %s", goSnippet)
+	}
+	foundTargetSupport := false
+	for _, note := range r.Notes {
+		if strings.Contains(note, "迁移源库和目标库") {
+			foundTargetSupport = true
+		}
+	}
+	if !foundTargetSupport {
+		t.Errorf("缺少 IoTDB 源库/目标库支持说明: %v", r.Notes)
+	}
+}

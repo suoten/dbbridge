@@ -59,6 +59,14 @@ type DatabaseAdapter interface {
 	GenerateRoutineDDL(routine RoutineMeta, targetDialect DatabaseType) (string, error)
 }
 
+// SourceTableValidator 可选能力：在创建目标结构/写入数据前校验源表的数据约束。
+//
+// 例如 IoTDB 允许 TAG 为 NULL，但适配器拒绝空 TAG 行。数据迁移前先做整表校验，
+// 可以在未创建目标表、未写入任何行时失败，避免游标分页跳过空值行后“成功”漏数。
+type SourceTableValidator interface {
+	ValidateSourceTable(ctx context.Context, tableName string) error
+}
+
 // ForeignKeyDDLGenerator 可选能力：延后添加外键约束。
 //
 // 背景多张表并发迁移时，若建表 DDL 内联外键，被引用表可能尚未创建

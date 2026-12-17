@@ -932,6 +932,7 @@ export namespace types {
 	    isPrimaryKey: boolean;
 	    generated?: boolean;
 	    exactType?: boolean;
+	    timePrecision?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new ColumnMeta(source);
@@ -953,6 +954,7 @@ export namespace types {
 	        this.isPrimaryKey = source["isPrimaryKey"];
 	        this.generated = source["generated"];
 	        this.exactType = source["exactType"];
+	        this.timePrecision = source["timePrecision"];
 	    }
 	}
 	export class ConnectionConfig {

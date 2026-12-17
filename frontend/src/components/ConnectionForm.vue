@@ -69,6 +69,7 @@ const dbTypes = [
   { value: 'scylladb', label: 'ScyllaDB', icon: Database, group: '商业/NoSQL', experimental: true },
   { value: 'influxdb', label: 'InfluxDB', icon: Database, group: '商业/NoSQL', experimental: true },
   { value: 'tdengine', label: 'TDengine', icon: Database, group: '商业/NoSQL', experimental: true },
+  { value: 'iotdb', label: 'Apache IoTDB', icon: Database, group: '商业/NoSQL', experimental: true },
   // 第四阶段：桌面/文件型数据库
   { value: 'access', label: 'Microsoft Access', icon: HardDrive, group: '桌面/文件型', experimental: true },
 ]
@@ -119,6 +120,8 @@ function update(field: keyof ConnectionConfig, value: any) {
       newConfig.port = 8086
     } else if (value === 'tdengine') {
       newConfig.port = 6030
+    } else if (value === 'iotdb') {
+      newConfig.port = 6667
     } else if (value === 'access') {
       // Access 是文件型数据库，不需要端口
       newConfig.port = 0
