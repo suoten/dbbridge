@@ -1,8 +1,7 @@
-// Package iotdb 注册 Apache IoTDB 适配器（2.0.x 表模型，只读源库）。
+// Package iotdb 注册 Apache IoTDB 适配器（2.0.x 表模型）。
 //
 // 适配器使用 Apache IoTDB 官方 Go Native API（github.com/apache/iotdb-client-go/v2），
-// 通过表模型的 SHOW TABLES / DESC / SELECT 读取元数据与数据。IoTDB 当前只作为迁移源库：
-// 写入、建表 DDL、备份恢复均明确拒绝，连接目标库的入口也会被上层提前拦截。
+// 支持读取元数据与数据，以及通过表模型建表、批量写入和备份恢复。
 //
 // 数据语义：
 //   - TIME 列映射为 TIMESTAMP，作为主键第一列；
@@ -30,7 +29,7 @@ const (
 	primaryIndexName = "PRIMARY"
 )
 
-// Adapter Apache IoTDB 表模型适配器（只读源库）。
+// Adapter Apache IoTDB 表模型适配器。
 type Adapter struct {
 	mu            sync.Mutex
 	provider      sessionProvider
@@ -46,12 +45,8 @@ func init() {
 var (
 	_ types.DatabaseAdapter       = (*Adapter)(nil)
 	_ types.CompositeKeysetReader = (*Adapter)(nil)
-	_ types.SourceOnlyAdapter     = (*Adapter)(nil)
 	_ types.SourceTableValidator  = (*Adapter)(nil)
 )
-
-// SourceOnly 声明该适配器只能作为迁移源库使用。
-func (a *Adapter) SourceOnly() bool { return true }
 
 // Connect 连接 IoTDB 2.0.x 实例并选择配置中的 database，验证表访问并读取服务端时间精度。
 func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) error {
@@ -184,6 +179,36 @@ func (a *Adapter) withRows(ctx context.Context, sql string, fn func(rowSet) erro
 		return err
 	}
 	if err := fn(rows); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return err
+	}
+	return nil
+}
+
+// withSession 借用一个会话执行非查询操作。官方客户端不支持 context 取消，
+// 这里在借用前后检查取消状态；真正的网络调用由客户端超时和连接池控制。
+func (a *Adapter) withSession(ctx context.Context, fn func(clientSession) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	provider := a.currentProvider()
+	if provider == nil {
+		return errNotConnected
+	}
+	session, err := provider.GetSession()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("获取会话失败: %w", err)
+	}
+	defer func() { _ = session.Close() }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := fn(session); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -355,99 +380,65 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		return schema, errors.New("IoTDB: 表名不能为空")
 	}
 	timePrecision := a.currentTimePrecision()
-
-	err := a.withRows(ctx, "DESC "+quoteIdent(tableName), func(rows rowSet) error {
-		data, err := readAllRows(ctx, rows)
-		if err != nil {
-			return err
-		}
-		nameIdx := data.findColumn("ColumnName")
-		typeIdx := data.findColumn("DataType")
-		categoryIdx := data.findColumn("Category")
-		if nameIdx < 0 || typeIdx < 0 || categoryIdx < 0 {
-			return errors.New("DESC 返回结果缺少 ColumnName/DataType/Category 列")
-		}
-
-		var timeColumn string
-		var tagColumns []string
-		for _, row := range data.rows {
-			if nameIdx >= len(row) || row[nameIdx] == nil {
-				continue
-			}
-			name, err := cellString(row[nameIdx])
-			if err != nil {
-				return fmt.Errorf("解析列名失败: %w", err)
-			}
-			name = strings.TrimSpace(name)
-			if name == "" {
-				continue
-			}
-			dataType, err := cellString(row[typeIdx])
-			if err != nil {
-				return fmt.Errorf("列 %s 的数据类型为空: %w", name, err)
-			}
-			category, err := cellString(row[categoryIdx])
-			if err != nil {
-				return fmt.Errorf("列 %s 的类别为空: %w", name, err)
-			}
-			dataType = strings.ToUpper(strings.TrimSpace(dataType))
-			category = strings.ToUpper(strings.TrimSpace(category))
-			columnCategory, err := parseColumnCategory(category)
-			if err != nil {
-				return fmt.Errorf("列 %s: %w", name, err)
-			}
-			if columnCategory == "TIME" && !isTimestampType(dataType) {
-				return fmt.Errorf("列 %s 是 TIME 列，但数据类型为 %s（应为 TIMESTAMP）", name, dataType)
-			}
-			if columnCategory == "TAG" && !isStringType(dataType) {
-				return fmt.Errorf("列 %s 是 TAG 列，但数据类型为 %s（应为 STRING）", name, dataType)
-			}
-			baseType, err := neutralBaseType(columnCategory, dataType)
-			if err != nil {
-				return fmt.Errorf("列 %s: %w", name, err)
-			}
-
-			col := types.ColumnMeta{
-				Name:     name,
-				DataType: dataType,
-				BaseType: baseType,
-				// IoTDB 物理上允许 TAG 为 NULL，但适配器读取时拒绝空 TAG，因此对外声明为不可空，
-				// 使目标库主键和 keyset 语义与可迁移数据保持一致。
-				Nullable:     columnCategory != "TIME" && columnCategory != "TAG",
-				IsPrimaryKey: columnCategory == "TIME" || columnCategory == "TAG",
-			}
-			if baseType == "TIMESTAMP" && timePrecision > 0 {
-				p := timePrecision
-				col.TimePrecision = &p
-			}
-			switch columnCategory {
-			case "TIME":
-				if timeColumn != "" {
-					return fmt.Errorf("表 %s 存在多个 TIME 列（%s、%s）", tableName, timeColumn, name)
-				}
-				timeColumn = name
-			case "TAG":
-				tagColumns = append(tagColumns, name)
-			}
-			schema.Columns = append(schema.Columns, col)
-		}
-		if len(schema.Columns) == 0 {
-			return fmt.Errorf("表 %s 没有列", tableName)
-		}
-		if timeColumn == "" {
-			return fmt.Errorf("表 %s 缺少 TIME 列", tableName)
-		}
-		schema.Indexes = append(schema.Indexes, types.IndexMeta{
-			Name:      primaryIndexName,
-			Columns:   append([]string{timeColumn}, tagColumns...),
-			IsUnique:  true,
-			IsPrimary: true,
-		})
-		return nil
-	})
+	definitions, err := a.readTableColumns(ctx, tableName)
 	if err != nil {
 		return schema, fmt.Errorf("IoTDB: 获取表结构失败: %w", err)
 	}
+
+	var timeColumn string
+	var tagColumns []string
+	for _, definition := range definitions {
+		columnCategory, err := parseColumnCategory(definition.Category)
+		if err != nil {
+			return schema, fmt.Errorf("IoTDB: 获取表结构失败: 列 %s: %w", definition.Name, err)
+		}
+		if columnCategory == "TIME" && !isTimestampType(definition.DataType) {
+			return schema, fmt.Errorf("IoTDB: 获取表结构失败: 列 %s 是 TIME 列，但数据类型为 %s（应为 TIMESTAMP）", definition.Name, definition.DataType)
+		}
+		if columnCategory == "TAG" && !isStringType(definition.DataType) {
+			return schema, fmt.Errorf("IoTDB: 获取表结构失败: 列 %s 是 TAG 列，但数据类型为 %s（应为 STRING）", definition.Name, definition.DataType)
+		}
+		baseType, err := neutralBaseType(columnCategory, definition.DataType)
+		if err != nil {
+			return schema, fmt.Errorf("IoTDB: 获取表结构失败: 列 %s: %w", definition.Name, err)
+		}
+
+		col := types.ColumnMeta{
+			Name:     definition.Name,
+			DataType: definition.DataType,
+			BaseType: baseType,
+			// IoTDB 物理上允许 TAG 为 NULL，但适配器读取时拒绝空 TAG，因此对外声明为不可空，
+			// 使目标库主键和 keyset 语义与可迁移数据保持一致。
+			Nullable:     columnCategory != "TIME" && columnCategory != "TAG",
+			IsPrimaryKey: columnCategory == "TIME" || columnCategory == "TAG",
+		}
+		if baseType == "TIMESTAMP" && timePrecision > 0 {
+			p := timePrecision
+			col.TimePrecision = &p
+		}
+		switch columnCategory {
+		case "TIME":
+			if timeColumn != "" {
+				return schema, fmt.Errorf("IoTDB: 获取表结构失败: 表 %s 存在多个 TIME 列（%s、%s）", tableName, timeColumn, definition.Name)
+			}
+			timeColumn = definition.Name
+		case "TAG":
+			tagColumns = append(tagColumns, definition.Name)
+		}
+		schema.Columns = append(schema.Columns, col)
+	}
+	if len(schema.Columns) == 0 {
+		return schema, fmt.Errorf("IoTDB: 获取表结构失败: 表 %s 没有列", tableName)
+	}
+	if timeColumn == "" {
+		return schema, fmt.Errorf("IoTDB: 获取表结构失败: 表 %s 缺少 TIME 列", tableName)
+	}
+	schema.Indexes = append(schema.Indexes, types.IndexMeta{
+		Name:      primaryIndexName,
+		Columns:   append([]string{timeColumn}, tagColumns...),
+		IsUnique:  true,
+		IsPrimary: true,
+	})
 	return schema, nil
 }
 
@@ -552,7 +543,7 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 	return false, nil
 }
 
-// MapType 将中立类型映射为 IoTDB 表模型类型（接口要求保留，当前不用于目标 DDL）。
+// MapType 将中立类型映射为 IoTDB 表模型字段类型。
 func (a *Adapter) MapType(col types.ColumnMeta) string {
 	return typeconv.ToIoTDB(typeconv.Normalize(col.BaseType), col)
 }
@@ -565,45 +556,6 @@ func (a *Adapter) GetTriggers(context.Context) ([]types.TriggerMeta, error) {
 // GetRoutines IoTDB 不支持存储过程/函数。
 func (a *Adapter) GetRoutines(context.Context) ([]types.RoutineMeta, error) {
 	return nil, nil
-}
-
-// 以下目标库能力当前均不支持。修改目标库数据的能力必须在后续实现，
-// 不能在只读源适配器中静默降级。
-
-func (a *Adapter) GenerateCreateTableDDL(types.TableSchema) (string, error) {
-	return "", errTargetUnsupported
-}
-
-func (a *Adapter) GenerateDropTableDDL(string) (string, error) {
-	return "", errTargetUnsupported
-}
-
-func (a *Adapter) BackupTable(context.Context, string) (string, error) {
-	return "", errTargetUnsupported
-}
-
-func (a *Adapter) RestoreFromBackup(context.Context, string, string) error {
-	return errTargetUnsupported
-}
-
-func (a *Adapter) DropBackup(context.Context, string) error {
-	return errTargetUnsupported
-}
-
-func (a *Adapter) WriteData(context.Context, string, []string, []types.Row) error {
-	return errTargetUnsupported
-}
-
-func (a *Adapter) ExecContext(context.Context, string) error {
-	return errTargetUnsupported
-}
-
-func (a *Adapter) GenerateTriggerDDL(types.TriggerMeta, types.DatabaseType) (string, error) {
-	return "", errTargetUnsupported
-}
-
-func (a *Adapter) GenerateRoutineDDL(types.RoutineMeta, types.DatabaseType) (string, error) {
-	return "", errTargetUnsupported
 }
 
 // ====================================================================

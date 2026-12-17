@@ -805,9 +805,6 @@ func ToTDengine(k Kind, col types.ColumnMeta) string {
 }
 
 // ToIoTDB 中立类型 → Apache IoTDB 2.0 表模型类型。
-//
-// 当前 IoTDB 适配器仅支持作为只读源库，MapType 由 DatabaseAdapter 接口要求保留；
-// 若未来补齐目标库写入，再按 TIME/TAG/FIELD 类别细分 STRING/TEXT。
 func ToIoTDB(k Kind, col types.ColumnMeta) string {
 	switch k {
 	case KindTinyInt, KindSmallInt, KindInt, KindYear:
@@ -831,7 +828,10 @@ func ToIoTDB(k Kind, col types.ColumnMeta) string {
 		return "BLOB"
 	case KindDate:
 		return "DATE"
-	case KindTime, KindDateTime, KindTimestamp:
+	case KindTime:
+		// IoTDB 没有“仅时间”类型；映射为 TIMESTAMP 会凭空补出日期，因此保留文本值。
+		return "STRING"
+	case KindDateTime, KindTimestamp:
 		return "TIMESTAMP"
 	case KindEnum, KindSet:
 		return "STRING"

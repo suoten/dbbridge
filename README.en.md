@@ -94,24 +94,27 @@ Ever run into these scenarios?
 | **ScyllaDB** | ✅ | ✅ |
 | **InfluxDB** | ✅ | ✅ |
 | **TDengine** | ✅ | ✅ |
-| **Apache IoTDB** (2.0.x table model) | ✅ (read-only) | — |
+| **Apache IoTDB** (2.0.x table model) | ✅ | ✅ |
 
 #### Phase 4: Desktop/File Databases
 | Database | As Source | As Target |
 |----------|:---------:|:---------:|
 | **Microsoft Access** (.mdb/.accdb) | ✅ (Windows only) | ✅ (Windows only) |
 
-> Of the 24 databases above, Apache IoTDB is currently supported only as a read-only source; the other 23 support **any-to-any migration** (N × N combinations).
-> NoSQL/time-series databases (MongoDB/Redis/Cassandra/ScyllaDB/InfluxDB/TDengine/IoTDB) interoperate with relational databases via semantic mapping; IoTDB is the exception and is source-only.
+> All 24 databases above support **any-to-any migration** (N × N combinations).
+> NoSQL/time-series databases (MongoDB/Redis/Cassandra/ScyllaDB/InfluxDB/TDengine) interoperate with relational databases via semantic mapping.
+> Apache IoTDB 2.0 table model also interoperates with relational databases through semantic mapping and supports both source and target roles.
 > Microsoft Access is Windows-only (requires Microsoft Access Database Engine ODBC driver); Linux/macOS users should export .mdb/.accdb to SQLite or MySQL first.
 
-#### Apache IoTDB (source-only)
+#### Apache IoTDB (2.0.x table model)
 
-- **Version and protocol**: Apache IoTDB 2.0.x table model (validated on 2.0.8, 2.0.10, and 2.0.12) through the official Go Native API. The default port is **6667** (not the REST port 18080). Set the database name to the IoTDB database; the account needs read access. TLS certificate settings and multi-node NodeUrls are not exposed yet.
-- **Scope**: Supported only as a **read-only source**. It cannot be a target and does not support writes, DDL, backup/restore, triggers, or routines. IoTDB 1.3.x/tree model, incremental sync, and SQL script conversion/dialect linting are not supported.
-- **Mapping**: TIME becomes TIMESTAMP and forms a composite key with all TAG columns; ATTRIBUTE/FIELD become ordinary nullable columns. STRING TAGs map to an indexable VARCHAR; other STRINGs map to TEXT, so target index key-length limits still apply to tag columns.
-- **Time precision**: The adapter reads IoTDB's server-side `timestamp_precision` (ms/us/ns) and passes it to target columns. MySQL targets use `TIMESTAMP(n)` / `DATETIME(n)`; precision above 6 fractional digits is rejected before DDL. In DataOnly mode, a pre-existing target column with insufficient precision is rejected before writing.
+- **Version and protocol**: Apache IoTDB 2.0.x table model (validated on 2.0.8, 2.0.10, and 2.0.12) through the official Go Native API. The default port is **6667** (not the REST port 18080). Set the database name to the IoTDB database; source accounts need read access and target accounts need write access. TLS certificate settings and multi-node NodeUrls are not exposed yet.
+- **Scope**: Supported as both a migration **source and target**. The source side reads schemas, row counts, and data; the target side supports table creation, batch writes, and pre-migration backup/restore. IoTDB 1.3.x/tree model, incremental sync, SQL script conversion/dialect linting, triggers, and routines are not supported.
+- **Source mapping**: TIME becomes TIMESTAMP and forms a composite key with all TAG columns; ATTRIBUTE/FIELD become ordinary nullable columns. STRING TAGs map to an indexable VARCHAR; other STRINGs map to TEXT, so target index key-length limits still apply to tag columns.
+- **Target mapping**: The source table must have at least one TIMESTAMP/DATETIME column. The adapter uses a timestamp primary-key column as TIME when available, otherwise the first timestamp column. Other source primary-key columns become STRING TAGs and remaining columns become FIELD. Tables with generated columns or no timestamp column are rejected before DDL; tables with no FIELD column are rejected before writing data. Secondary indexes, foreign keys, and CHECK constraints are not recreated on the target.
+- **Time precision**: The adapter reads IoTDB's server-side `timestamp_precision` (ms/us/ns) and passes it to target columns. MySQL targets use `TIMESTAMP(n)` / `DATETIME(n)`; precision above 6 fractional digits is rejected before DDL. When IoTDB is the target, its server precision must be at least the source precision; in DataOnly mode, a pre-existing target column with insufficient precision is rejected before writing.
 - **Null tags**: IoTDB permits NULL tags, but this adapter rejects rows with a NULL primary-key tag and reports an explicit error instead of filling a value. Before any target data is written, all selected source tables are validated; keyset paging also treats NULLs as last, so batch size cannot skip null-tag rows and report success.
+- **Transactions and backup**: IoTDB does not provide relational transactions, so a failed batch write may leave earlier batches applied. Use pre-migration backup and restore to recover. Target backups copy the table schema and data.
 
 ### 🛡️ Safe & Reliable
 - **Automatic pre-migration backup**: same-name tables in the target are renamed with a `_bak_` prefix
@@ -761,7 +764,7 @@ This project is licensed under [AGPLv3](LICENSE).
 - [go-sql-driver/mysql](https://github.com/go-sql-driver/mysql) — MySQL driver
 - [jackc/pgx](https://github.com/jackc/pgx) / [lib/pq](https://github.com/lib/pq) — PostgreSQL drivers
 - [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) — Pure-Go SQLite
-- [apache/iotdb-client-go](https://github.com/apache/iotdb-client-go) — Apache IoTDB Go Native API (read-only source)
+- [apache/iotdb-client-go](https://github.com/apache/iotdb-client-go) — Apache IoTDB Go Native API
 
 ---
 

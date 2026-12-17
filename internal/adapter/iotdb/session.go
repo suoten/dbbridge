@@ -22,16 +22,16 @@ const (
 )
 
 var (
-	// errTargetUnsupported 表示 IoTDB 适配器当前不提供目标库能力。
-	errTargetUnsupported = errors.New("IoTDB 当前只支持作为源库（只读），不能作为目标库")
-	errNotConnected      = errors.New("尚未连接")
-	errProviderClosed    = errors.New("连接已关闭")
+	errNotConnected   = errors.New("尚未连接")
+	errProviderClosed = errors.New("连接已关闭")
 )
 
-// querySession 隔离官方客户端的 ITableSession，便于在不依赖真实 IoTDB 的情况下测试适配器。
+// clientSession 隔离官方客户端的 ITableSession，便于在不依赖真实 IoTDB 的情况下测试适配器。
 // 官方 ITableSession 不是并发安全的，每次查询都从连接池取得独立会话。
-type querySession interface {
+type clientSession interface {
 	Query(sql string, timeoutMs int64) (rowSet, error)
+	Exec(sql string) error
+	Insert(tablet *client.Tablet) error
 	Close() error
 }
 
@@ -48,7 +48,7 @@ type rowSet interface {
 
 // sessionProvider 管理 TableSession 连接池。GetSession 返回的会话用完必须 Close。
 type sessionProvider interface {
-	GetSession() (querySession, error)
+	GetSession() (clientSession, error)
 	Close()
 }
 
@@ -78,7 +78,7 @@ func newPoolSessionProvider(host string, port int, username, password, database 
 	return &poolProvider{pool: &pool}
 }
 
-func (p *poolProvider) GetSession() (querySession, error) {
+func (p *poolProvider) GetSession() (clientSession, error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -141,6 +141,14 @@ func (s *pooledSession) Query(sql string, timeoutMs int64) (rowSet, error) {
 		return nil, err
 	}
 	return &clientRowSet{ds: ds}, nil
+}
+
+func (s *pooledSession) Exec(sql string) error {
+	return s.raw.ExecuteNonQueryStatement(sql)
+}
+
+func (s *pooledSession) Insert(tablet *client.Tablet) error {
+	return s.raw.Insert(tablet)
 }
 
 func (s *pooledSession) Close() error {

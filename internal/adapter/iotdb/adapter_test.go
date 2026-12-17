@@ -10,6 +10,8 @@ import (
 	"time"
 
 	types "dbbridge/pkg"
+
+	"github.com/apache/iotdb-client-go/v2/client"
 )
 
 type fakeResult struct {
@@ -23,6 +25,10 @@ type fakeProvider struct {
 	results    []fakeResult
 	executed   []string
 	timeouts   []int64
+	execs      []string
+	inserts    []*client.Tablet
+	execErr    error
+	insertErr  error
 	closeCount int
 }
 
@@ -31,7 +37,7 @@ func (p *fakeProvider) script(results ...fakeResult) *fakeProvider {
 	return p
 }
 
-func (p *fakeProvider) GetSession() (querySession, error) {
+func (p *fakeProvider) GetSession() (clientSession, error) {
 	return &fakeSession{provider: p}, nil
 }
 
@@ -75,6 +81,20 @@ func (s *fakeSession) Query(sql string, timeoutMs int64) (rowSet, error) {
 }
 
 func (s *fakeSession) Close() error { return nil }
+
+func (s *fakeSession) Exec(sql string) error {
+	s.provider.mu.Lock()
+	defer s.provider.mu.Unlock()
+	s.provider.execs = append(s.provider.execs, sql)
+	return s.provider.execErr
+}
+
+func (s *fakeSession) Insert(tablet *client.Tablet) error {
+	s.provider.mu.Lock()
+	defer s.provider.mu.Unlock()
+	s.provider.inserts = append(s.provider.inserts, tablet)
+	return s.provider.insertErr
+}
 
 type fakeRowSet struct {
 	columns []string
@@ -152,16 +172,9 @@ func newTestAdapter(provider *fakeProvider) *Adapter {
 	return &Adapter{provider: provider, timePrecision: 3}
 }
 
-func TestRegistrationAndSourceOnly(t *testing.T) {
+func TestRegistration(t *testing.T) {
 	if got := types.NewAdapter(types.IoTDB); got == nil {
 		t.Fatal("IoTDB 适配器未注册")
-	}
-	if !types.IsSourceOnly(types.IoTDB) {
-		t.Fatal("IoTDB 应声明为只读源库")
-	}
-	a := &Adapter{}
-	if !a.SourceOnly() {
-		t.Fatal("Adapter.SourceOnly() 应为 true")
 	}
 }
 
@@ -509,36 +522,6 @@ func TestGetRowCountAndTableExists(t *testing.T) {
 	exists, err = a.TableExists(context.Background(), "other")
 	if err != nil || exists {
 		t.Fatalf("TableExists(other) = %v, err = %v", exists, err)
-	}
-}
-
-func TestUnsupportedTargetOperations(t *testing.T) {
-	a := &Adapter{}
-	ctx := context.Background()
-	checks := []struct {
-		name string
-		err  error
-	}{
-		{"GenerateCreateTableDDL", func() error { _, err := a.GenerateCreateTableDDL(types.TableSchema{}); return err }()},
-		{"GenerateDropTableDDL", func() error { _, err := a.GenerateDropTableDDL("t"); return err }()},
-		{"BackupTable", func() error { _, err := a.BackupTable(ctx, "t"); return err }()},
-		{"RestoreFromBackup", a.RestoreFromBackup(ctx, "bak", "t")},
-		{"DropBackup", a.DropBackup(ctx, "bak")},
-		{"WriteData", a.WriteData(ctx, "t", []string{"a"}, []types.Row{{"a": 1}})},
-		{"ExecContext", a.ExecContext(ctx, "DROP TABLE t")},
-		{"GenerateTriggerDDL", func() error { _, err := a.GenerateTriggerDDL(types.TriggerMeta{}, types.MySQL); return err }()},
-		{"GenerateRoutineDDL", func() error { _, err := a.GenerateRoutineDDL(types.RoutineMeta{}, types.MySQL); return err }()},
-	}
-	for _, c := range checks {
-		if !errors.Is(c.err, errTargetUnsupported) {
-			t.Errorf("%s err = %v, want errTargetUnsupported", c.name, c.err)
-		}
-	}
-	if triggers, err := a.GetTriggers(ctx); err != nil || len(triggers) != 0 {
-		t.Errorf("GetTriggers = %v, %v", triggers, err)
-	}
-	if routines, err := a.GetRoutines(ctx); err != nil || len(routines) != 0 {
-		t.Errorf("GetRoutines = %v, %v", routines, err)
 	}
 }
 

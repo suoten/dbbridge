@@ -245,6 +245,7 @@ func TestToIoTDB(t *testing.T) {
 		{KindText, "TEXT"},
 		{KindBlob, "BLOB"},
 		{KindDate, "DATE"},
+		{KindTime, "STRING"},
 		{KindDateTime, "TIMESTAMP"},
 		{KindTimestamp, "TIMESTAMP"},
 		{KindJSON, "TEXT"},

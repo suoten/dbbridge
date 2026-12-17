@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	types "dbbridge/pkg"
@@ -50,6 +51,24 @@ func TestGenerateMigrationGuideSQLiteToMySQL(t *testing.T) {
 	}
 	if r.Summary == "" {
 		t.Errorf("摘要不应为空")
+	}
+}
+
+func TestGenerateMigrationGuideSQLiteToIoTDB(t *testing.T) {
+	src := setupGuideEnv(t)
+	r := (&SQLService{}).GenerateMigrationGuide(context.Background(), src, "iotdb", nil)
+	if !r.Success {
+		t.Fatalf("IoTDB 目标指南生成失败: %s", r.Error)
+	}
+	found := false
+	for _, item := range r.Items {
+		if strings.Contains(item.Message, "TIME/TAG/FIELD") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("IoTDB 目标指南缺少表模型提示: %+v", r.Items)
 	}
 }
 

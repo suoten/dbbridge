@@ -107,17 +107,3 @@ func TestSQLiteBackupVisibleInTableList(t *testing.T) {
 		t.Errorf("备份表 %s 未出现在 GetTables 结果中（备份管理页将看不到它）", backupName)
 	}
 }
-
-// TestBackupServiceRejectsSourceOnlyTarget 只读源库不提供备份/恢复能力，服务入口应尽早拒绝。
-func TestBackupServiceRejectsSourceOnlyTarget(t *testing.T) {
-	s := NewBackupService()
-	config := types.ConnectionConfig{Type: types.IoTDB, Database: "factory"}
-
-	_, err := s.GetBackupTables(context.Background(), config)
-	if err == nil || !strings.Contains(err.Error(), "仅支持作为源库") {
-		t.Fatalf("GetBackupTables 应拒绝只读源库，got: %v", err)
-	}
-	if _, err := s.RestoreTable(context.Background(), config, "_bak_users_20261216_120000"); err == nil || !strings.Contains(err.Error(), "仅支持作为源库") {
-		t.Fatalf("RestoreTable 应拒绝只读源库，got: %v", err)
-	}
-}

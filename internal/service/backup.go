@@ -41,9 +41,6 @@ func ParseBackupName(backupName string) string {
 }
 
 func newAdapter(config types.ConnectionConfig) (types.DatabaseAdapter, error) {
-	if types.IsSourceOnly(config.Type) {
-		return nil, fmt.Errorf("目标数据库类型 %s 当前仅支持作为源库（只读），不支持备份/恢复", config.Type)
-	}
 	adapter := types.NewAdapter(config.Type)
 	if adapter == nil {
 		return nil, fmt.Errorf("不支持的数据库类型: %s", config.Type)

@@ -27,8 +27,7 @@ onMounted(async () => {
   try {
     const list = await api.GetSupportedDatabases()
     if (Array.isArray(list)) {
-      // IoTDB 当前只读，仅可作为源库，不作为迁移指南的目标方言。
-      dialects.value = list.filter((d: string) => d !== props.sourceConfig.type && d !== 'iotdb')
+      dialects.value = list.filter((d: string) => d !== props.sourceConfig.type)
     }
   } catch {
     dialects.value = ['postgres', 'mysql', 'mssql', 'dameng']

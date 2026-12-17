@@ -120,13 +120,13 @@ func TestGenerateConnStringsIoTDB(t *testing.T) {
 	if !strings.Contains(goSnippet, `Port: "6667"`) || !strings.Contains(goSnippet, `TimeZone: "UTC"`) {
 		t.Errorf("IoTDB Go 模板错误: %s", goSnippet)
 	}
-	foundReadOnly := false
+	foundTargetSupport := false
 	for _, note := range r.Notes {
-		if strings.Contains(note, "只读源库") {
-			foundReadOnly = true
+		if strings.Contains(note, "迁移源库和目标库") {
+			foundTargetSupport = true
 		}
 	}
-	if !foundReadOnly {
-		t.Errorf("缺少 IoTDB 只读源库说明: %v", r.Notes)
+	if !foundTargetSupport {
+		t.Errorf("缺少 IoTDB 源库/目标库支持说明: %v", r.Notes)
 	}
 }

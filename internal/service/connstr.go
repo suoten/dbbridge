@@ -189,7 +189,7 @@ func (s *SQLService) GenerateConnStrings(cfg types.ConnectionConfig) *ConnStrRes
 		tpl["Python (apache-iotdb)"] = fmt.Sprintf("from iotdb.table_session import TableSession, TableSessionConfig\nconfig = TableSessionConfig(node_urls=[\"%s:%d\"], username=\"%s\", password=\"%s\", database=\"%s\", time_zone=\"UTC\")\nsession = TableSession(config)", host, p, user, pass, db)
 		tpl["Go (iotdb-client-go)"] = fmt.Sprintf("client.NewTableSession(&client.Config{Host: %q, Port: %q, UserName: %q, Password: %q, Database: %q, TimeZone: \"UTC\"}, false, 10000)", host, strconv.Itoa(p), user, pass, db)
 		notes = append(notes, "IoTDB 表模型使用原生 RPC 协议（默认端口 6667），不是 REST 端口 18080；JDBC URL 需带 sql_dialect=table")
-		notes = append(notes, "当前仅支持 IoTDB 2.0.x 表模型作为只读源库，不支持目标库写入、建表或树模型")
+		notes = append(notes, "支持 IoTDB 2.0.x 表模型作为迁移源库和目标库；树模型、触发器和存储过程不支持")
 
 	case types.TimescaleDB:
 		p := defaultPort(port, 5432)

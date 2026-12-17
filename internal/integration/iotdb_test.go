@@ -18,12 +18,14 @@ import (
 	_ "dbbridge/internal/adapter/mysql"
 	_ "dbbridge/internal/adapter/sqlite"
 	"dbbridge/internal/orchestrator"
+	"dbbridge/internal/service"
 	types "dbbridge/pkg"
 )
 
 const (
-	iotdbITDatabase = "dbbridge_iotdb_it"
-	iotdbITPort     = 16667
+	iotdbITDatabase       = "dbbridge_iotdb_it"
+	iotdbTargetITDatabase = "dbbridge_iotdb_target_it"
+	iotdbITPort           = 16667
 )
 
 func iotdbITConfig() types.ConnectionConfig {
@@ -116,7 +118,7 @@ func seedIoTDBTableModel(t *testing.T) {
 	exec(`INSERT INTO "iotdb_precision_existing_ok" ("ts", "site", "v") VALUES ('2024-11-01T00:00:00.123Z', 'a', 1)`)
 }
 
-// TestIoTDBTableModelSourceToSQLite 验证 IoTDB 2.0 表模型作为只读源库：
+// TestIoTDBTableModelSourceToSQLite 验证 IoTDB 2.0 表模型作为迁移源库：
 // 元数据、单列游标、OFFSET、NULL TAG 拒绝，以及经 orchestrator 用复合游标迁移到 SQLite。
 func TestIoTDBTableModelSourceToSQLite(t *testing.T) {
 	ctx := context.Background()
@@ -417,17 +419,366 @@ func TestIoTDBTableModelMySQLTimePrecision(t *testing.T) {
 	}
 }
 
+// TestIoTDBTableModelTargetFromIoTDB 验证 IoTDB 作为迁移目标：结构映射、批量写入与时间/标签语义。
+func TestIoTDBTableModelTargetFromIoTDB(t *testing.T) {
+	ctx := context.Background()
+	seedIoTDBTableModel(t)
+	prepareIoTDBTestDatabase(t, iotdbTargetITDatabase)
+
+	targetConfig := iotdbITConfig()
+	targetConfig.Database = iotdbTargetITDatabase
+	runMigration(t, iotdbITConfig(), targetConfig, []string{"events"}, func(c *types.MigrationConfig) {
+		c.BatchSize = 2
+	})
+
+	target := connectIoTDBAdapter(t, targetConfig)
+	schema, err := target.GetTableSchema(ctx, "events")
+	if err != nil {
+		t.Fatalf("读取目标表结构失败: %v", err)
+	}
+	if len(schema.Indexes) != 1 || strings.Join(schema.Indexes[0].Columns, ",") != "event_ts,site,device" {
+		t.Fatalf("目标复合主键不符合预期: %+v", schema.Indexes)
+	}
+	byName := map[string]types.ColumnMeta{}
+	for _, col := range schema.Columns {
+		byName[col.Name] = col
+	}
+	wantPrimary := map[string]bool{"event_ts": true, "site": true, "device": true}
+	for name, col := range byName {
+		if col.IsPrimaryKey != wantPrimary[name] {
+			t.Errorf("目标列 %s 主键标记 = %v, want %v", name, col.IsPrimaryKey, wantPrimary[name])
+		}
+	}
+	if !strings.EqualFold(byName["event_ts"].BaseType, "TIMESTAMP") ||
+		byName["event_ts"].TimePrecision == nil || *byName["event_ts"].TimePrecision != 3 {
+		t.Fatalf("目标 TIME 列元数据异常: %+v", byName["event_ts"])
+	}
+	if !strings.EqualFold(byName["site"].BaseType, "VARCHAR") || !strings.EqualFold(byName["device"].BaseType, "VARCHAR") {
+		t.Fatalf("目标 TAG 列类型异常: site=%+v device=%+v", byName["site"], byName["device"])
+	}
+	if !strings.EqualFold(byName["model"].BaseType, "TEXT") || !strings.EqualFold(byName["raw"].BaseType, "BLOB") ||
+		!strings.EqualFold(byName["day"].BaseType, "DATE") {
+		t.Fatalf("目标 FIELD 列类型异常: model=%+v raw=%+v day=%+v", byName["model"], byName["raw"], byName["day"])
+	}
+
+	count, err := target.GetRowCount(ctx, "events")
+	if err != nil {
+		t.Fatalf("目标行数读取失败: %v", err)
+	}
+	if count != 5 {
+		t.Fatalf("目标行数 = %d, want 5", count)
+	}
+	rows, err := target.ReadData(ctx, "events", 0, 20)
+	if err != nil {
+		t.Fatalf("目标数据读取失败: %v", err)
+	}
+	if len(rows) != 5 {
+		t.Fatalf("目标读取行数 = %d, want 5", len(rows))
+	}
+	findRow := func(site, device string) types.Row {
+		t.Helper()
+		for _, row := range rows {
+			if row["site"] == site && row["device"] == device {
+				return row
+			}
+		}
+		t.Fatalf("目标表缺少 site=%q device=%q 的行", site, device)
+		return nil
+	}
+	row := findRow("Beijing", "d1")
+	wantTS := time.Date(2024, 11, 26, 13, 37, 0, 123_000_000, time.UTC)
+	if got, ok := row["event_ts"].(time.Time); !ok || !got.Equal(wantTS) {
+		t.Fatalf("目标 event_ts = %#v, want %v", row["event_ts"], wantTS)
+	}
+	if got, ok := row["day"].(time.Time); !ok || got.Format("2006-01-02") != "2024-11-26" {
+		t.Fatalf("目标 day = %#v, want 2024-11-26", row["day"])
+	}
+	if row["note"] != "hello" || string(row["raw"].([]byte)) != string([]byte{1, 2}) {
+		t.Fatalf("目标字段值异常: note=%#v raw=%#v", row["note"], row["raw"])
+	}
+	if row := findRow("A\\B", "d4"); row["note"] != `back\slash` {
+		t.Fatalf("目标字符串转义异常: note=%#v", row["note"])
+	}
+	if row := findRow("O'Reilly", "d3"); row["day"] == nil || row["raw"] == nil {
+		t.Fatalf("目标 NULL 字段丢失: %#v", row)
+	}
+
+	// 在源表追加一行，使备份表与新目标表的数据可以区分。
+	execIoTDBTestSQL(t, iotdbITConfig(), `INSERT INTO "events"
+		("event_ts", "site", "device", "model", "temp", "hum", "ok", "note", "raw", "day")
+		VALUES ('2024-11-27T13:37:00.123Z', 'Extra', 'd5', 'D', 5.5, 6.5, true, 'extra', X'0304', '2024-11-27')`)
+
+	// 备份路径：目标表已存在时重新迁移，默认的备份策略会先复制旧表再写入新表。
+	report := runMigration(t, iotdbITConfig(), targetConfig, []string{"events"}, func(c *types.MigrationConfig) {
+		c.BatchSize = 2
+		c.BackupBefore = true
+	})
+	if len(report.Backups) != 1 {
+		t.Fatalf("备份记录数量 = %d, want 1", len(report.Backups))
+	}
+	backupName := report.Backups[0].BackupTable
+	if !strings.HasPrefix(backupName, "_bak_events_") {
+		t.Fatalf("备份表名格式异常: %s", backupName)
+	}
+	if ok, err := target.TableExists(ctx, backupName); err != nil || !ok {
+		t.Fatalf("备份表 %s 不存在: %v", backupName, err)
+	}
+	backupRows, err := target.GetRowCount(ctx, backupName)
+	if err != nil {
+		t.Fatalf("备份表行数读取失败: %v", err)
+	}
+	if backupRows != 5 {
+		t.Fatalf("备份表行数 = %d, want 5", backupRows)
+	}
+	newCount, err := target.GetRowCount(ctx, "events")
+	if err != nil {
+		t.Fatalf("重新迁移后目标行数读取失败: %v", err)
+	}
+	if newCount != 6 {
+		t.Fatalf("重新迁移后目标行数 = %d, want 6", newCount)
+	}
+
+	// 恢复备份应回到追加源行之前的 5 行数据，并能清理备份表。
+	backupService := service.NewBackupService()
+	if _, err := backupService.RestoreTable(ctx, targetConfig, backupName); err != nil {
+		t.Fatalf("从备份恢复失败: %v", err)
+	}
+	restored, err := target.ReadData(ctx, "events", 0, 20)
+	if err != nil {
+		t.Fatalf("恢复后读取目标表失败: %v", err)
+	}
+	if len(restored) != 5 {
+		t.Fatalf("恢复后目标行数 = %d, want 5", len(restored))
+	}
+	for _, row := range restored {
+		if row["site"] == "Extra" {
+			t.Fatalf("恢复后仍存在备份生成后的源数据: %#v", row)
+		}
+	}
+	if err := backupService.DeleteBackup(ctx, targetConfig, backupName); err != nil {
+		t.Fatalf("删除备份表失败: %v", err)
+	}
+	if exists, err := target.TableExists(ctx, backupName); err != nil || exists {
+		t.Fatalf("备份表 %s 清理后仍存在: %v", backupName, err)
+	}
+}
+
+// TestIoTDBTableModelTargetFromSQLite 验证关系型源表的字符串时间、整数主键转 TAG 与字段写入。
+func TestIoTDBTableModelTargetFromSQLite(t *testing.T) {
+	ctx := context.Background()
+	prepareIoTDBTestDatabase(t, iotdbTargetITDatabase)
+
+	sourcePath := filepath.Join(t.TempDir(), "source.db")
+	sourceRaw := openRaw(t, "sqlite", sourcePath)
+	sourceRaw.exec(`CREATE TABLE "tag_events" (
+		"event_ts" DATETIME NOT NULL,
+		"site_id" INTEGER NOT NULL,
+		"v" INTEGER,
+		"note" TEXT,
+		PRIMARY KEY ("event_ts", "site_id")
+	)`)
+	sourceRaw.exec(`INSERT INTO "tag_events" ("event_ts","site_id","v","note") VALUES
+		('2024-11-01 00:00:00.123', 123, 1, 'O''Reilly'),
+		('2024-11-01 00:00:00.123', 456, 2, 'back\slash'),
+		('2024-11-01 00:00:00.124', 123, 3, NULL)`)
+
+	sourceConfig := types.ConnectionConfig{Type: types.SQLite, Database: sourcePath}
+	targetConfig := iotdbITConfig()
+	targetConfig.Database = iotdbTargetITDatabase
+	runMigration(t, sourceConfig, targetConfig, []string{"tag_events"}, func(c *types.MigrationConfig) {
+		c.BatchSize = 2
+	})
+
+	target := connectIoTDBAdapter(t, targetConfig)
+	schema, err := target.GetTableSchema(ctx, "tag_events")
+	if err != nil {
+		t.Fatalf("读取目标表结构失败: %v", err)
+	}
+	byName := map[string]types.ColumnMeta{}
+	for _, col := range schema.Columns {
+		byName[col.Name] = col
+	}
+	if !byName["event_ts"].IsPrimaryKey || !strings.EqualFold(byName["event_ts"].BaseType, "TIMESTAMP") {
+		t.Fatalf("event_ts 目标列异常: %+v", byName["event_ts"])
+	}
+	if !byName["site_id"].IsPrimaryKey || !strings.EqualFold(byName["site_id"].BaseType, "VARCHAR") ||
+		!strings.EqualFold(byName["site_id"].DataType, "STRING") {
+		t.Fatalf("整数主键应转为 STRING TAG，实际: %+v", byName["site_id"])
+	}
+	if byName["v"].IsPrimaryKey || !strings.EqualFold(byName["v"].BaseType, "INT") {
+		t.Fatalf("普通字段映射异常: %+v", byName["v"])
+	}
+
+	count, err := target.GetRowCount(ctx, "tag_events")
+	if err != nil {
+		t.Fatalf("目标行数读取失败: %v", err)
+	}
+	if count != 3 {
+		t.Fatalf("目标行数 = %d, want 3", count)
+	}
+	rows, err := target.ReadData(ctx, "tag_events", 0, 10)
+	if err != nil {
+		t.Fatalf("目标数据读取失败: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("目标读取行数 = %d, want 3", len(rows))
+	}
+	for _, row := range rows {
+		if _, ok := row["site_id"].(string); !ok {
+			t.Fatalf("site_id 应读为 STRING，实际 %#v", row["site_id"])
+		}
+	}
+	wantTS := func(ms int) time.Time {
+		return time.Date(2024, 11, 1, 0, 0, 0, ms*1_000_000, time.UTC)
+	}
+	for _, tc := range []struct {
+		siteID string
+		ts     time.Time
+		note   any
+		v      int32
+	}{
+		{"123", wantTS(123), "O'Reilly", 1},
+		{"456", wantTS(123), `back\slash`, 2},
+		{"123", wantTS(124), nil, 3},
+	} {
+		var row types.Row
+		for _, candidate := range rows {
+			ts, _ := candidate["event_ts"].(time.Time)
+			if candidate["site_id"] == tc.siteID && ts.Equal(tc.ts) {
+				row = candidate
+				break
+			}
+		}
+		if row == nil {
+			t.Fatalf("目标表缺少 site_id=%s ts=%s 的行", tc.siteID, tc.ts)
+		}
+		if row["note"] != tc.note {
+			t.Fatalf("site_id=%s note = %#v, want %#v", tc.siteID, row["note"], tc.note)
+		}
+		if got, ok := row["v"].(int32); ok && got != tc.v {
+			t.Fatalf("site_id=%s v = %d, want %d", tc.siteID, got, tc.v)
+		}
+	}
+}
+
+// TestIoTDBTableModelTargetDataOnly 验证预建 IoTDB 表的仅数据写入（含 ATTRIBUTE 类别）。
+func TestIoTDBTableModelTargetDataOnly(t *testing.T) {
+	ctx := context.Background()
+	prepareIoTDBTestDatabase(t, iotdbTargetITDatabase)
+	targetConfig := iotdbITConfig()
+	targetConfig.Database = iotdbTargetITDatabase
+	target := connectIoTDBAdapter(t, targetConfig)
+	if err := target.ExecContext(ctx, `CREATE TABLE "attr_events" (
+		"ts" TIMESTAMP TIME,
+		"site_id" STRING TAG,
+		"model" STRING ATTRIBUTE,
+		"v" INT32 FIELD
+	)`); err != nil {
+		t.Fatalf("预建 IoTDB 目标表失败: %v", err)
+	}
+
+	sourcePath := filepath.Join(t.TempDir(), "dataonly.db")
+	sourceRaw := openRaw(t, "sqlite", sourcePath)
+	sourceRaw.exec(`CREATE TABLE "attr_events" (
+		"ts" DATETIME NOT NULL,
+		"site_id" INTEGER NOT NULL,
+		"model" TEXT,
+		"v" INTEGER,
+		PRIMARY KEY ("ts", "site_id")
+	)`)
+	sourceRaw.exec(`INSERT INTO "attr_events" ("ts","site_id","model","v") VALUES
+		('2024-11-01 00:00:00.123', 123, 'A', 1),
+		('2024-11-01 00:00:00.123', 456, NULL, 2)`)
+
+	sourceConfig := types.ConnectionConfig{Type: types.SQLite, Database: sourcePath}
+	runMigration(t, sourceConfig, targetConfig, []string{"attr_events"}, func(c *types.MigrationConfig) {
+		c.DataOnly = true
+		c.BatchSize = 1
+	})
+	count, err := target.GetRowCount(ctx, "attr_events")
+	if err != nil {
+		t.Fatalf("读取 DataOnly 目标行数失败: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("DataOnly 目标行数 = %d, want 2", count)
+	}
+	rows, err := target.ReadData(ctx, "attr_events", 0, 10)
+	if err != nil {
+		t.Fatalf("读取 DataOnly 目标数据失败: %v", err)
+	}
+	foundA := false
+	for _, row := range rows {
+		if _, ok := row["site_id"].(string); !ok {
+			t.Fatalf("DataOnly 写入后 site_id 应为 STRING，实际 %#v", row["site_id"])
+		}
+		if row["site_id"] == "123" && row["model"] == "A" {
+			foundA = true
+		}
+	}
+	if !foundA {
+		t.Fatalf("DataOnly 写入的行不符合预期: %+v", rows)
+	}
+}
+
 func connectIoTDBTestAdapter(t *testing.T) types.DatabaseAdapter {
+	t.Helper()
+	return connectIoTDBAdapter(t, iotdbITConfig())
+}
+
+func connectIoTDBAdapter(t *testing.T, config types.ConnectionConfig) types.DatabaseAdapter {
 	t.Helper()
 	adapter := types.NewAdapter(types.IoTDB)
 	if adapter == nil {
 		t.Fatal("IoTDB 适配器未注册")
 	}
-	if err := adapter.Connect(context.Background(), iotdbITConfig()); err != nil {
+	if err := adapter.Connect(context.Background(), config); err != nil {
 		t.Fatalf("连接 IoTDB 失败: %v", err)
 	}
 	t.Cleanup(func() { _ = adapter.Close() })
 	return adapter
+}
+
+func prepareIoTDBTestDatabase(t *testing.T, database string) {
+	t.Helper()
+	session, err := iotdbclient.NewTableSession(&iotdbclient.Config{
+		Host:     "127.0.0.1",
+		Port:     strconv.Itoa(iotdbITPort),
+		UserName: "root",
+		Password: "root",
+		TimeZone: "UTC",
+	}, false, 10000)
+	if err != nil {
+		t.Fatalf("连接 IoTDB 测试实例失败: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	quoted := `"` + strings.ReplaceAll(database, `"`, `""`) + `"`
+	for _, sql := range []string{
+		"DROP DATABASE IF EXISTS " + quoted,
+		"CREATE DATABASE " + quoted,
+	} {
+		if err := session.ExecuteNonQueryStatement(sql); err != nil {
+			t.Fatalf("准备目标 database 失败: %v\nSQL: %s", err, sql)
+		}
+	}
+}
+
+func execIoTDBTestSQL(t *testing.T, config types.ConnectionConfig, sql string) {
+	t.Helper()
+	session, err := iotdbclient.NewTableSession(&iotdbclient.Config{
+		Host:     config.Host,
+		Port:     strconv.Itoa(config.Port),
+		UserName: config.Username,
+		Password: config.Password,
+		Database: config.Database,
+		TimeZone: "UTC",
+	}, false, 10000)
+	if err != nil {
+		t.Fatalf("连接 IoTDB 失败: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	if err := session.ExecuteNonQueryStatement(sql); err != nil {
+		t.Fatalf("执行 IoTDB SQL 失败: %v\nSQL: %s", err, sql)
+	}
 }
 
 func runIoTDBMigrationRaw(src, target types.ConnectionConfig, tables []string, mutate func(*types.MigrationConfig)) (*types.MigrationReport, error) {
