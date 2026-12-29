@@ -43,6 +43,10 @@ jobs:
         working-directory: frontend
         run: npm ci --legacy-peer-deps
 
+      - name: Audit frontend dependencies (high and critical)
+        working-directory: frontend
+        run: npm audit --audit-level=high
+
       - name: Build and type-check frontend
         working-directory: frontend
         run: npm run build
