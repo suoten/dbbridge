@@ -50,10 +50,12 @@ main() {
     # 1. 输入域名
     read -rp "$(echo -e ${YELLOW}请输入绑定域名（如 db.example.com）: ${NC})" DOMAIN_NAME
     [[ -z "$DOMAIN_NAME" ]] && fatal "域名不能为空"
+    [[ "$DOMAIN_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || fatal "域名格式无效，仅允许字母、数字、点和连字符"
 
     # 2. 确认端口
     read -rp "$(echo -e ${YELLOW}DBBridge 服务端口（默认 ${DBBRIDGE_PORT}）: ${NC})" INPUT_PORT
     if [[ -n "$INPUT_PORT" ]]; then
+        [[ "$INPUT_PORT" =~ ^[0-9]{1,5}$ ]] && (( INPUT_PORT >= 1 && INPUT_PORT <= 65535 )) || fatal "端口必须是 1-65535 之间的整数"
         DBBRIDGE_PORT="$INPUT_PORT"
     fi
 
@@ -138,7 +140,7 @@ write_nginx_conf() {
     fi
     local auth_user
     read -rp "设置 DBBridge Web 登录用户名: " auth_user
-    [[ "$auth_user" =~ ^[A-Za-z0-9._-]+$ ]] || fatal "用户名仅允许字母、数字、点、下划线和连字符"
+    [[ "$auth_user" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fatal "用户名仅允许字母、数字、点、下划线和连字符"
     info "请设置 DBBridge Web 登录密码（输入时不会显示）"
     if [[ -f "$auth_file" ]]; then
         htpasswd -B "$auth_file" "$auth_user"
