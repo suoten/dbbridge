@@ -46,8 +46,11 @@ func NewStore() (*Store, error) {
 		dataDir = os.TempDir()
 	}
 	appDir := filepath.Join(dataDir, "DBBridge")
-	if err := os.MkdirAll(appDir, 0755); err != nil {
+	if err := os.MkdirAll(appDir, 0700); err != nil {
 		return nil, fmt.Errorf("创建数据目录失败: %w", err)
+	}
+	if err := os.Chmod(appDir, 0700); err != nil {
+		return nil, fmt.Errorf("设置数据目录权限失败: %w", err)
 	}
 
 	dbPath := filepath.Join(appDir, "history.db")
@@ -61,6 +64,11 @@ func NewStore() (*Store, error) {
 	if err := initSchema(db); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// 历史记录包含数据库主机与库名等环境信息，仅允许当前用户读取。
+	if err := os.Chmod(dbPath, 0600); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("设置历史数据库权限失败: %w", err)
 	}
 
 	return &Store{db: db}, nil
