@@ -23,7 +23,7 @@ type Writer struct {
 }
 
 // NewWriter 在用户数据目录 %AppData%/DBBridge/logs/ 下创建本次迁移的日志文件。
-// 文件名格式 migration_20060102_150405.log。创建失败返回错误（调用方降级为
+// 文件名包含时间戳与唯一后缀，避免并发进程覆盖日志。创建失败返回错误（调用方降级为
 // 仅界面日志，不阻塞迁移）。
 func NewWriter() (*Writer, error) {
 	dataDir, err := os.UserConfigDir()
@@ -31,11 +31,14 @@ func NewWriter() (*Writer, error) {
 		dataDir = os.TempDir()
 	}
 	logDir := filepath.Join(dataDir, "DBBridge", "logs")
-	if err := os.MkdirAll(logDir, 0755); err != nil {
+	if err := os.MkdirAll(logDir, 0700); err != nil {
 		return nil, fmt.Errorf("创建日志目录失败: %w", err)
 	}
-	path := filepath.Join(logDir, fmt.Sprintf("migration_%s.log", time.Now().Format("20060102_150405")))
-	f, err := os.Create(path)
+	if err := os.Chmod(logDir, 0700); err != nil {
+		return nil, fmt.Errorf("设置日志目录权限失败: %w", err)
+	}
+	pattern := fmt.Sprintf("migration_%s_*.log", time.Now().Format("20060102_150405"))
+	f, err := os.CreateTemp(logDir, pattern)
 	if err != nil {
 		return nil, fmt.Errorf("创建日志文件失败: %w", err)
 	}
