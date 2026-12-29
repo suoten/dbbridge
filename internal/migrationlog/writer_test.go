@@ -1,10 +1,12 @@
 package migrationlog
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	types "dbbridge/pkg"
@@ -82,5 +84,34 @@ func TestWriterFilesAreUniqueAndPrivate(t *testing.T) {
 		if dirInfo.Mode().Perm()&0077 != 0 {
 			t.Errorf("日志目录权限过宽: %o，期望仅所有者可访问", dirInfo.Mode().Perm())
 		}
+	}
+}
+
+func TestWriterConcurrentWriteAndClose(t *testing.T) {
+	w, err := NewWriter()
+	if err != nil {
+		t.Fatalf("NewWriter 失败: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				w.Write(types.LogEntry{
+					Level:   "INFO",
+					Table:   "concurrent",
+					Message: fmt.Sprintf("worker=%d entry=%d", worker, i),
+				})
+			}
+		}(worker)
+	}
+	go func() {
+		_ = w.Close()
+	}()
+	wg.Wait()
+	if err := w.Close(); err != nil {
+		t.Fatalf("重复 Close 失败: %v", err)
 	}
 }
