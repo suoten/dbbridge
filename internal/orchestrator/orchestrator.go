@@ -1088,10 +1088,10 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 		if segReader, okSeg := o.sourceAdapter.(types.SegmentParallelReader); okSeg &&
 			len(pkCols) > 0 && totalRows >= segmentParallelMinRows {
 			rows, err := o.migrateTableParallel(ctx, segReader, tableName, targetName, pkCols, totalRows, batchSize)
+			processed += rows // 即使某个分段失败，也保留其他分段已成功写入的行数
 			if err != nil {
 				return processed, err
 			}
-			processed += rows
 			o.log("INFO", tableName, fmt.Sprintf("数据迁移完成, 已迁移 %d 行（分段并行）", processed))
 			o.finalizeTableData(ctx, tableName, targetName, schema, deferredIndexDDLs)
 			return processed, nil
