@@ -721,41 +721,52 @@ func (a *Base) BackupTable(ctx context.Context, tableName string) (string, error
 		qualifiedBackup = schemaName + "." + backupName
 	}
 
-	// 先取 oid（RENAME 不改 oid，供层级查询用）
-	var parentOid int64
+	// 父表和所有后代分区在同一事务内改名，避免只备份父表却遗漏子分区。
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("%s: 开始备份事务失败: %w", a.brand(), err)
+	}
+	defer tx.Rollback()
+
+	var parentOID int64
 	var relKind string
-	err := a.db.QueryRowContext(ctx, `
+	if err := tx.QueryRowContext(ctx, `
 		SELECT c.oid, c.relkind::text
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
-	`, table, schemaName).Scan(&parentOid, &relKind)
-	if err != nil {
+		  AND c.relkind IN ('r', 'p')
+	`, table, schemaName).Scan(&parentOID, &relKind); err != nil {
 		return "", fmt.Errorf("%s: 备份表失败（定位 %s 失败）: %w", a.brand(), tableName, err)
 	}
 
-	if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
+	var children []types.PartitionMeta
+	if relKind == "p" {
+		children, err = a.partitionDescendantsWith(ctx, tx, table, parentOID)
+		if err != nil {
+			return "", fmt.Errorf("%s: 读取表 %s 的分区层级失败，未执行备份: %w", a.brand(), tableName, err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
 		qualifyTable(tableName), escapeIdent(backupName))); err != nil {
 		return "", fmt.Errorf("%s: 备份表失败 (%s→%s): %w", a.brand(), tableName, qualifiedBackup, err)
 	}
 
-	// 分区层级：按原层级结构逐个改名（pg_inherits 关系不随父表改名变化）
-	if relKind == "p" {
-		children, cerr := a.partitionDescendants(ctx, backupName, parentOid)
-		if cerr == nil {
-			for _, m := range children {
-				bakChild := fmt.Sprintf("_bak_%s_%s", m.Name, ts)
-				childRef := qualifyTable(m.Name)
-				if schemaName != "" {
-					childRef = qualifyTable(schemaName + "." + m.Name)
-				}
-				if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
-					childRef, escapeIdent(bakChild))); err != nil {
-					return "", fmt.Errorf("%s: 备份分区 %s 失败: %w", a.brand(), m.Name, err)
-				}
-			}
+	for _, child := range children {
+		backupChild := fmt.Sprintf("_bak_%s_%s", child.Name, ts)
+		childRef := qualifyTable(child.Name)
+		if schemaName != "" {
+			childRef = qualifyTable(schemaName + "." + child.Name)
 		}
-		// 层级查询失败不阻断备份主体（父表已改名成功），仅子分区保持原名
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
+			childRef, escapeIdent(backupChild))); err != nil {
+			return "", fmt.Errorf("%s: 备份分区 %s 失败，事务已回滚: %w", a.brand(), child.Name, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("%s: 提交备份事务失败: %w", a.brand(), err)
 	}
 	return qualifiedBackup, nil
 }
