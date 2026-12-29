@@ -200,10 +200,10 @@ return {dump, ttl}
 // expiration time using Redis server time. Expiration is -1 for persistent keys
 // and -2 for missing keys.
 type redisKeyStateSnapshot struct {
-	dump         string
+	dump          string
 	expiresAtUnix int64
-	ttlMillis    int64
-	capturedAt   time.Time
+	ttlMillis     int64
+	capturedAt    time.Time
 }
 
 const redisKeyStateSnapshotScript = `
@@ -351,13 +351,13 @@ return pairCount
 `
 
 type redisBackupEntry struct {
-	backupKey    string
-	targetKey    string
-	stagingKey   string
-	dump         string
-	ttl          time.Duration
-	expiresAt    time.Time
-	expiresAtUnix int64
+	backupKey      string
+	targetKey      string
+	stagingKey     string
+	dump           string
+	ttl            time.Duration
+	expiresAt      time.Time
+	expiresAtUnix  int64
 }
 
 func (a *Adapter) scanKeys(ctx context.Context, pattern string) ([]string, error) {
