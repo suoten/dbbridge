@@ -780,13 +780,13 @@ func (a *Base) BackupTable(ctx context.Context, tableName string) (string, error
 	}
 	for _, candidate := range backupNames {
 		var exists bool
-		if err := tx.QueryRowContext(ctx, \`
+		if err := tx.QueryRowContext(ctx, `
 			SELECT EXISTS (
 				SELECT 1 FROM pg_class c
 				JOIN pg_namespace n ON n.oid = c.relnamespace
 				WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
 			)
-		\`, candidate, schemaName).Scan(&exists); err != nil {
+		`, candidate, schemaName).Scan(&exists); err != nil {
 			return "", fmt.Errorf("%s: 检查备份名称 %s 是否冲突失败: %w", a.brand(), candidate, err)
 		}
 		if exists {
@@ -794,7 +794,7 @@ func (a *Base) BackupTable(ctx context.Context, tableName string) (string, error
 		}
 	}
 
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(\`ALTER TABLE %s RENAME TO "%s"\`,
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
 		qualifyTable(tableName), escapeIdent(backupName))); err != nil {
 		return "", fmt.Errorf("%s: 备份表失败 (%s→%s): %w", a.brand(), tableName, qualifiedBackup, err)
 	}
