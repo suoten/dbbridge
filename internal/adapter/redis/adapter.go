@@ -324,21 +324,36 @@ func redisBackupSourceTable(backupName string) (string, bool) {
 		return "", false
 	}
 	remainder := strings.TrimPrefix(backupName, "_bak_")
-	for _, layout := range []string{"20060102_150405_000000000", "20060102_150405"} {
-		suffixLength := len(layout)
-		if len(remainder) <= suffixLength+1 {
+	for _, timestampLength := range []int{len("20060102_150405_000000000"), len("20060102_150405")} {
+		if len(remainder) <= timestampLength+1 {
 			continue
 		}
-		separator := len(remainder) - suffixLength - 1
+		separator := len(remainder) - timestampLength - 1
 		if remainder[separator] != '_' {
 			continue
 		}
 		source := remainder[:separator]
+		timestamp := remainder[separator+1:]
 		if source == "" {
 			continue
 		}
-		if _, err := time.Parse(layout, remainder[separator+1:]); err == nil {
-			return source, true
+		baseTimestamp := timestamp
+		if timestampLength == len("20060102_150405_000000000") {
+			if len(timestamp) != len("20060102_150405_000000000") || timestamp[15] != '_' {
+				continue
+			}
+			for _, digit := range timestamp[16:] {
+				if digit < '0' || digit > '9' {
+					baseTimestamp = ""
+					break
+				}
+			}
+			baseTimestamp = timestamp[:15]
+		}
+		if baseTimestamp != "" {
+			if _, err := time.Parse("20060102_150405", baseTimestamp); err == nil {
+				return source, true
+			}
 		}
 	}
 	return "", false
