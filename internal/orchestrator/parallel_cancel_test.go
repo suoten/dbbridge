@@ -14,6 +14,7 @@ import (
 type segmentCancellationSource struct {
 	types.DatabaseAdapter
 	waiting atomic.Bool
+	started chan struct{}
 	limit   chan int
 }
 
@@ -32,11 +33,13 @@ func (s *segmentCancellationSource) ReadDataSegment(ctx context.Context, _ strin
 	}
 	if endKeys[0].(int64) == 10 {
 		if len(lastKeys) == 0 {
+			<-s.started // 确保另一个分段已进入可取消读取，再触发目标写入失败
 			return []types.Row{{"id": int64(1)}}, nil
 		}
 		return nil, nil
 	}
 	s.waiting.Store(true)
+	close(s.started)
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
@@ -54,7 +57,7 @@ func (t *segmentFailingTarget) WriteData(context.Context, string, []string, []ty
 
 func TestMigrateTableParallelCancelsSiblingSegmentsOnWriteFailure(t *testing.T) {
 	wantErr := errors.New("simulated target write failure")
-	source := &segmentCancellationSource{limit: make(chan int, 4)}
+	source := &segmentCancellationSource{started: make(chan struct{}), limit: make(chan int, 4)}
 	target := &segmentFailingTarget{err: wantErr}
 	o := NewOrchestrator(types.MigrationConfig{Concurrency: 2}, nil, nil)
 	o.sourceAdapter = source
