@@ -266,7 +266,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return fmt.Errorf("TDengine: count backup %q before staging failed; target %q was not changed: %w", backupName, originalName, err)
 	}
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(stagingName), escapeIdent(backupName))); err != nil {
-		return fmt.Errorf("TDengine: prepare restore from backup %q failed; target %q was not changed: %w", backupName, originalName, err)
+		return cleanupStaging(fmt.Errorf("TDengine: prepare restore from backup %q failed; target %q was not changed: %w", backupName, originalName, err))
 	}
 	backupRowsAfter, err := a.GetRowCount(ctx, backupName)
 	if err != nil {
