@@ -351,12 +351,12 @@ return pairCount
 `
 
 type redisBackupEntry struct {
-	backupKey     string
-	targetKey     string
-	stagingKey    string
-	dump          string
-	ttl           time.Duration
-	expiresAt     time.Time
+	backupKey    string
+	targetKey    string
+	stagingKey   string
+	dump         string
+	ttl          time.Duration
+	expiresAt    time.Time
 	expiresAtUnix int64
 }
 
