@@ -182,7 +182,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${INSTALL_DIR}/dbbridge --web --port ${LISTEN_PORT}
+ExecStart=${INSTALL_DIR}/dbbridge --web --host 127.0.0.1 --port ${LISTEN_PORT}
 WorkingDirectory=${INSTALL_DIR}
 Restart=on-failure
 RestartSec=3
@@ -222,25 +222,9 @@ EOF
 
 systemctl daemon-reload
 
-# ── 防火墙放行 ────────────────────────────────────────────────
-echo -e "${GREEN}[6/7]${NC} 配置防火墙"
-if [ "$IS_BAOTA" = true ]; then
-  echo -e "  ${YELLOW}检测到宝塔面板，请在宝塔面板 → 安全 → 放行端口 ${LISTEN_PORT}${NC}"
-  echo -e "  ${YELLOW}或通过宝塔反向代理使用域名访问（见下方提示）${NC}"
-else
-  if command -v firewall-cmd &> /dev/null; then
-    firewall-cmd --permanent --add-port=${LISTEN_PORT}/tcp 2>/dev/null && firewall-cmd --reload 2>/dev/null
-    echo -e "  ${YELLOW}已放行 ${LISTEN_PORT} 端口 (firewalld)${NC}"
-  elif command -v ufw &> /dev/null; then
-    ufw allow ${LISTEN_PORT}/tcp 2>/dev/null
-    echo -e "  ${YELLOW}已放行 ${LISTEN_PORT} 端口 (ufw)${NC}"
-  elif command -v iptables &> /dev/null; then
-    iptables -I INPUT -p tcp --dport ${LISTEN_PORT} -j ACCEPT 2>/dev/null
-    echo -e "  ${YELLOW}已放行 ${LISTEN_PORT} 端口 (iptables)${NC}"
-  else
-    echo -e "  ${YELLOW}未检测到防火墙，请手动放行 ${LISTEN_PORT} 端口${NC}"
-  fi
-fi
+# ── 网络安全 ────────────────────────────────────────────────
+echo -e "${GREEN}[6/7]${NC} 网络安全"
+echo -e "  ${YELLOW}后端仅监听 127.0.0.1，不开放公网端口。请使用 Nginx/宝塔反向代理，并启用 Basic Auth + HTTPS。${NC}"
 
 # ── 启动服务 ──────────────────────────────────────────────────
 echo -e "${GREEN}[7/7]${NC} 启动服务"
@@ -269,10 +253,10 @@ if systemctl is-active --quiet dbbridge; then
   echo -e "║                    ✅ 安装成功！                            ║"
   echo -e "╠════════════════════════════════════════════════════════════╣"
   echo -e "║                                                            ║"
-  echo -e "║  访问地址: http://${SERVER_IP}:${LISTEN_PORT}                      "
+  echo -e "║  本机访问: http://127.0.0.1:${LISTEN_PORT}                      "
   echo -e "║  安装目录: ${INSTALL_DIR}                       "
   echo -e "║  日志文件: ${LOG_DIR}/dbbridge.log                "
-  echo -e "║  服务端口: ${LISTEN_PORT}                              "
+  echo -e "║  服务端口: ${LISTEN_PORT}（仅本机监听）                  "
   echo -e "║                                                            ║"
   echo -e "╚════════════════════════════════════════════════════════════╝${NC}"
   echo ""
@@ -320,5 +304,5 @@ else
   echo ""
   echo -e "${CYAN}─── 手动测试 ───${NC}"
   echo -e "  ${YELLOW}手动运行查看详细错误:${NC}"
-  echo -e "  ${INSTALL_DIR}/dbbridge --web --port ${LISTEN_PORT}"
+  echo -e "  ${INSTALL_DIR}/dbbridge --web --host 127.0.0.1 --port ${LISTEN_PORT}"
 fi
