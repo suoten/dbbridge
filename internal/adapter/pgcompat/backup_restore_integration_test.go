@@ -329,7 +329,15 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 
 func mustParseBackupTime(t *testing.T, token string) time.Time {
 	t.Helper()
-	parsed, err := time.Parse("20060102_150405_000000000", token)
+	layout := "20060102_150405"
+	parseValue := token
+	if len(token) == len("20060102_150405_000000000") {
+		// Backup identifiers use an underscore as a separator, while Go's
+		// fractional-second layout requires a decimal point.
+		parseValue = token[:15] + "." + token[16:]
+		layout = "20060102_150405.000000000"
+	}
+	parsed, err := time.Parse(layout, parseValue)
 	if err != nil {
 		t.Fatalf("解析测试备份时间失败: %v", err)
 	}
