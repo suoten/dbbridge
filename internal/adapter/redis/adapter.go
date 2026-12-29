@@ -209,8 +209,15 @@ func (a *Adapter) cleanupBackup(ctx context.Context, backupName string) error {
 	return nil
 }
 
+// formatRedisBackupTimestamp uses an explicit nanosecond field. Go's time
+// layout syntax does not recognize fractional seconds after an underscore.
+func formatRedisBackupTimestamp(now time.Time) string {
+	utc := now.UTC()
+	return fmt.Sprintf("%s_%09d", utc.Format("20060102_150405"), utc.Nanosecond())
+}
+
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (backupName string, backupErr error) {
-	backupName = fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405_000000000"))
+	backupName = fmt.Sprintf("_bak_%s_%s", tableName, formatRedisBackupTimestamp(time.Now()))
 	keys, err := a.scanKeys(ctx, tableName+":*")
 	if err != nil {
 		return "", err

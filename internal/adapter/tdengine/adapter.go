@@ -188,8 +188,15 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 	return count > 0, nil
 }
 
+// formatTDengineBackupTimestamp uses an explicit nanosecond field because
+// Go's time layout syntax only parses fractional seconds after a dot or comma.
+func formatTDengineBackupTimestamp(now time.Time) string {
+	utc := now.UTC()
+	return fmt.Sprintf("%s_%09d", utc.Format("20060102_150405"), utc.Nanosecond())
+}
+
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405_000000000"))
+	backupName := fmt.Sprintf("_bak_%s_%s", tableName, formatTDengineBackupTimestamp(time.Now()))
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(backupName), escapeIdent(tableName))); err != nil {
 		return "", fmt.Errorf("TDengine: create backup for %q failed: %w", tableName, err)
 	}
