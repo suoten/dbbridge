@@ -105,6 +105,10 @@ jobs:
         shell: bash
         run: go test $(go list ./... | grep -v adapter/pgcompat) -timeout 10m
 
+      - name: Test concurrency-sensitive packages with race detector
+        if: runner.os == 'Linux'
+        run: go test -race ./internal/migrationlog ./internal/orchestrator -timeout 10m
+
       - name: Test (embedded PG e2e, non-blocking)
         continue-on-error: true
         run: go test ./internal/adapter/pgcompat/ -timeout 20m
