@@ -170,6 +170,14 @@ func TestMigrateTableCleansPartialTargetThenRestoresBackup(t *testing.T) {
 	}
 }
 
+func TestTryRollbackReportsMissingBackup(t *testing.T) {
+	o := NewOrchestrator(types.MigrationConfig{}, nil, nil)
+	err := o.tryRollback(context.Background(), "missing_source", "target_table")
+	if err == nil || !strings.Contains(err.Error(), "未找到") {
+		t.Fatalf("tryRollback() error = %v, want actionable missing-backup error", err)
+	}
+}
+
 func TestMigrateTablePreservesBackupWhenRestoreFails(t *testing.T) {
 	writeErr := errors.New("simulated batch write failure")
 	restoreErr := errors.New("restore permission denied")
