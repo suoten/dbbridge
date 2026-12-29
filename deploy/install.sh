@@ -34,6 +34,10 @@ echo -e "${NC}"
 INSTALL_DIR="/opt/dbbridge"
 APP_USER="dbbridge"
 LISTEN_PORT="${DBBRIDGE_PORT:-8989}"
+if ! [[ "$LISTEN_PORT" =~ ^[0-9]{1,5}$ ]] || (( LISTEN_PORT < 1 || LISTEN_PORT > 65535 )); then
+  echo "DBBRIDGE_PORT 必须是 1-65535 之间的整数" >&2
+  exit 1
+fi
 LOG_DIR="/var/log/dbbridge"
 DATA_DIR="/var/lib/dbbridge"
 
