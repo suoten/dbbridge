@@ -37,7 +37,7 @@ jobs:
       - name: Test Redis backup and restore against a real server
         env:
           DBBRIDGE_TEST_REDIS_ADDR: 127.0.0.1:6379
-        run: go test ./internal/adapter/redis -run "TestRedis(BackupRestoreIntegration|RestorePromotionPreflightDoesNotMutateTargets)$" -v -timeout 2m
+        run: go test ./internal/adapter/redis -run "TestRedis(BackupRestoreIntegration|RestorePromotionPreflightDoesNotMutateTargets|BackupCollisionPreservesExistingBackup)$" -v -timeout 2m
   test:
     name: Build & Test (${{ matrix.os }})
     strategy:

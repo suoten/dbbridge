@@ -250,20 +250,6 @@ func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName 
 	return entries, nil
 }
 
-func (a *Adapter) cleanupBackup(ctx context.Context, backupName string) error {
-	keys, err := a.scanKeys(ctx, backupName+":*")
-	if err != nil {
-		return err
-	}
-	if len(keys) == 0 {
-		return nil
-	}
-	if err := a.client.Del(ctx, keys...).Err(); err != nil {
-		return fmt.Errorf("Redis: cleanup partial backup %q failed: %w", backupName, err)
-	}
-	return nil
-}
-
 // formatRedisBackupTimestamp uses an explicit nanosecond field. Go's time
 // layout syntax does not recognize fractional seconds after an underscore.
 func formatRedisBackupTimestamp(now time.Time) string {
@@ -271,8 +257,14 @@ func formatRedisBackupTimestamp(now time.Time) string {
 	return fmt.Sprintf("%s_%09d", utc.Format("20060102_150405"), utc.Nanosecond())
 }
 
-func (a *Adapter) BackupTable(ctx context.Context, tableName string) (backupName string, backupErr error) {
-	backupName = fmt.Sprintf("_bak_%s_%s", tableName, formatRedisBackupTimestamp(time.Now()))
+func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
+	return a.backupTableAt(ctx, tableName, time.Now())
+}
+
+// backupTableAt keeps the timestamp injectable so backup-name collision
+// handling can be tested without relying on clock timing.
+func (a *Adapter) backupTableAt(ctx context.Context, tableName string, now time.Time) (backupName string, backupErr error) {
+	backupName = fmt.Sprintf("_bak_%s_%s", tableName, formatRedisBackupTimestamp(now))
 	keys, err := a.scanKeys(ctx, tableName+":*")
 	if err != nil {
 		return "", err
@@ -281,12 +273,15 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (backupName
 		return "", fmt.Errorf("Redis: no keys found for prefix %q; refusing to create an empty backup", tableName+":")
 	}
 	completed := false
+	createdBackupKeys := make([]string, 0, len(keys))
 	defer func() {
-		if completed {
+		if completed || len(createdBackupKeys) == 0 {
 			return
 		}
-		if cleanupErr := a.cleanupBackup(context.Background(), backupName); cleanupErr != nil {
-			backupErr = fmt.Errorf("%w; cleanup partial backup %q failed: %v", backupErr, backupName, cleanupErr)
+		// Only delete keys this attempt confirmed it created. A colliding
+		// pre-existing backup must never be removed by partial-backup cleanup.
+		if cleanupErr := a.client.Del(context.Background(), createdBackupKeys...).Err(); cleanupErr != nil {
+			backupErr = fmt.Errorf("%w; cleanup %d partial backup keys failed: %v", backupErr, len(createdBackupKeys), cleanupErr)
 		}
 	}()
 	for _, oldKey := range keys {
@@ -323,6 +318,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (backupName
 		if err := a.client.Restore(ctx, newKey, ttl, dump).Err(); err != nil {
 			return "", fmt.Errorf("Redis: backup key %q failed: %w", newKey, err)
 		}
+		createdBackupKeys = append(createdBackupKeys, newKey)
 	}
 	completed = true
 	return backupName, nil

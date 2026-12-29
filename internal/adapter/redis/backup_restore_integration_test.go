@@ -115,3 +115,40 @@ func TestRedisRestorePromotionPreflightDoesNotMutateTargets(t *testing.T) {
 		t.Fatalf("backup changed after failed preflight: value=%q err=%v", got, err)
 	}
 }
+
+func TestRedisBackupCollisionPreservesExistingBackup(t *testing.T) {
+	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.FlushDB(context.Background())
+
+	if err := client.Set(ctx, "orders:1", "source-value", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	fixedTime := time.Date(2026, time.December, 29, 2, 11, 12, 123456789, time.UTC)
+	backupName := "_bak_orders_" + formatRedisBackupTimestamp(fixedTime)
+	if err := client.Set(ctx, backupName+":1", "existing-backup-value", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	adapter := &Adapter{client: client}
+	if _, err := adapter.backupTableAt(ctx, "orders", fixedTime); err == nil {
+		t.Fatal("backup name collision should be rejected")
+	}
+	if got, err := client.Get(ctx, backupName+":1").Result(); err != nil || got != "existing-backup-value" {
+		t.Fatalf("pre-existing backup was modified or removed: value=%q err=%v", got, err)
+	}
+	if got, err := client.Get(ctx, "orders:1").Result(); err != nil || got != "source-value" {
+		t.Fatalf("source key changed after backup collision: value=%q err=%v", got, err)
+	}
+}
