@@ -235,6 +235,55 @@ func TestBackupTableUsesNanosecondTimestamp(t *testing.T) {
 	}
 }
 
+
+func TestRestorePreservesCompositeForeignKeyCascade(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+
+	for _, stmt := range []string{
+		"CREATE TABLE tenant_resource (tenant_id INTEGER NOT NULL, resource_id INTEGER NOT NULL, label TEXT NOT NULL, PRIMARY KEY (tenant_id, resource_id))",
+		"CREATE TABLE resource_binding (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, resource_id INTEGER NOT NULL, FOREIGN KEY (tenant_id, resource_id) REFERENCES tenant_resource(tenant_id, resource_id) ON UPDATE CASCADE ON DELETE RESTRICT)",
+		"INSERT INTO tenant_resource(tenant_id, resource_id, label) VALUES (1, 10, 'original')",
+		"INSERT INTO resource_binding(id, tenant_id, resource_id) VALUES (7, 1, 10)",
+	} {
+		if err := a.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	backupName, err := a.BackupTable(ctx, "tenant_resource")
+	if err != nil {
+		t.Fatalf("backup composite-key parent: %v", err)
+	}
+	if err := a.ExecContext(ctx, "CREATE TABLE tenant_resource (tenant_id INTEGER NOT NULL, resource_id INTEGER NOT NULL, label TEXT NOT NULL, PRIMARY KEY (tenant_id, resource_id))"); err != nil {
+		t.Fatalf("create replacement parent: %v", err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO tenant_resource(tenant_id, resource_id, label) VALUES (2, 20, 'replacement')"); err != nil {
+		t.Fatalf("insert replacement parent: %v", err)
+	}
+
+	if err := a.RestoreFromBackup(ctx, backupName, "tenant_resource"); err != nil {
+		t.Fatalf("restore composite-key parent: %v", err)
+	}
+
+	// Verify that renaming the backup back to its original name preserved the
+	// composite FK target and its ON UPDATE CASCADE action.
+	if err := a.ExecContext(ctx, "UPDATE tenant_resource SET tenant_id=3, resource_id=30 WHERE tenant_id=1 AND resource_id=10"); err != nil {
+		t.Fatalf("update restored composite parent key: %v", err)
+	}
+	var tenantID, resourceID int
+	if err := a.db.QueryRowContext(ctx, "SELECT tenant_id, resource_id FROM resource_binding WHERE id=7").Scan(&tenantID, &resourceID); err != nil {
+		t.Fatalf("read cascaded composite child key: %v", err)
+	}
+	if tenantID != 3 || resourceID != 30 {
+		t.Fatalf("composite ON UPDATE CASCADE result = (%d, %d), want (3, 30)", tenantID, resourceID)
+	}
+	assertSQLiteForeignKeysEnabled(t, a)
+	if err := a.ExecContext(ctx, "DELETE FROM tenant_resource WHERE tenant_id=3 AND resource_id=30"); err == nil {
+		t.Fatal("ON DELETE RESTRICT was not preserved after restore")
+	}
+}
+
 func assertSQLiteForeignKeysEnabled(t *testing.T, a *Adapter) {
 	t.Helper()
 	var enabled int
