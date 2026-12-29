@@ -70,7 +70,7 @@ func TestRedisBackupRestoreIntegration(t *testing.T) {
 	if ttl, err := client.PTTL(ctx, "orders:1").Result(); err != nil || ttl <= 0 || ttl > 90*time.Second {
 		t.Fatalf("restored key TTL = %s, err=%v; want a positive TTL <= 90s", ttl, err)
 	}
-	if ttl, err := client.PTTL(ctx, "orders:persistent").Result(); err != nil || ttl != -1*time.Millisecond {
+	if ttl, err := client.PTTL(ctx, "orders:persistent").Result(); err != nil || ttl != -1*time.Nanosecond {
 		t.Fatalf("persistent key TTL = %s, err=%v; want -1ms", ttl, err)
 	}
 	if exists, err := client.Exists(ctx, backupName+":1", backupName+":profile", backupName+":persistent").Result(); err != nil || exists != 0 {

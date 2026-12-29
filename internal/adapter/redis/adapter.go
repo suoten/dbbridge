@@ -215,7 +215,7 @@ func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName 
 		if err != nil {
 			return nil, fmt.Errorf("Redis: read TTL for backup key %q failed: %w", backupKey, err)
 		}
-		if ttl == -2*time.Millisecond {
+		if ttl == -2*time.Nanosecond {
 			return nil, fmt.Errorf("Redis: backup key %q expired during restore preparation", backupKey)
 		}
 		if ttl == 0 {
@@ -295,7 +295,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (backupName
 		if err != nil {
 			return "", fmt.Errorf("Redis: read TTL for key %q failed: %w", oldKey, err)
 		}
-		if ttl == -2*time.Millisecond {
+		if ttl == -2*time.Nanosecond {
 			return "", fmt.Errorf("Redis: key %q expired during backup", oldKey)
 		}
 		if ttl == 0 {
