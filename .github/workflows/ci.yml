@@ -147,9 +147,8 @@ jobs:
         if: runner.os == 'Linux'
         run: go test -race ./internal/migrationlog ./internal/orchestrator -timeout 10m
 
-      - name: Test (embedded PG e2e, non-blocking)
+      - name: Test (embedded PG e2e)
         if: runner.os == 'Linux'
-        continue-on-error: true
         env:
           DBBRIDGE_TEST_EMBEDDED_PG: '1'
         run: go test ./internal/adapter/pgcompat/ -run TestEmbeddedPGBackupRestoreAtomic -v -timeout 20m
