@@ -203,6 +203,7 @@ type redisKeyStateSnapshot struct {
 	dump          string
 	expiresAtUnix int64
 	ttlMillis     int64
+	capturedAt    time.Time
 }
 
 const redisKeyStateSnapshotScript = `
@@ -226,6 +227,7 @@ return {dump, nowMillis + ttl, ttl, nowMillis}
 `
 
 func snapshotRedisKeyState(ctx context.Context, client *redis.Client, key string) (redisKeyStateSnapshot, error) {
+	started := time.Now()
 	result, err := client.Eval(ctx, redisKeyStateSnapshotScript, []string{key}).Slice()
 	if err != nil {
 		return redisKeyStateSnapshot{}, err
@@ -234,6 +236,7 @@ func snapshotRedisKeyState(ctx context.Context, client *redis.Client, key string
 		return redisKeyStateSnapshot{}, fmt.Errorf("unexpected Redis key snapshot response length %d", len(result))
 	}
 	var snapshot redisKeyStateSnapshot
+	snapshot.capturedAt = started
 	if result[0] == nil {
 		snapshot.expiresAtUnix = -2
 		snapshot.ttlMillis = -2
@@ -396,12 +399,12 @@ func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName 
 		dump := snapshot.dump
 		ttl := time.Duration(0)
 		expiresAt := time.Time{}
-		if snapshot.expiresAtUnix > 0 {
-			expiresAt = time.UnixMilli(snapshot.expiresAtUnix)
-			ttl = time.Until(expiresAt)
+		if snapshot.ttlMillis > 0 {
+			ttl = time.Duration(snapshot.ttlMillis)*time.Millisecond - time.Since(snapshot.capturedAt)
 			if ttl < time.Millisecond {
 				return nil, fmt.Errorf("Redis: backup key %q expired while preparing restore", backupKey)
 			}
+			expiresAt = time.Now().Add(ttl)
 		}
 		suffix := strings.TrimPrefix(backupKey, backupName+":")
 		entries = append(entries, redisBackupEntry{
