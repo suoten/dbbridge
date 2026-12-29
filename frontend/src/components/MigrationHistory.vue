@@ -50,6 +50,7 @@ interface MigrationRecord {
   tablesTotal: number
   tablesSuccess: number
   tablesFailed: number
+  tablesCancelled?: number
   totalRows: number
   status: string
   tableDetails?: TableReport[]
@@ -204,6 +205,10 @@ onMounted(() => {
             <span class="mh-stat" v-if="r.tablesFailed > 0" style="color: var(--color-danger)">
               <XCircle :size="12" />
               {{ r.tablesFailed }} 失败
+            </span>
+            <span class="mh-stat" v-if="r.tablesCancelled && r.tablesCancelled > 0">
+              <AlertTriangle :size="12" />
+              {{ r.tablesCancelled }} 已取消
             </span>
             <span class="mh-stat">
               <Hash :size="12" />
