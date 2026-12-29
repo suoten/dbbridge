@@ -77,15 +77,15 @@ func TestRestorePartitionNameMap(t *testing.T) {
 	}
 
 	tests := []struct {
-		name string
+		name     string
 		children []types.PartitionMeta
 	}{
 		{
-			name: "foreign batch",
+			name:     "foreign batch",
 			children: []types.PartitionMeta{{Name: "_bak_orders_p0_20261229_101112_123456788", Parent: root}},
 		},
 		{
-			name: "orphan parent",
+			name:     "orphan parent",
 			children: []types.PartitionMeta{{Name: "_bak_orders_p0_" + timestamp, Parent: "_bak_missing_" + timestamp}},
 		},
 		{
