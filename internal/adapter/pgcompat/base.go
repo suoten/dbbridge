@@ -765,19 +765,40 @@ func (a *Base) BackupTable(ctx context.Context, tableName string) (string, error
 		}
 	}
 
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
-		qualifyTable(tableName), escapeIdent(backupName))); err != nil {
-		return "", fmt.Errorf("%s: 备份表失败 (%s→%s): %w", a.brand(), tableName, qualifiedBackup, err)
-	}
-
+	// 在执行任何 DDL 前，先为整棵分区树生成并校验所有备份名。
+	// 同时检查 schema 中是否已有同名对象，避免部分改名后才发现冲突。
 	backupChildren := make(map[string]string, len(children))
+	backupNames := make([]string, 0, len(children)+1)
+	backupNames = append(backupNames, backupName)
 	for _, child := range children {
 		backupChild, nameErr := pgBackupIdentifier(child.Name, ts)
 		if nameErr != nil {
 			return "", fmt.Errorf("%s: 生成分区 %s 的备份名失败，未执行备份: %w", a.brand(), child.Name, nameErr)
 		}
 		backupChildren[child.Name] = backupChild
+		backupNames = append(backupNames, backupChild)
 	}
+	for _, candidate := range backupNames {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, \`
+			SELECT EXISTS (
+				SELECT 1 FROM pg_class c
+				JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+			)
+		\`, candidate, schemaName).Scan(&exists); err != nil {
+			return "", fmt.Errorf("%s: 检查备份名称 %s 是否冲突失败: %w", a.brand(), candidate, err)
+		}
+		if exists {
+			return "", fmt.Errorf("%s: 备份名称 %s 已被 schema 占用，未修改原表", a.brand(), candidate)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(\`ALTER TABLE %s RENAME TO "%s"\`,
+		qualifyTable(tableName), escapeIdent(backupName))); err != nil {
+		return "", fmt.Errorf("%s: 备份表失败 (%s→%s): %w", a.brand(), tableName, qualifiedBackup, err)
+	}
+
 	for _, child := range children {
 		backupChild := backupChildren[child.Name]
 		childRef := qualifyTable(child.Name)

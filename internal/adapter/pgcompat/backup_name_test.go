@@ -30,8 +30,20 @@ func TestPGBackupIdentifier(t *testing.T) {
 		t.Fatalf("distinct backup batches produced the same name: %q", first)
 	}
 
-	tooLong := strings.Repeat("t", 63)
+	// PostgreSQL limits identifier bytes, not Unicode code points.
+	budget := pgMaxIdentifierBytes - len([]byte("_bak__"+token))
+	atLimit := strings.Repeat("t", budget)
+	if got, err := pgBackupIdentifier(atLimit, token); err != nil {
+		t.Fatalf("identifier at byte limit rejected: %v", err)
+	} else if len([]byte(got)) != pgMaxIdentifierBytes {
+		t.Fatalf("identifier at boundary has %d bytes, want %d", len([]byte(got)), pgMaxIdentifierBytes)
+	}
+	tooLong := strings.Repeat("t", budget+1)
 	if _, err := pgBackupIdentifier(tooLong, token); err == nil {
 		t.Fatal("expected overlong backup identifier to be rejected")
+	}
+	multibyte := strings.Repeat("表", 20)
+	if _, err := pgBackupIdentifier(multibyte, token); err == nil {
+		t.Fatal("expected multibyte identifier exceeding PostgreSQL byte limit to be rejected")
 	}
 }

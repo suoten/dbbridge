@@ -145,5 +145,27 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 			t.Fatalf("恢复后嵌套分区 %s 不存在，exists=%v err=%v", name, exists, err)
 		}
 	}
+
+	// A mixed-batch partition tree must be rejected before the target is dropped.
+	exec(`CREATE TABLE _bak_restore_malformed_20261229_101112_123456789 (id INTEGER, bucket INTEGER) PARTITION BY RANGE (bucket)`)
+	exec(`CREATE TABLE _bak_wrong_20261229_101112_123456788 PARTITION OF _bak_restore_malformed_20261229_101112_123456789 FOR VALUES FROM (0) TO (10)`)
+	exec(`CREATE TABLE restore_malformed (id INTEGER PRIMARY KEY, value TEXT)`)
+	exec(`INSERT INTO restore_malformed VALUES (1, 'keep-current')`)
+	if err := pg.RestoreFromBackup(ctx, "_bak_restore_malformed_20261229_101112_123456789", "restore_malformed"); err == nil {
+		t.Fatal("批次不一致的分区备份应拒绝恢复")
+	}
+	var malformedTargetValue string
+	if err := pg.db.QueryRowContext(ctx, `SELECT value FROM restore_malformed WHERE id = 1`).Scan(&malformedTargetValue); err != nil {
+		t.Fatalf("校验失败后目标表不可读取: %v", err)
+	}
+	if malformedTargetValue != "keep-current" {
+		t.Fatalf("校验失败后目标表数据被修改: %q", malformedTargetValue)
+	}
+	if exists, err := pg.TableExists(ctx, "_bak_restore_malformed_20261229_101112_123456789"); err != nil || !exists {
+		t.Fatalf("校验失败后备份表应保留，exists=%v err=%v", exists, err)
+	}
+	exec(`DROP TABLE _bak_restore_malformed_20261229_101112_123456789`)
+	exec(`DROP TABLE restore_malformed`)
+
 	t.Logf("普通表备份 %s、分区表备份 %s 和嵌套分区表备份 %s 均已成功恢复", backupName, partitionBackup, nestedBackup)
 }
