@@ -13,7 +13,10 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
+	"os"
+	"crypto/subtle"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,7 +57,12 @@ type Server struct {
 }
 
 // Run 启动 Web 服务（阻塞）
-func Run(port int, assets embed.FS, version string) {
+func Run(host string, port int, assets embed.FS, version string) {
+	authUser := os.Getenv("DBBRIDGE_WEB_USER")
+	authPassword := os.Getenv("DBBRIDGE_WEB_PASSWORD")
+	if err := validateListenSecurity(host, authUser, authPassword); err != nil {
+		log.Fatalf("Web 服务安全配置错误: %v", err)
+	}
 	// 迁移历史存储（与桌面模式同一套 SQLite 存储，位于用户配置目录）
 	store, err := history.NewStore()
 	if err != nil {
@@ -118,8 +126,8 @@ func Run(port int, assets embed.FS, version string) {
 		log.Printf("警告: 前端静态资源加载失败: %v", err)
 	}
 
-	addr := fmt.Sprintf(":%d", port)
-	log.Printf("DBBridge Web 服务已启动 (版本 %s): http://0.0.0.0%s", version, addr)
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	log.Printf("DBBridge Web 服务已启动 (版本 %s): http://%s", version, addr)
 	log.Printf("API: GET /api/health, GET /api/version, GET /api/databases,")
 	log.Printf("  POST /api/test-connection {ConnectionConfig}, POST /api/tables {ConnectionConfig},")
 	log.Printf("  POST /api/schema {config, table}, POST /api/migrate {MigrationConfig}（阻塞，返回报告）,")
@@ -133,7 +141,7 @@ func Run(port int, assets embed.FS, version string) {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           s.withSecurityHeaders(mux),
+		Handler:           s.withSecurityHeaders(mux, authUser, authPassword),
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      0, // 迁移接口需长连接，逐处理器控制超时
 		IdleTimeout:       120 * time.Second,
@@ -143,12 +151,41 @@ func Run(port int, assets embed.FS, version string) {
 	}
 }
 
-// withSecurityHeaders 添加安全响应头中间件
-func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
+// validateListenSecurity 防止无认证的 Web API 暴露到非本机网络。
+func validateListenSecurity(host, user, password string) error {
+	if (user == "") != (password == "") {
+		return fmt.Errorf("DBBRIDGE_WEB_USER 与 DBBRIDGE_WEB_PASSWORD 必须同时设置")
+	}
+	if !isLoopbackHost(host) && (user == "" || password == "") {
+		return fmt.Errorf("监听地址 %q 可被远程访问，必须同时设置 DBBRIDGE_WEB_USER 和 DBBRIDGE_WEB_PASSWORD；仅本机使用请绑定 127.0.0.1", host)
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// withSecurityHeaders 添加安全响应头与可选 Basic Auth 中间件。
+func (s *Server) withSecurityHeaders(next http.Handler, user, password string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		if user != "" {
+			gotUser, gotPassword, ok := r.BasicAuth()
+			userOK := subtle.ConstantTimeCompare([]byte(gotUser), []byte(user)) == 1
+			passwordOK := subtle.ConstantTimeCompare([]byte(gotPassword), []byte(password)) == 1
+			if !ok || !userOK || !passwordOK {
+				w.Header().Set("WWW-Authenticate", `Basic realm="DBBridge", charset="UTF-8"`)
+				writeError(w, http.StatusUnauthorized, "需要有效的 DBBridge Web 认证")
+				return
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
 }
