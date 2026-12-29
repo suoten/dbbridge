@@ -25,6 +25,9 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	_ = os.RemoveAll(runtimePath)
 
 	ep := embeddedpostgres.NewDatabase(embeddedpostgres.DefaultConfig().
+		// Pin PostgreSQL 17: the upstream v1.34.0 default (18.3.0) is
+		// currently missing from the binary catalog used by CI.
+		Version(embeddedpostgres.V17).
 		Username("postgres").
 		Password("pgpass").
 		Database("dbbridge_restore").
