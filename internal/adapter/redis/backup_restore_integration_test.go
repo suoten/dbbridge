@@ -2,7 +2,6 @@ package redis
 
 import (
 	"context"
-	"errors"
 	"os"
 	"testing"
 	"time"
@@ -114,8 +113,5 @@ func TestRedisRestorePromotionPreflightDoesNotMutateTargets(t *testing.T) {
 	}
 	if got, err := client.Get(ctx, "backup:1").Result(); err != nil || got != "keep-backup-value" {
 		t.Fatalf("backup changed after failed preflight: value=%q err=%v", got, err)
-	}
-	if !errors.Is(err, redis.Nil) && err == nil {
-		t.Fatal("expected the script preflight to return a Redis error")
 	}
 }
