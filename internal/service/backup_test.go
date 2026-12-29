@@ -128,7 +128,7 @@ func TestGetBackupTablesIgnoresMalformedBackupLikeTables(t *testing.T) {
 	for _, statement := range []string{
 		`CREATE TABLE users (id INTEGER PRIMARY KEY)`,
 		`CREATE TABLE _bak_notes (id INTEGER)`,
-			`CREATE TABLE _bak_orders_20261229_101112_123456789 (id INTEGER)`,
+		`CREATE TABLE _bak_orders_20261229_101112_123456789 (id INTEGER)`,
 	} {
 		if err := a.ExecContext(ctx, statement); err != nil {
 			_ = a.Close()
