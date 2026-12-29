@@ -119,7 +119,7 @@ jobs:
         shell: bash
         run: |
           # Windows checkout may use CRLF; normalize line endings before comparing gofmt output.
-          for file in "internal/migrationlog/writer.go" "internal/migrationlog/writer_test.go" "internal/history/store.go" "internal/history/store_security_test.go" "internal/adapter/pgcompat/base.go" "internal/adapter/pgcompat/backup_name_test.go" "internal/adapter/redis/adapter.go" "internal/adapter/redis/backup_name_test.go" "internal/adapter/redis/backup_restore_integration_test.go" "internal/adapter/tdengine/adapter.go" "internal/adapter/tdengine/backup_name_test.go" "internal/adapter/cockroachdb/adapter.go" "internal/service/backup.go" "internal/service/backup_test.go" "pkg/adapter.go" "pkg/adapter_test.go"; do
+          for file in "internal/migrationlog/writer.go" "internal/migrationlog/writer_test.go" "internal/history/store.go" "internal/history/store_security_test.go" "internal/adapter/pgcompat/base.go" "internal/adapter/pgcompat/backup_name_test.go" "internal/adapter/redis/adapter.go" "internal/adapter/redis/backup_name_test.go" "internal/adapter/redis/backup_restore_integration_test.go" "internal/adapter/tdengine/adapter.go" "internal/adapter/tdengine/backup_name_test.go", "internal/adapter/tdengine/backup_restore_guard_test.go" "internal/adapter/cockroachdb/adapter.go" "internal/service/backup.go" "internal/service/backup_test.go" "pkg/adapter.go" "pkg/adapter_test.go"; do
             normalized="$(mktemp)"
             tr -d '\r' < "$file" > "$normalized"
             diff="$(gofmt -d "$normalized")"
