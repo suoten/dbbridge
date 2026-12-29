@@ -343,7 +343,6 @@ func TestRestorePreservesGeneratedColumnsIndexesAndTriggers(t *testing.T) {
 	}
 }
 
-
 func TestRestoreQuickCheckHandlesQuotedTableNames(t *testing.T) {
 	ctx := context.Background()
 	a := newTestAdapter(t)
