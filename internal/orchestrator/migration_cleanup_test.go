@@ -32,12 +32,12 @@ func (s *migrationCleanupSource) ReadData(_ context.Context, _ string, offset, _
 
 type migrationCleanupTarget struct {
 	types.DatabaseAdapter
-	tableExists bool
-	createCalls int
-	dropCalls   int
-	writeErr    error
-	dropErr     error
-	restoreErr  error
+	tableExists  bool
+	createCalls  int
+	dropCalls    int
+	writeErr     error
+	dropErr      error
+	restoreErr   error
 	backupExists bool
 }
 
