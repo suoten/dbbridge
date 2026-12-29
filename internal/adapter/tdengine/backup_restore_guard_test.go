@@ -47,10 +47,10 @@ func TestValidateTDengineStagedRestoreCounts(t *testing.T) {
 
 func TestValidateTDengineRestoredRowCount(t *testing.T) {
 	for _, tt := range []struct {
-		name          string
-		expected      int64
-		actual        int64
-		wantErr       bool
+		name     string
+		expected int64
+		actual   int64
+		wantErr  bool
 	}{
 		{name: "matching rows", expected: 10, actual: 10},
 		{name: "empty target", expected: 0, actual: 0},
