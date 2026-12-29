@@ -622,34 +622,40 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 				tStart := time.Now()
 				rows, err := o.migrateTable(runCtx, t.name, t.target)
 				tReport := types.TableReport{
-					TableName: t.name,
-					Rows:      rows, // 失败/取消时也保留已成功写入的行数
-					Duration:  time.Since(tStart).Round(time.Millisecond).String(),
+					TableName:   t.name,
+					Rows:        rows, // 失败/取消时也保留已成功写入的行数
+					BackupTable: o.backupTableFor(t.name),
+					Duration:    time.Since(tStart).Round(time.Millisecond).String(),
 				}
 				failureErr := err
 				if err != nil {
-					// 用户主动取消与真实失败区分开
-					if runCtx.Err() != nil {
+					// fail-fast 内部取消和用户取消都可能发生在写入中途；
+					// 只要本表确有迁移前备份，就用独立的限时上下文尽力恢复。
+					cancelled := runCtx.Err() != nil
+					if cancelled {
 						tReport.Status = "cancelled"
 						tReport.Error = "迁移已取消"
-						tReport.Rows = rows // 已取消的表也要记录实际已迁移行数（此前显示 0 造成误导）
 					} else {
 						o.log("ERROR", t.name, err.Error())
 						tReport.Status = "failed"
 						tReport.Error = err.Error()
+					}
 
-						// 尝试回滚（备份记录按源表名查找，恢复发生在目标库的目标表上）
-						if o.config.BackupBefore && o.config.AutoRollback {
-							if rollbackErr := o.tryRollback(runCtx, t.name, t.target); rollbackErr != nil {
-								tReport.RollbackError = rollbackErr.Error()
-								tReport.Error = fmt.Sprintf("%s；自动回滚失败：%v", err, rollbackErr)
-								failureErr = fmt.Errorf("%w；自动回滚失败：%w", err, rollbackErr)
-								o.log("ERROR", t.name, fmt.Sprintf("自动回滚失败，备份保留待人工恢复: %v", rollbackErr))
-							} else {
-								tReport.RolledBack = true
+					if o.config.BackupBefore && o.config.AutoRollback && tReport.BackupTable != "" {
+						rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+						rollbackErr := o.tryRollback(rollbackCtx, t.name, t.target)
+						rollbackCancel()
+						if rollbackErr != nil {
+							tReport.RollbackError = rollbackErr.Error()
+							tReport.Error = fmt.Sprintf("%s；自动回滚失败：%v", tReport.Error, rollbackErr)
+							failureErr = fmt.Errorf("%w；自动回滚失败：%w", err, rollbackErr)
+							o.log("ERROR", t.name, fmt.Sprintf("自动回滚失败，备份保留待人工恢复: %v", rollbackErr))
+						} else {
+							tReport.RolledBack = true
+							if !cancelled {
 								tReport.Status = "rolled_back"
-								o.log("WARN", t.name, "已回滚到迁移前状态")
 							}
+							o.log("WARN", t.name, "已回滚到迁移前状态")
 						}
 					}
 				} else {
@@ -1470,6 +1476,19 @@ func (o *Orchestrator) finalizeTableData(ctx context.Context, tableName, targetN
 	} else {
 		o.log("INFO", tableName, "目标表统计信息已更新（ANALYZE）")
 	}
+}
+
+// backupTableFor 返回指定源表对应的备份表名；在迁移 worker 结束后调用，
+// 确保单表报告能关联到本次实际创建的备份记录。
+func (o *Orchestrator) backupTableFor(sourceName string) string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for i := len(o.backups) - 1; i >= 0; i-- {
+		if o.backups[i].OriginalTable == sourceName {
+			return o.backups[i].BackupTable
+		}
+	}
+	return ""
 }
 
 // tryRollback 尝试回滚单张表到迁移前状态

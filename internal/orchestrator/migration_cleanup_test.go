@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	types "dbbridge/pkg"
 )
@@ -167,6 +168,34 @@ func TestMigrateTableCleansPartialTargetThenRestoresBackup(t *testing.T) {
 	if !target.tableExists || target.backupExists {
 		t.Fatalf("after rollback: tableExists=%v backupExists=%v, want restored target and consumed backup",
 			target.tableExists, target.backupExists)
+	}
+}
+
+func TestBackupTableForReportsLatestBackup(t *testing.T) {
+	o := NewOrchestrator(types.MigrationConfig{}, nil, nil)
+	o.backups = []types.BackupInfo{
+		{OriginalTable: "source_table", BackupTable: "source_table_backup_old"},
+		{OriginalTable: "other_table", BackupTable: "other_table_backup"},
+		{OriginalTable: "source_table", BackupTable: "source_table_backup_new"},
+	}
+	if got := o.backupTableFor("source_table"); got != "source_table_backup_new" {
+		t.Fatalf("backupTableFor() = %q, want latest backup", got)
+	}
+	if got := o.backupTableFor("missing_table"); got != "" {
+		t.Fatalf("backupTableFor(missing) = %q, want empty", got)
+	}
+}
+
+func TestRollbackContextSurvivesMigrationCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer rollbackCancel()
+	if err := rollbackCtx.Err(); err != nil {
+		t.Fatalf("rollback context is already cancelled: %v", err)
+	}
+	if _, ok := rollbackCtx.Deadline(); !ok {
+		t.Fatal("rollback context has no safety deadline")
 	}
 }
 
