@@ -299,7 +299,10 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(stagingName), escapeIdent(backupName))); err != nil {
 		// Do not drop the generated name here: CREATE may have failed because
 		// another object already owns it, and cleanup could delete that object.
-		return fmt.Errorf("TDengine: prepare restore from backup %q failed; target %q was not changed: %w", backupName, originalName, err)
+		// CREATE may have completed on the server even if its response was
+		// lost. The target is untouched, but the generated staging name may
+		// now exist and must be reported for safe operator cleanup.
+		return fmt.Errorf("TDengine: prepare restore from backup %q returned an ambiguous error; target %q was not changed; staging table may exist as %q: %w", backupName, originalName, stagingName, err)
 	}
 	backupRowsAfter, err := a.GetRowCount(ctx, backupName)
 	if err != nil {
@@ -332,7 +335,9 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 			return cleanupStaging(fmt.Errorf("TDengine: count target %q before replacement failed; target was not changed: %w", originalName, err))
 		}
 		if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(rollbackName), escapeIdent(originalName))); err != nil {
-			return cleanupStaging(fmt.Errorf("TDengine: preserve target %q before replacement failed; target was not changed: %w", originalName, err))
+			// As with every remote DDL, a transport failure cannot establish
+			// whether CREATE committed. Report the possible snapshot name.
+			return cleanupStaging(fmt.Errorf("TDengine: preserve target %q before replacement returned an ambiguous error; target was not changed; rollback snapshot may exist as %q: %w", originalName, rollbackName, err))
 		}
 		rollbackRows, countErr := a.GetRowCount(ctx, rollbackName)
 		if countErr != nil {
