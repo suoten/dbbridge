@@ -242,8 +242,8 @@ func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName 
 		entries = append(entries, redisBackupEntry{
 			backupKey: backupKey,
 			targetKey: targetName + ":" + suffix,
-			dump: dump,
-			ttl: ttl,
+			dump:      dump,
+			ttl:       ttl,
 			expiresAt: expiresAt,
 		})
 	}
