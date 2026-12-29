@@ -110,32 +110,38 @@ install_dependencies() {
     info "基础依赖安装完成"
 }
 
-# 检查或安装 Go
+# 检查或安装 Go（项目 go.mod 要求 Go 1.25.0+）
 ensure_go() {
+    local installed=""
     if command -v go &>/dev/null; then
-        local ver
-        ver=$(go version 2>/dev/null | grep -oP 'go\K[0-9]+\.[0-9]+')
-        info "已安装 Go，版本: go${ver}"
-        return 0
+        installed=$(go version 2>/dev/null | sed -E 's/.* go([0-9]+\.[0-9]+).*/\1/')
+        local major minor
+        major="${installed%%.*}"
+        minor="${installed#*.}"
+        if [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] && (( major > 1 || (major == 1 && minor >= 25) )); then
+            info "已安装 Go，版本: $(go version)"
+            return 0
+        fi
+        warn "当前 Go 版本过低（$installed），项目要求 Go 1.25.0+，正在升级..."
+    else
+        warn "未检测到 Go，正在安装 Go 1.25.0..."
     fi
-    warn "未检测到 Go，正在安装 Go 1.21..."
-    local go_ver="1.21.6"
+    local go_ver="1.25.0"
     local arch
     arch=$(uname -m)
     case "$arch" in
-        x86_64)  arch="amd64" ;;
+        x86_64) arch="amd64" ;;
         aarch64) arch="arm64" ;;
         *) fatal "不支持的架构: $arch" ;;
     esac
-    local url="https://golang.google.cn/dl/go${go_ver}.linux-${arch}.tar.gz"
+    local url="https://go.dev/dl/go${go_ver}.linux-${arch}.tar.gz"
     info "下载 Go: $url"
     wget -q -O /tmp/go.tar.gz "$url"
     rm -rf /usr/local/go
     tar -C /usr/local -xzf /tmp/go.tar.gz
     rm -f /tmp/go.tar.gz
-    export PATH=$PATH:/usr/local/go/bin
-    # 写入 profile
-    grep -q '/usr/local/go/bin' /etc/profile || echo 'export PATH=$PATH:/usr/local/go/bin' >> /etc/profile
+    export PATH=/usr/local/go/bin:$PATH
+    grep -q '/usr/local/go/bin' /etc/profile || echo 'export PATH=/usr/local/go/bin:$PATH' >> /etc/profile
     info "Go 安装完成: $(go version)"
 }
 
@@ -167,21 +173,6 @@ ensure_node() {
     info "Node.js 安装完成: $(node --version)"
 }
 
-# 检查或安装 Wails CLI
-ensure_wails() {
-    if command -v wails &>/dev/null; then
-        info "已安装 Wails CLI: $(wails version 2>/dev/null || echo 'installed')"
-        return 0
-    fi
-    warn "未检测到 Wails CLI，正在安装..."
-    export GOPROXY=https://goproxy.cn,direct
-    go install github.com/wailsapp/wails/v2/cmd/wails@v2.10.1 2>/dev/null || \
-        go install github.com/wailsapp/wails/v2/cmd/wails@latest 2>/dev/null
-    export PATH=$PATH:$(go env GOPATH)/bin
-    grep -q '$(go env GOPATH)/bin' /etc/profile || \
-        echo 'export PATH=$PATH:$(go env GOPATH)/bin' >> /etc/profile 2>/dev/null || true
-    info "Wails CLI 安装完成"
-}
 
 # 创建专用用户
 create_user() {
@@ -223,16 +214,9 @@ build_from_source() {
     # Web 服务无需 Wails/GTK 桌面运行时，使用纯 Go 构建。
     CGO_ENABLED=0 go build -ldflags "-s -w" -o "$src_dir/dbbridge" .
 
-    if [[ ! -f "$src_dir/build/bin/DBBridge" && ! -f "$src_dir/dbbridge" ]]; then
-        fatal "构建失败，请检查日志"
-    fi
+    [[ -s "$src_dir/dbbridge" ]] || fatal "Go 构建未生成有效二进制文件"
 
-    local built_bin
-    if [[ -f "$src_dir/build/bin/DBBridge" ]]; then
-        built_bin="$src_dir/build/bin/DBBridge"
-    else
-        built_bin="$src_dir/dbbridge"
-    fi
+    local built_bin="$src_dir/dbbridge"
 
     info "构建成功: $built_bin"
 
@@ -333,27 +317,9 @@ start_service() {
     fi
 }
 
-# 配置防火墙
-setup_firewall() {
-    info "配置防火墙..."
-    if command -v ufw &>/dev/null; then
-        ufw allow ${WEB_PORT}/tcp >/dev/null 2>&1 || true
-        info "ufw: 已放行端口 ${WEB_PORT}/tcp"
-    elif command -v firewall-cmd &>/dev/null; then
-        firewall-cmd --permanent --add-port=${WEB_PORT}/tcp >/dev/null 2>&1 || true
-        firewall-cmd --reload >/dev/null 2>&1 || true
-        info "firewalld: 已放行端口 ${WEB_PORT}/tcp"
-    else
-        warn "未检测到防火墙工具，请手动放行端口 ${WEB_PORT}/tcp"
-    fi
-}
 
 # 打印安装结果
 print_result() {
-    local server_ip
-    server_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    [[ -z "$server_ip" ]] && server_ip="服务器IP"
-
     echo
     echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo -e "${GREEN}  ${BOLD}✅ DBBridge 安装部署完成！${NC}"
@@ -414,7 +380,7 @@ main() {
 
     # 不开放后端端口：Web 服务默认只绑定 127.0.0.1，由反向代理对外提供访问。
 
-    step 6 "启动服务"
+    step 5 "启动服务"
     start_service
 
     print_result
