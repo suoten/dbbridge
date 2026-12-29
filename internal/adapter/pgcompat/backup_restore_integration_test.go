@@ -114,5 +114,36 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 			t.Fatalf("恢复后分区 %s 不存在，exists=%v err=%v", name, exists, err)
 		}
 	}
-	t.Logf("普通表备份 %s 和分区表备份 %s 已成功恢复", backupName, partitionBackup)
+
+	// Nested partition hierarchy: the backup and restore must preserve both
+	// intermediate partitioned tables and their leaf partitions.
+	exec(`CREATE TABLE restore_nested (id INTEGER, region INTEGER, bucket INTEGER) PARTITION BY RANGE (region)`)
+	exec(`CREATE TABLE restore_nested_r0 PARTITION OF restore_nested FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (bucket)`)
+	exec(`CREATE TABLE restore_nested_r0_p0 PARTITION OF restore_nested_r0 FOR VALUES FROM (0) TO (10)`)
+	exec(`CREATE TABLE restore_nested_r0_p1 PARTITION OF restore_nested_r0 FOR VALUES FROM (10) TO (20)`)
+	exec(`INSERT INTO restore_nested VALUES (1, 1, 1), (2, 1, 11)`)
+	nestedBackup, err := pg.BackupTable(ctx, "restore_nested")
+	if err != nil {
+		t.Fatalf("备份嵌套分区表失败: %v", err)
+	}
+	exec(`CREATE TABLE restore_nested (id INTEGER, region INTEGER, bucket INTEGER) PARTITION BY RANGE (region)`)
+	exec(`CREATE TABLE restore_nested_r0 PARTITION OF restore_nested FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (bucket)`)
+	exec(`CREATE TABLE restore_nested_r0_p0 PARTITION OF restore_nested_r0 FOR VALUES FROM (0) TO (10)`)
+	exec(`CREATE TABLE restore_nested_r0_p1 PARTITION OF restore_nested_r0 FOR VALUES FROM (10) TO (20)`)
+	exec(`INSERT INTO restore_nested VALUES (9, 1, 2)`)
+	if err := pg.RestoreFromBackup(ctx, nestedBackup, "restore_nested"); err != nil {
+		t.Fatalf("恢复嵌套分区表失败: %v", err)
+	}
+	if err := pg.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM restore_nested`).Scan(&rows); err != nil {
+		t.Fatalf("统计恢复后的嵌套分区表失败: %v", err)
+	}
+	if rows != 2 {
+		t.Fatalf("恢复后的嵌套分区表行数 = %d, want 2", rows)
+	}
+	for _, name := range []string{"restore_nested_r0", "restore_nested_r0_p0", "restore_nested_r0_p1"} {
+		if exists, err := pg.TableExists(ctx, name); err != nil || !exists {
+			t.Fatalf("恢复后嵌套分区 %s 不存在，exists=%v err=%v", name, exists, err)
+		}
+	}
+	t.Logf("普通表备份 %s、分区表备份 %s 和嵌套分区表备份 %s 均已成功恢复", backupName, partitionBackup, nestedBackup)
 }

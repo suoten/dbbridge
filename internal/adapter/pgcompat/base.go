@@ -675,7 +675,7 @@ func (a *Base) partitionDescendantsWith(ctx context.Context, queryer partitionQu
 			FROM pg_inherits i
 			JOIN parts ON i.inhparent = parts.oid
 		)
-		SELECT p.oid, p.parent_oid, c.relname,
+		SELECT p.oid, p.parent_oid, p.depth, c.relname,
 		       COALESCE(pg_get_expr(c.relpartbound, c.oid), ''),
 		       c.relkind = 'p',
 		       COALESCE(pg_get_partkeydef(c.oid), '')
