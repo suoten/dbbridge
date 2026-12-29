@@ -1,0 +1,129 @@
+package orchestrator
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	types "dbbridge/pkg"
+)
+
+type migrationCleanupSource struct {
+	types.DatabaseAdapter
+}
+
+func (s *migrationCleanupSource) GetTableSchema(context.Context, string) (types.TableSchema, error) {
+	return types.TableSchema{
+		Columns: []types.ColumnMeta{{Name: "id", BaseType: "INTEGER"}},
+	}, nil
+}
+
+func (s *migrationCleanupSource) GetRowCount(context.Context, string) (int64, error) {
+	return 1, nil
+}
+
+func (s *migrationCleanupSource) ReadData(_ context.Context, _ string, offset, _ int) ([]types.Row, error) {
+	if offset > 0 {
+		return nil, nil
+	}
+	return []types.Row{{"id": int64(1)}}, nil
+}
+
+type migrationCleanupTarget struct {
+	types.DatabaseAdapter
+	tableExists bool
+	createCalls int
+	dropCalls   int
+	writeErr    error
+	dropErr     error
+}
+
+func (a *migrationCleanupTarget) TableExists(context.Context, string) (bool, error) {
+	return a.tableExists, nil
+}
+
+func (a *migrationCleanupTarget) GenerateCreateTableDDL(types.TableSchema) (string, error) {
+	return "CREATE TABLE target_table (id INTEGER)", nil
+}
+
+func (a *migrationCleanupTarget) GenerateDropTableDDL(string) (string, error) {
+	return "DROP TABLE target_table", nil
+}
+
+func (a *migrationCleanupTarget) ExecContext(_ context.Context, sql string) error {
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sql)), "CREATE TABLE") {
+		a.createCalls++
+		a.tableExists = true
+		return nil
+	}
+	a.dropCalls++
+	if a.dropErr != nil {
+		return a.dropErr
+	}
+	a.tableExists = false
+	return nil
+}
+
+func (a *migrationCleanupTarget) WriteData(context.Context, string, []string, []types.Row) error {
+	return a.writeErr
+}
+
+func (a *migrationCleanupTarget) GetTables(context.Context) ([]types.TableMeta, error) {
+	if !a.tableExists {
+		return nil, nil
+	}
+	return []types.TableMeta{{Name: "target_table"}}, nil
+}
+
+func newCleanupTestOrchestrator(config types.MigrationConfig, target *migrationCleanupTarget) *Orchestrator {
+	o := NewOrchestrator(config, nil, nil)
+	o.sourceAdapter = &migrationCleanupSource{}
+	o.targetAdapter = target
+	return o
+}
+
+func TestMigrateTableCleansNewTargetAfterWriteFailure(t *testing.T) {
+	writeErr := errors.New("simulated batch write failure")
+	target := &migrationCleanupTarget{writeErr: writeErr}
+	o := newCleanupTestOrchestrator(types.MigrationConfig{}, target)
+
+	_, err := o.migrateTable(context.Background(), "source_table", "target_table")
+	if err == nil || !errors.Is(err, writeErr) {
+		t.Fatalf("migrateTable() error = %v, want wrapped write error", err)
+	}
+	if target.createCalls != 1 || target.dropCalls != 1 || target.tableExists {
+		t.Fatalf("create=%d drop=%d tableExists=%v, want created once, dropped once, absent",
+			target.createCalls, target.dropCalls, target.tableExists)
+	}
+}
+
+func TestMigrateTableReportsCleanupFailureAlongsideWriteFailure(t *testing.T) {
+	writeErr := errors.New("simulated batch write failure")
+	dropErr := errors.New("permission denied while dropping")
+	target := &migrationCleanupTarget{writeErr: writeErr, dropErr: dropErr}
+	o := newCleanupTestOrchestrator(types.MigrationConfig{}, target)
+
+	_, err := o.migrateTable(context.Background(), "source_table", "target_table")
+	if err == nil || !errors.Is(err, writeErr) || !strings.Contains(err.Error(), dropErr.Error()) {
+		t.Fatalf("migrateTable() error = %v, want both write and cleanup errors", err)
+	}
+	if !target.tableExists {
+		t.Fatal("test fixture expected target table to remain after failed cleanup")
+	}
+}
+
+func TestMigrateTableDoesNotDropExistingTableInDataOnlyMode(t *testing.T) {
+	writeErr := errors.New("simulated data-only write failure")
+	target := &migrationCleanupTarget{tableExists: true, writeErr: writeErr}
+	o := newCleanupTestOrchestrator(types.MigrationConfig{DataOnly: true}, target)
+
+	_, err := o.migrateTable(context.Background(), "source_table", "target_table")
+	if err == nil || !errors.Is(err, writeErr) {
+		t.Fatalf("migrateTable() error = %v, want wrapped write error", err)
+	}
+	if target.dropCalls != 0 || target.createCalls != 0 || !target.tableExists {
+		t.Fatalf("create=%d drop=%d tableExists=%v, DataOnly must not create or drop the existing table",
+			target.createCalls, target.dropCalls, target.tableExists)
+	}
+}
