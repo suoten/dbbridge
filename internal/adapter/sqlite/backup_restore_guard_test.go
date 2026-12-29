@@ -93,6 +93,7 @@ func TestRestoreFromBackupRollsBackOnForeignKeyViolation(t *testing.T) {
 
 	// The adapter must restore connection-level foreign-key enforcement even
 	// when the restore transaction is rejected and rolled back.
+	assertSQLiteForeignKeysEnabled(t, a)
 	if err := a.ExecContext(ctx, "INSERT INTO child(id, parent_id) VALUES (2, 999)"); err == nil {
 		t.Fatal("foreign-key enforcement remained disabled after failed restore")
 	}
@@ -138,6 +139,7 @@ func TestRestoreFromBackupPreservesForeignKeyRelationships(t *testing.T) {
 	if parentID != 1 || childParentID != parentID {
 		t.Fatalf("restored relationship mismatch: parent=%d child.parent_id=%d", parentID, childParentID)
 	}
+	assertSQLiteForeignKeysEnabled(t, a)
 	if err := a.ExecContext(ctx, "INSERT INTO child(id, parent_id) VALUES (2, 999)"); err == nil {
 		t.Fatal("foreign-key enforcement remained disabled after successful restore")
 	}
@@ -164,5 +166,16 @@ func TestBackupTableUsesNanosecondTimestamp(t *testing.T) {
 	}
 	if err := a.DropBackup(ctx, backupName); err != nil {
 		t.Fatalf("drop generated backup: %v", err)
+	}
+}
+
+func assertSQLiteForeignKeysEnabled(t *testing.T, a *Adapter) {
+	t.Helper()
+	var enabled int
+	if err := a.db.QueryRowContext(context.Background(), "PRAGMA foreign_keys").Scan(&enabled); err != nil {
+		t.Fatalf("read SQLite foreign_keys setting: %v", err)
+	}
+	if enabled != 1 {
+		t.Fatalf("SQLite foreign_keys = %d after restore; want 1", enabled)
 	}
 }
