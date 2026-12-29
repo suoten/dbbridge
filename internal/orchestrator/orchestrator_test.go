@@ -169,3 +169,29 @@ func TestTryRollbackMarksOriginalBackupAfterConcurrentAppend(t *testing.T) {
 		t.Fatal("original backup record was not marked restored after concurrent append")
 	}
 }
+
+func TestIsCreateTableStatement(t *testing.T) {
+	tests := []struct {
+		name string
+		sql  string
+		want bool
+	}{
+		{name: "plain create", sql: "CREATE TABLE orders (id INT)", want: true},
+		{name: "temporary create", sql: "CREATE TEMPORARY TABLE tmp_orders (id INT)", want: true},
+		{name: "temp create", sql: "CREATE TEMP TABLE tmp_orders (id INT)", want: true},
+		{name: "global temporary create", sql: "CREATE GLOBAL TEMPORARY TABLE tmp_orders (id INT)", want: true},
+		{name: "unlogged create", sql: "CREATE UNLOGGED TABLE staging (id INT)", want: true},
+		{name: "leading line comment", sql: "-- generated DDL\nCREATE TABLE orders (id INT)", want: true},
+		{name: "leading block comment", sql: "/* generated DDL */ CREATE TABLE orders (id INT)", want: true},
+		{name: "create index", sql: "CREATE INDEX idx_orders ON orders(id)", want: false},
+		{name: "alter table", sql: "ALTER TABLE orders ADD COLUMN note TEXT", want: false},
+		{name: "comment only", sql: "-- nothing to execute", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isCreateTableStatement(tt.sql); got != tt.want {
+				t.Fatalf("isCreateTableStatement(%q) = %v, want %v", tt.sql, got, tt.want)
+			}
+		})
+	}
+}

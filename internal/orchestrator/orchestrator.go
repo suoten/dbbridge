@@ -967,7 +967,7 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			if err := o.targetAdapter.ExecContext(ctx, stmt); err != nil {
 				return 0, fmt.Errorf("执行建表SQL失败: %w (SQL: %s)%s", err, truncate(stmt, 500), missingTypeHint(schema, err))
 			}
-			if strings.HasPrefix(upper, "CREATE TABLE") || strings.HasPrefix(upper, "CREATE TEMPORARY TABLE") {
+			if isCreateTableStatement(stmt) {
 				createdTarget = true
 			}
 		}
@@ -1644,6 +1644,47 @@ func (o *Orchestrator) countRollbacks(reports []types.TableReport) int {
 		}
 	}
 	return count
+}
+
+ // isCreateTableStatement recognizes common dialect variants so failed migrations
+ // still clean up a table created by CREATE TEMP, CREATE UNLOGGED, etc.
+func isCreateTableStatement(stmt string) bool {
+	remaining := strings.TrimSpace(stmt)
+	for {
+		switch {
+		case strings.HasPrefix(remaining, "--"):
+			newline := strings.IndexByte(remaining, '\n')
+			if newline < 0 {
+				return false
+			}
+			remaining = strings.TrimSpace(remaining[newline+1:])
+		case strings.HasPrefix(remaining, "/*"):
+			end := strings.Index(remaining[2:], "*/")
+			if end < 0 {
+				return false
+			}
+			remaining = strings.TrimSpace(remaining[end+4:])
+		default:
+			goto parse
+		}
+	}
+
+parse:
+	fields := strings.Fields(strings.ToUpper(remaining))
+	if len(fields) < 2 || fields[0] != "CREATE" {
+		return false
+	}
+	for i := 1; i < len(fields); i++ {
+		switch fields[i] {
+		case "GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED":
+			continue
+		case "TABLE":
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // splitSQL 分割多条 SQL 语句（忽略引号内的分号与反斜杠转义；
