@@ -179,6 +179,7 @@ type redisBackupEntry struct {
 	stagingKey string
 	dump       string
 	ttl        time.Duration
+	expiresAt  time.Time
 }
 
 func (a *Adapter) scanKeys(ctx context.Context, pattern string) ([]string, error) {
@@ -217,6 +218,16 @@ func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName 
 		if ttl == -2*time.Millisecond {
 			return nil, fmt.Errorf("Redis: backup key %q expired during restore preparation", backupKey)
 		}
+		if ttl == 0 {
+			return nil, fmt.Errorf("Redis: backup key %q is within one millisecond of expiration; refusing to restore it as persistent", backupKey)
+		}
+		expiresAt := time.Time{}
+		if ttl > 0 {
+			expiresAt = time.Now().Add(ttl)
+		} else {
+			// PTTL -1 means the key is persistent; RESTORE TTL 0 preserves that.
+			ttl = 0
+		}
 		dump, err := a.client.Dump(ctx, backupKey).Result()
 		if err != nil {
 			return nil, fmt.Errorf("Redis: dump backup key %q failed: %w", backupKey, err)
@@ -224,10 +235,8 @@ func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName 
 		if dump == "" {
 			return nil, fmt.Errorf("Redis: backup key %q returned an empty DUMP payload", backupKey)
 		}
-		// RESTORE uses zero to mean no expiration; Redis PTTL reports -1 for
-		// persistent keys, so normalize every negative non-missing TTL to zero.
-		if ttl < 0 {
-			ttl = 0
+		if !expiresAt.IsZero() && time.Until(expiresAt) < time.Millisecond {
+			return nil, fmt.Errorf("Redis: backup key %q expired while preparing restore", backupKey)
 		}
 		suffix := strings.TrimPrefix(backupKey, backupName+":")
 		entries = append(entries, redisBackupEntry{
@@ -235,6 +244,7 @@ func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName 
 			targetKey: targetName + ":" + suffix,
 			dump: dump,
 			ttl: ttl,
+			expiresAt: expiresAt,
 		})
 	}
 	return entries, nil
@@ -285,8 +295,17 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (backupName
 		if err != nil {
 			return "", fmt.Errorf("Redis: read TTL for key %q failed: %w", oldKey, err)
 		}
-		if ttl == -2*time.Nanosecond {
+		if ttl == -2*time.Millisecond {
 			return "", fmt.Errorf("Redis: key %q expired during backup", oldKey)
+		}
+		if ttl == 0 {
+			return "", fmt.Errorf("Redis: key %q is within one millisecond of expiration; refusing to create a persistent backup", oldKey)
+		}
+		expiresAt := time.Time{}
+		if ttl > 0 {
+			expiresAt = time.Now().Add(ttl)
+		} else {
+			ttl = 0
 		}
 		dump, err := a.client.Dump(ctx, oldKey).Result()
 		if err != nil {
@@ -295,8 +314,11 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (backupName
 		if dump == "" {
 			return "", fmt.Errorf("Redis: key %q returned an empty DUMP payload", oldKey)
 		}
-		if ttl < 0 {
-			ttl = 0
+		if !expiresAt.IsZero() {
+			ttl = time.Until(expiresAt)
+			if ttl < time.Millisecond {
+				return "", fmt.Errorf("Redis: key %q expired while preparing backup", oldKey)
+			}
 		}
 		if err := a.client.RestoreReplace(ctx, newKey, ttl, dump).Err(); err != nil {
 			return "", fmt.Errorf("Redis: backup key %q failed: %w", newKey, err)
@@ -320,6 +342,13 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	for i := range entries {
 		entries[i].stagingKey = stagingPrefix + ":" + strings.TrimPrefix(entries[i].targetKey, originalName+":")
 		stagingKeys = append(stagingKeys, entries[i].stagingKey)
+		if !entries[i].expiresAt.IsZero() {
+			entries[i].ttl = time.Until(entries[i].expiresAt)
+			if entries[i].ttl < time.Millisecond {
+				_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
+				return fmt.Errorf("Redis: backup key %q expired while staging restore", entries[i].backupKey)
+			}
+		}
 		if err := a.client.RestoreReplace(ctx, entries[i].stagingKey, 0, entries[i].dump).Err(); err != nil {
 			_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
 			return fmt.Errorf("Redis: stage restore key %q failed; live keys were not changed: %w", entries[i].targetKey, err)
