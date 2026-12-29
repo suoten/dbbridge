@@ -225,6 +225,19 @@ func validateTDengineRestoreNames(backupName, originalName string) error {
 	}
 	return nil
 }
+func validateTDengineStagedRestoreCounts(backupBefore, backupAfter, staged int64) error {
+	if backupBefore < 0 || backupAfter < 0 || staged < 0 {
+		return fmt.Errorf("TDengine: restore row counts must not be negative")
+	}
+	if backupBefore != backupAfter {
+		return fmt.Errorf("TDengine: backup changed during restore staging (before=%d after=%d)", backupBefore, backupAfter)
+	}
+	if staged != backupBefore {
+		return fmt.Errorf("TDengine: staged restore row count mismatch (backup=%d staged=%d)", backupBefore, staged)
+	}
+	return nil
+}
+
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
 	backupName := fmt.Sprintf("_bak_%s_%s", tableName, formatTDengineBackupTimestamp(time.Now()))
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(backupName), escapeIdent(tableName))); err != nil {
@@ -241,8 +254,30 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	// the live table remains untouched. Keep the staging table if final creation
 	// fails so the data remains available for a retry/manual recovery.
 	stagingName := fmt.Sprintf("_dbbridge_restore_%d", time.Now().UnixNano())
+	cleanupStaging := func(cause error) error {
+		_, cleanupErr := a.db.ExecContext(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(stagingName)))
+		if cleanupErr != nil {
+			return fmt.Errorf("%w; staging table %q cleanup failed: %v", cause, stagingName, cleanupErr)
+		}
+		return cause
+	}
+	backupRowsBefore, err := a.GetRowCount(ctx, backupName)
+	if err != nil {
+		return fmt.Errorf("TDengine: count backup %q before staging failed; target %q was not changed: %w", backupName, originalName, err)
+	}
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(stagingName), escapeIdent(backupName))); err != nil {
 		return fmt.Errorf("TDengine: prepare restore from backup %q failed; target %q was not changed: %w", backupName, originalName, err)
+	}
+	backupRowsAfter, err := a.GetRowCount(ctx, backupName)
+	if err != nil {
+		return cleanupStaging(fmt.Errorf("TDengine: recount backup %q after staging failed; target %q was not changed: %w", backupName, originalName, err))
+	}
+	stagedRows, err := a.GetRowCount(ctx, stagingName)
+	if err != nil {
+		return cleanupStaging(fmt.Errorf("TDengine: count staged restore %q failed; target %q was not changed: %w", stagingName, originalName, err))
+	}
+	if err := validateTDengineStagedRestoreCounts(backupRowsBefore, backupRowsAfter, stagedRows); err != nil {
+		return cleanupStaging(fmt.Errorf("%w; target %q was not changed", err, originalName))
 	}
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(originalName))); err != nil {
 		_, cleanupErr := a.db.ExecContext(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(stagingName)))
