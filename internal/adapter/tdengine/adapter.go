@@ -225,6 +225,16 @@ func validateTDengineRestoreNames(backupName, originalName string) error {
 	}
 	return nil
 }
+func validateTDengineRestoredRowCount(expected, actual int64) error {
+	if expected < 0 || actual < 0 {
+		return fmt.Errorf("TDengine: restored row counts must not be negative")
+	}
+	if expected != actual {
+		return fmt.Errorf("TDengine: recreated target row count mismatch (staged=%d target=%d)", expected, actual)
+	}
+	return nil
+}
+
 func validateTDengineStagedRestoreCounts(backupBefore, backupAfter, staged int64) error {
 	if backupBefore < 0 || backupAfter < 0 || staged < 0 {
 		return fmt.Errorf("TDengine: restore row counts must not be negative")
@@ -290,6 +300,13 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	}
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(originalName), escapeIdent(stagingName))); err != nil {
 		return fmt.Errorf("TDengine: recreate target %q failed: %w; staged recovery data remains in %q", originalName, err, stagingName)
+	}
+	restoredRows, err := a.GetRowCount(ctx, originalName)
+	if err != nil {
+		return fmt.Errorf("TDengine: count recreated target %q failed: %w; staged recovery data remains in %q", originalName, err, stagingName)
+	}
+	if err := validateTDengineRestoredRowCount(stagedRows, restoredRows); err != nil {
+		return fmt.Errorf("%w; staged recovery data remains in %q", err, stagingName)
 	}
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(stagingName))); err != nil {
 		return fmt.Errorf("TDengine: restore completed but staging table %q cleanup failed: %w", stagingName, err)

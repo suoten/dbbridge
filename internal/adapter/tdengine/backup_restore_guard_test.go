@@ -45,6 +45,28 @@ func TestValidateTDengineStagedRestoreCounts(t *testing.T) {
 	}
 }
 
+func TestValidateTDengineRestoredRowCount(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		expected      int64
+		actual        int64
+		wantErr       bool
+	}{
+		{name: "matching rows", expected: 10, actual: 10},
+		{name: "empty target", expected: 0, actual: 0},
+		{name: "target missing rows", expected: 10, actual: 9, wantErr: true},
+		{name: "target has extra rows", expected: 10, actual: 11, wantErr: true},
+		{name: "negative expected", expected: -1, actual: -1, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateTDengineRestoredRowCount(tt.expected, tt.actual)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validateTDengineRestoredRowCount(%d, %d) error = %v, wantErr %v", tt.expected, tt.actual, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestValidateTDengineRestoreNames(t *testing.T) {
 	valid := "_bak_orders_20261229_021112_123456789"
 	if err := validateTDengineRestoreNames(valid, "orders"); err != nil {
