@@ -351,13 +351,13 @@ return pairCount
 `
 
 type redisBackupEntry struct {
-	backupKey      string
-	targetKey      string
-	stagingKey     string
-	dump           string
-	ttl            time.Duration
-	expiresAt      time.Time
-	expiresAtUnix  int64
+	backupKey     string
+	targetKey     string
+	stagingKey    string
+	dump          string
+	ttl           time.Duration
+	expiresAt     time.Time
+	expiresAtUnix int64
 }
 
 func (a *Adapter) scanKeys(ctx context.Context, pattern string) ([]string, error) {
