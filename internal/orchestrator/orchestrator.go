@@ -988,8 +988,12 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 		o.log("INFO", tableName, fmt.Sprintf("开始迁移数据, 总行数: %d", totalRows))
 
 		batchSize, hasLOB := effectiveBatchSize(o.config, schema)
-		if hasLOB && o.config.BatchSize > batchSize {
-			o.log("INFO", tableName, fmt.Sprintf("检测到大字段列(LOB)，批量大小 %d → %d 以控制内存（可在迁移选项中调整）", o.config.BatchSize, batchSize))
+		requestedBatchSize := o.config.BatchSize
+		if requestedBatchSize <= 0 {
+			requestedBatchSize = 5000
+		}
+		if hasLOB && requestedBatchSize > batchSize {
+			o.log("INFO", tableName, fmt.Sprintf("检测到大字段列(LOB)，批量大小 %d → %d 以控制内存（可在迁移选项中调整）", requestedBatchSize, batchSize))
 		}
 
 		// 主键游标分页优先级：单列主键 keyset > 复合主键行值比较 keyset
