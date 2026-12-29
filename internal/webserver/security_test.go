@@ -9,7 +9,7 @@ import (
 func TestValidateListenSecurity(t *testing.T) {
 	tests := []struct {
 		name, host, user, password string
-		wantErr bool
+		wantErr                    bool
 	}{
 		{name: "loopback ipv4 without auth", host: "127.0.0.1"},
 		{name: "localhost without auth", host: "localhost"},
@@ -36,9 +36,9 @@ func TestBasicAuthMiddleware(t *testing.T) {
 	handler := (&Server{}).withSecurityHeaders(next, "admin", "secret")
 
 	tests := []struct {
-		name string
+		name           string
 		user, password string
-		wantStatus int
+		wantStatus     int
 	}{
 		{name: "missing credentials", wantStatus: http.StatusUnauthorized},
 		{name: "wrong password", user: "admin", password: "wrong", wantStatus: http.StatusUnauthorized},
