@@ -791,11 +791,15 @@ func backupTimestampFromName(name string) (string, error) {
 	if match == nil {
 		return "", fmt.Errorf("备份名称不包含受支持的时间戳")
 	}
+	timestamp := match[1]
 	layout := "20060102_150405"
-	if len(match[1]) == len("20060102_150405_000000000") {
-		layout = "20060102_150405_000000000"
+	if len(timestamp) == len("20060102_150405_000000000") {
+		// The backup-name separator before nanoseconds is an underscore;
+		// time.Parse expects a decimal separator for fractional seconds.
+		timestamp = timestamp[:15] + "." + timestamp[16:]
+		layout = "20060102_150405.000000000"
 	}
-	if _, err := time.Parse(layout, match[1]); err != nil {
+	if _, err := time.Parse(layout, timestamp); err != nil {
 		return "", fmt.Errorf("备份时间戳 %q 无效: %w", match[1], err)
 	}
 	return match[1], nil

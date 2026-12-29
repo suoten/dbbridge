@@ -34,11 +34,13 @@ func isValidBackupName(backupName string) bool {
 	if match == nil {
 		return false
 	}
+	timestamp := match[2]
 	layout := "20060102_150405"
-	if len(match[2]) == len("20060102_150405_000000000") {
-		layout = "20060102_150405_000000000"
+	if len(timestamp) == len("20060102_150405_000000000") {
+		timestamp = timestamp[:15] + "." + timestamp[16:]
+		layout = "20060102_150405.000000000"
 	}
-	_, err := time.Parse(layout, match[2])
+	_, err := time.Parse(layout, timestamp)
 	return err == nil
 }
 
