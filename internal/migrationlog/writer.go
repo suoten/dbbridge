@@ -42,7 +42,7 @@ func NewWriter() (*Writer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("创建日志文件失败: %w", err)
 	}
-	return &Writer{file: f, path: path}, nil
+	return &Writer{file: f, path: f.Name()}, nil
 }
 
 // Write 追加一条日志（线程安全；writer 为 nil 时静默跳过，方便调用方省判空）
