@@ -320,7 +320,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (backupName
 				return "", fmt.Errorf("Redis: key %q expired while preparing backup", oldKey)
 			}
 		}
-		if err := a.client.RestoreReplace(ctx, newKey, ttl, dump).Err(); err != nil {
+		if err := a.client.Restore(ctx, newKey, ttl, dump).Err(); err != nil {
 			return "", fmt.Errorf("Redis: backup key %q failed: %w", newKey, err)
 		}
 	}
@@ -349,7 +349,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 				return fmt.Errorf("Redis: backup key %q expired while staging restore", entries[i].backupKey)
 			}
 		}
-		if err := a.client.RestoreReplace(ctx, entries[i].stagingKey, 0, entries[i].dump).Err(); err != nil {
+		if err := a.client.Restore(ctx, entries[i].stagingKey, 0, entries[i].dump).Err(); err != nil {
 			_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
 			return fmt.Errorf("Redis: stage restore key %q failed; live keys were not changed: %w", entries[i].targetKey, err)
 		}

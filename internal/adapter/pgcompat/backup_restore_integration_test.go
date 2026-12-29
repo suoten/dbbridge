@@ -238,7 +238,7 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	// and preserve the entire backup tree for a subsequent retry.
 	exec(`CREATE TABLE _bak_restore_rollback_20261229_101112_123456789 (id INTEGER, bucket INTEGER) PARTITION BY RANGE (bucket)`)
 	exec(`CREATE TABLE _bak_restore_rollback_p0_20261229_101112_123456789 PARTITION OF _bak_restore_rollback_20261229_101112_123456789 FOR VALUES FROM (0) TO (10)`)
-	exec(`INSERT INTO _bak_restore_rollback VALUES (1, 1)`)
+	exec(`INSERT INTO _bak_restore_rollback_20261229_101112_123456789 VALUES (1, 1)`)
 	exec(`CREATE TABLE restore_rollback (id INTEGER PRIMARY KEY, value TEXT)`)
 	exec(`INSERT INTO restore_rollback VALUES (1, 'must-survive-rollback')`)
 	exec(`CREATE TABLE restore_rollback_p0 (id INTEGER)`)

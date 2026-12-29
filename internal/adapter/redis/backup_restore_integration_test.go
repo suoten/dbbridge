@@ -1,0 +1,121 @@
+package redis
+
+import (
+	"context"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+func TestRedisBackupRestoreIntegration(t *testing.T) {
+	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatalf("flush isolated test database: %v", err)
+	}
+	defer client.FlushDB(context.Background())
+
+	adapter := &Adapter{client: client}
+	if err := client.Set(ctx, "orders:1", "before", 90*time.Second).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.HSet(ctx, "orders:profile", "name", "Ada", "role", "admin").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Set(ctx, "orders:persistent", "keep-forever", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	backupName, err := adapter.BackupTable(ctx, "orders")
+	if err != nil {
+		t.Fatalf("backup orders: %v", err)
+	}
+	if err := client.Set(ctx, "orders:1", "after", 5*time.Second).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.HSet(ctx, "orders:profile", "name", "Grace").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Set(ctx, "orders:created-after-backup", "remove-me", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := adapter.RestoreFromBackup(ctx, backupName, "orders"); err != nil {
+		t.Fatalf("restore orders: %v", err)
+	}
+	if got, err := client.Get(ctx, "orders:1").Result(); err != nil || got != "before" {
+		t.Fatalf("restored string = %q, err=%v; want before", got, err)
+	}
+	if got, err := client.HGet(ctx, "orders:profile", "name").Result(); err != nil || got != "Ada" {
+		t.Fatalf("restored hash field = %q, err=%v; want Ada", got, err)
+	}
+	if got, err := client.Get(ctx, "orders:persistent").Result(); err != nil || got != "keep-forever" {
+		t.Fatalf("restored persistent key = %q, err=%v", got, err)
+	}
+	if exists, err := client.Exists(ctx, "orders:created-after-backup").Result(); err != nil || exists != 0 {
+		t.Fatalf("stale key should be removed after restore: exists=%d err=%v", exists, err)
+	}
+	if ttl, err := client.PTTL(ctx, "orders:1").Result(); err != nil || ttl <= 0 || ttl > 90*time.Second {
+		t.Fatalf("restored key TTL = %s, err=%v; want a positive TTL <= 90s", ttl, err)
+	}
+	if ttl, err := client.PTTL(ctx, "orders:persistent").Result(); err != nil || ttl != -1*time.Millisecond {
+		t.Fatalf("persistent key TTL = %s, err=%v; want -1ms", ttl, err)
+	}
+	if exists, err := client.Exists(ctx, backupName+":1", backupName+":profile", backupName+":persistent").Result(); err != nil || exists != 0 {
+		t.Fatalf("backup keys should be removed after successful restore: exists=%d err=%v", exists, err)
+	}
+}
+
+func TestRedisRestorePromotionPreflightDoesNotMutateTargets(t *testing.T) {
+	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.FlushDB(context.Background())
+
+	if err := client.Set(ctx, "orders:1", "keep-live-value", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Set(ctx, "backup:1", "keep-backup-value", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	err := client.Eval(ctx, redisPromoteRestoreScript,
+		[]string{"missing:staging", "orders:1", "backup:1"},
+		1, 0, 1, 0,
+	).Err()
+	if err == nil {
+		t.Fatal("promotion should reject a missing staging key")
+	}
+	if got, err := client.Get(ctx, "orders:1").Result(); err != nil || got != "keep-live-value" {
+		t.Fatalf("live target changed after failed preflight: value=%q err=%v", got, err)
+	}
+	if got, err := client.Get(ctx, "backup:1").Result(); err != nil || got != "keep-backup-value" {
+		t.Fatalf("backup changed after failed preflight: value=%q err=%v", got, err)
+	}
+	if !errors.Is(err, redis.Nil) && err == nil {
+		t.Fatal("expected the script preflight to return a Redis error")
+	}
+}

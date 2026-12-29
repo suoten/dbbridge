@@ -13,6 +13,174 @@ permissions:
   contents: read
 
 jobs:
+
+  redis-integration:
+    name: Redis Backup/Restore Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+      - name: Test Redis backup and restore against a real server
+        env:
+          DBBRIDGE_TEST_REDIS_ADDR: 127.0.0.1:6379
+        run: go test ./internal/adapter/redis -run 'TestRedis(BackupRestoreIntegration|RestorePromotionPreflightDoesNotMutateTargets)  test:
+    name: Build & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+
+      # main.go 的 //go:embed all:frontend/dist 要求前端先完成构建。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci --legacy-peer-deps
+
+      - name: Audit frontend dependencies (high and critical)
+        working-directory: frontend
+        run: npm audit --audit-level=high
+
+      - name: Build and type-check frontend
+        working-directory: frontend
+        run: npm run build
+
+      - name: Verify frontend artifact
+        shell: bash
+        run: test -f frontend/dist/index.html
+
+      - name: Build
+        run: go build ./...
+
+      - name: Validate Go formatting (web server)
+        shell: bash
+        run: |
+          # Windows checkout may use CRLF; normalize line endings before comparing gofmt output.
+          for file in "main.go" "internal/webserver/webserver.go" "internal/webserver/security_test.go"; do
+            normalized="$(mktemp)"
+            tr -d '\r' < "$file" > "$normalized"
+            diff="$(gofmt -d "$normalized")"
+            rm -f "$normalized"
+            if [[ -n "$diff" ]]; then
+              echo "Unformatted Go file: $file"
+              printf '%s\n' "$diff"
+              exit 1
+            fi
+          done
+
+      - name: Validate Go formatting (migration engine)
+        shell: bash
+        run: |
+          # Windows checkout may use CRLF; normalize line endings before comparing gofmt output.
+          for file in "internal/orchestrator/orchestrator.go" "internal/orchestrator/orchestrator_test.go" "internal/orchestrator/parallel_cancel_test.go" "internal/orchestrator/drop_target_table_test.go" "internal/orchestrator/migration_cleanup_test.go"; do
+            normalized="$(mktemp)"
+            tr -d '\r' < "$file" > "$normalized"
+            diff="$(gofmt -d "$normalized")"
+            rm -f "$normalized"
+            if [[ -n "$diff" ]]; then
+              echo "Unformatted Go file: $file"
+              printf '%s\n' "$diff"
+              exit 1
+            fi
+          done
+
+      - name: Validate Go formatting (storage and adapters)
+        shell: bash
+        run: |
+          # Windows checkout may use CRLF; normalize line endings before comparing gofmt output.
+          for file in "internal/migrationlog/writer.go" "internal/migrationlog/writer_test.go" "internal/history/store.go" "internal/history/store_security_test.go" "internal/adapter/pgcompat/base.go" "internal/adapter/pgcompat/backup_name_test.go" "internal/adapter/redis/adapter.go" "internal/adapter/redis/backup_name_test.go" "internal/adapter/redis/backup_restore_integration_test.go" "internal/adapter/tdengine/adapter.go" "internal/adapter/tdengine/backup_name_test.go" "internal/adapter/cockroachdb/adapter.go" "internal/service/backup.go" "internal/service/backup_test.go" "pkg/adapter.go" "pkg/adapter_test.go"; do
+            normalized="$(mktemp)"
+            tr -d '\r' < "$file" > "$normalized"
+            diff="$(gofmt -d "$normalized")"
+            rm -f "$normalized"
+            if [[ -n "$diff" ]]; then
+              echo "Unformatted Go file: $file"
+              printf '%s\n' "$diff"
+              exit 1
+            fi
+          done
+
+      - name: Validate Linux deployment script syntax
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for script in install.sh deploy/install.sh deploy/baota-proxy.sh; do
+            bash -n "$script"
+          done
+
+      - name: Verify Linux release binaries
+        if: runner.os == 'Linux'
+        env:
+          GOOS: linux
+          CGO_ENABLED: '0'
+        shell: bash
+        run: |
+          GOARCH=amd64 go build -o /tmp/dbbridge-linux-amd64 .
+          GOARCH=arm64 go build -o /tmp/dbbridge-linux-arm64 .
+
+      - name: Install Wails CLI (Windows)
+        if: runner.os == 'Windows'
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
+
+      - name: Build Windows desktop application
+        if: runner.os == 'Windows'
+        run: |
+          wails build -platform windows/amd64 -clean
+          if (!(Test-Path "build/bin/DBBridge.exe")) { throw "Wails desktop executable was not produced" }
+        shell: pwsh
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (unit)
+        # 嵌入式 PG e2e 单独执行；其余包必须在三种操作系统上全部通过。
+        shell: bash
+        run: go test $(go list ./... | grep -v adapter/pgcompat) -timeout 10m
+
+      - name: Test (PostgreSQL adapter unit tests)
+        # Run pure adapter tests on every platform; embedded database tests skip without the opt-in env.
+        run: go test ./internal/adapter/pgcompat/ -timeout 10m
+
+      - name: Test concurrency-sensitive packages with race detector
+        if: runner.os == 'Linux'
+        run: go test -race ./internal/migrationlog ./internal/orchestrator -timeout 10m
+
+      - name: Test (embedded PG e2e)
+        if: runner.os == 'Linux'
+        env:
+          DBBRIDGE_TEST_EMBEDDED_PG: '1'
+        run: go test ./internal/adapter/pgcompat/ -run TestEmbeddedPGBackupRestoreAtomic -v -timeout 20m
+ -v -timeout 2m
   test:
     name: Build & Test (${{ matrix.os }})
     strategy:
@@ -94,7 +262,7 @@ jobs:
         shell: bash
         run: |
           # Windows checkout may use CRLF; normalize line endings before comparing gofmt output.
-          for file in "internal/migrationlog/writer.go" "internal/migrationlog/writer_test.go" "internal/history/store.go" "internal/history/store_security_test.go" "internal/adapter/pgcompat/base.go" "internal/adapter/pgcompat/backup_name_test.go" "internal/adapter/cockroachdb/adapter.go" "internal/service/backup.go" "internal/service/backup_test.go" "pkg/adapter.go" "pkg/adapter_test.go"; do
+          for file in "internal/migrationlog/writer.go" "internal/migrationlog/writer_test.go" "internal/history/store.go" "internal/history/store_security_test.go" "internal/adapter/pgcompat/base.go" "internal/adapter/pgcompat/backup_name_test.go" "internal/adapter/redis/adapter.go" "internal/adapter/redis/backup_name_test.go" "internal/adapter/redis/backup_restore_integration_test.go" "internal/adapter/tdengine/adapter.go" "internal/adapter/tdengine/backup_name_test.go" "internal/adapter/cockroachdb/adapter.go" "internal/service/backup.go" "internal/service/backup_test.go" "pkg/adapter.go" "pkg/adapter_test.go"; do
             normalized="$(mktemp)"
             tr -d '\r' < "$file" > "$normalized"
             diff="$(gofmt -d "$normalized")"
