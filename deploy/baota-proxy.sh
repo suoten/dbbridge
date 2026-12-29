@@ -131,6 +131,17 @@ write_nginx_conf() {
     local conf_file="${BT_NGINX_CONF_DIR}/${DOMAIN_NAME}.conf"
     local site_root="${BT_SITE_ROOT}/${DOMAIN_NAME}"
     local log_dir="${BT_LOG_DIR}"
+    local auth_file="/www/server/nginx/conf/.htpasswd-dbbridge-${DOMAIN_NAME}"
+
+    if ! command -v htpasswd >/dev/null 2>&1; then
+        fatal "缺少 htpasswd 命令。请先安装 apache2-utils（Debian/Ubuntu）或 httpd-tools（RHEL/CentOS），再运行本脚本。"
+    fi
+    local auth_user
+    read -rp "设置 DBBridge Web 登录用户名: " auth_user
+    [[ "$auth_user" =~ ^[A-Za-z0-9._-]+$ ]] || fatal "用户名仅允许字母、数字、点、下划线和连字符"
+    info "请设置 DBBridge Web 登录密码（输入时不会显示）"
+    htpasswd -B "$auth_file" "$auth_user"
+    chmod 644 "$auth_file"
 
     info "写入 Nginx 配置: $conf_file"
 
@@ -147,6 +158,10 @@ server {
 
     server_name ${DOMAIN_NAME};
     root ${site_root};
+
+    # DBBridge 登录认证（配置生成时创建 htpasswd 文件）
+    auth_basic "DBBridge";
+    auth_basic_user_file ${auth_file};
 
     # SSL 证书（如有，取消注释并修改路径）
     # ssl_certificate     /www/server/ssl/${DOMAIN_NAME}/fullchain.pem;
@@ -191,7 +206,7 @@ server {
 
     # 健康检查
     location = /health {
-        proxy_pass http://dbbridge_backend/health;
+        proxy_pass http://dbbridge_backend/api/health;
         access_log off;
     }
 
@@ -220,6 +235,11 @@ server {
 
     server_name 你的域名.com;
     root /www/wwwroot/你的域名.com;
+
+    # 启用 Basic Auth，并先创建密码文件：
+    # htpasswd -cB /etc/nginx/.htpasswd-dbbridge <用户名>
+    auth_basic "DBBridge";
+    auth_basic_user_file /etc/nginx/.htpasswd-dbbridge;
 
     location ~ /\. {
         deny all;
@@ -250,7 +270,7 @@ server {
     }
 
     location = /health {
-        proxy_pass http://dbbridge_backend/health;
+        proxy_pass http://dbbridge_backend/api/health;
         access_log off;
     }
 
