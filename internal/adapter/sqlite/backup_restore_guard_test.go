@@ -288,7 +288,6 @@ func TestRestoreRejectsViolationInWithoutRowIDChild(t *testing.T) {
 	assertSQLiteForeignKeysEnabled(t, a)
 }
 
-
 func TestRestorePreservesGeneratedColumnsIndexesAndTriggers(t *testing.T) {
 	ctx := context.Background()
 	a := newTestAdapter(t)
@@ -325,7 +324,7 @@ func TestRestorePreservesGeneratedColumnsIndexesAndTriggers(t *testing.T) {
 		t.Fatalf("stored generated column after restore = %d, err=%v; want 8", total, err)
 	}
 	var indexCount int
-	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_index_list('inventory') WHERE name='inventory_sku_active_uq' AND partial=1 AND "unique"=1").Scan(&indexCount); err != nil || indexCount != 1 {
+	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_index_list('inventory') WHERE name='inventory_sku_active_uq' AND partial=1 AND \"unique\"=1").Scan(&indexCount); err != nil || indexCount != 1 {
 		t.Fatalf("partial unique index was not preserved: count=%d err=%v", indexCount, err)
 	}
 	var triggerCount int
