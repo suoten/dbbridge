@@ -217,6 +217,55 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	exec(`DROP TABLE "` + longTable + `"`)
 	exec(`DROP TABLE restore_long_partition`)
 
+
+	// A late partition rename failure must roll back the earlier target DROP
+	// and preserve the entire backup tree for a subsequent retry.
+	exec(`CREATE TABLE _bak_restore_rollback_20261229_101112_123456789 (id INTEGER, bucket INTEGER) PARTITION BY RANGE (bucket)`)
+	exec(`CREATE TABLE _bak_restore_rollback_p0_20261229_101112_123456789 PARTITION OF _bak_restore_rollback_20261229_101112_123456789 FOR VALUES FROM (0) TO (10)`)
+	exec(`INSERT INTO _bak_restore_rollback VALUES (1, 1)`)
+	exec(`CREATE TABLE restore_rollback (id INTEGER PRIMARY KEY, value TEXT)`)
+	exec(`INSERT INTO restore_rollback VALUES (1, 'must-survive-rollback')`)
+	exec(`CREATE TABLE restore_rollback_p0 (id INTEGER)`)
+	rollbackBackup := "_bak_restore_rollback_20261229_101112_123456789"
+	if err := pg.RestoreFromBackup(ctx, rollbackBackup, "restore_rollback"); err == nil {
+		t.Fatal("分区重命名目标冲突时恢复应失败")
+	}
+	var rollbackValue string
+	if err := pg.db.QueryRowContext(ctx, `SELECT value FROM restore_rollback WHERE id = 1`).Scan(&rollbackValue); err != nil || rollbackValue != "must-survive-rollback" {
+		t.Fatalf("分区恢复失败后目标表未完整回滚: value=%q err=%v", rollbackValue, err)
+	}
+	for _, name := range []string{rollbackBackup, "_bak_restore_rollback_p0_20261229_101112_123456789"} {
+		if exists, err := pg.TableExists(ctx, name); err != nil || !exists {
+			t.Fatalf("恢复失败后备份对象 %s 应保留: exists=%v err=%v", name, exists, err)
+		}
+	}
+	exec(`DROP TABLE restore_rollback_p0`)
+	if err := pg.RestoreFromBackup(ctx, rollbackBackup, "restore_rollback"); err != nil {
+		t.Fatalf("解除分区名称冲突后重试恢复失败: %v", err)
+	}
+	if err := pg.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM restore_rollback`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("重试恢复后的分区数据异常: rows=%d err=%v", rows, err)
+	}
+
+	// DropBackup on a partitioned backup must remove the parent and all descendants.
+	exec(`CREATE TABLE restore_drop_backup (id INTEGER, bucket INTEGER) PARTITION BY RANGE (bucket)`)
+	exec(`CREATE TABLE restore_drop_backup_p0 PARTITION OF restore_drop_backup FOR VALUES FROM (0) TO (10)`)
+	exec(`INSERT INTO restore_drop_backup VALUES (1, 1)`)
+	dropBackup, err := pg.BackupTable(ctx, "restore_drop_backup")
+	if err != nil {
+		t.Fatalf("创建待删除的分区备份失败: %v", err)
+	}
+	if err := pg.DropBackup(ctx, dropBackup); err != nil {
+		t.Fatalf("删除分区备份失败: %v", err)
+	}
+	if exists, err := pg.TableExists(ctx, dropBackup); err != nil || exists {
+		t.Fatalf("删除备份后父表仍存在: exists=%v err=%v", exists, err)
+	}
+	var remaining int
+	if err := pg.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname LIKE '_bak_restore_drop_backup_p0_%'`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("删除备份后仍残留子分区: count=%d err=%v", remaining, err)
+	}
+
 	t.Logf("普通表备份 %s、分区表备份 %s 和嵌套分区表备份 %s 均已成功恢复", backupName, partitionBackup, nestedBackup)
 }
 
