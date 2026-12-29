@@ -368,8 +368,8 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return cleanupStaging(cause)
 	}
 
-	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(originalName))); err != nil {
-		if targetExists {
+	if targetExists {
+		if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE `%s`", escapeIdent(originalName))); err != nil {
 			// A transport error does not prove the server rejected the DDL:
 			// DROP may have committed remotely before the response was lost.
 			// Never delete either recovery copy while the target's state is
@@ -377,7 +377,6 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 			return fmt.Errorf("TDengine: drop target %q returned an ambiguous error: %w; rollback snapshot retained in %q; backup staging copy retained in %q",
 				originalName, err, rollbackName, stagingName)
 		}
-		return cleanupStaging(fmt.Errorf("TDengine: drop target %q failed: %w", originalName, err))
 	}
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(originalName), escapeIdent(stagingName))); err != nil {
 		return restoreOriginal(fmt.Errorf("TDengine: recreate target %q failed: %w", originalName, err))
