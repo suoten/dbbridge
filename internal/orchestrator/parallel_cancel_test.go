@@ -1,0 +1,80 @@
+package orchestrator
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	types "dbbridge/pkg"
+)
+
+type segmentCancellationSource struct {
+	types.DatabaseAdapter
+	waiting atomic.Bool
+	limit   chan int
+}
+
+func (s *segmentCancellationSource) GetTableSchema(context.Context, string) (types.TableSchema, error) {
+	return types.TableSchema{Columns: []types.ColumnMeta{{Name: "id", BaseType: "INTEGER"}}}, nil
+}
+
+func (s *segmentCancellationSource) SegmentBoundaries(context.Context, string, []string, int) ([][]any, error) {
+	return [][]any{{int64(10)}, {int64(20)}}, nil
+}
+
+func (s *segmentCancellationSource) ReadDataSegment(ctx context.Context, _ string, _ []string, _ []any, endKeys []any, limit int) ([]types.Row, error) {
+	select {
+	case s.limit <- limit:
+	default:
+	}
+	if endKeys[0].(int64) == 10 {
+		return []types.Row{{"id": int64(1)}}, nil
+	}
+	s.waiting.Store(true)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+type segmentFailingTarget struct {
+	types.DatabaseAdapter
+	writes atomic.Int32
+	err    error
+}
+
+func (t *segmentFailingTarget) WriteData(context.Context, string, []string, []types.Row) error {
+	t.writes.Add(1)
+	return t.err
+}
+
+func TestMigrateTableParallelCancelsSiblingSegmentsOnWriteFailure(t *testing.T) {
+	wantErr := errors.New("simulated target write failure")
+	source := &segmentCancellationSource{limit: make(chan int, 4)}
+	target := &segmentFailingTarget{err: wantErr}
+	o := NewOrchestrator(types.MigrationConfig{Concurrency: 2}, nil, nil)
+	o.sourceAdapter = source
+	o.targetAdapter = target
+
+	_, err := o.migrateTableParallel(context.Background(), source, "source_table", "target_table",
+		[]string{"id"}, 100000, 321)
+	if err == nil || !strings.Contains(err.Error(), wantErr.Error()) {
+		t.Fatalf("migrateTableParallel() error = %v, want %q", err, wantErr)
+	}
+	if got := target.writes.Load(); got != 1 {
+		t.Fatalf("target writes = %d, want exactly one failed batch before sibling cancellation", got)
+	}
+	if !source.waiting.Load() {
+		t.Fatal("sibling segment never entered its cancellable read")
+	}
+
+	select {
+	case got := <-source.limit:
+		if got != 321 {
+			t.Fatalf("segment read batch size = %d, want 321", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("segment reader did not receive a batch-size value")
+	}
+}
