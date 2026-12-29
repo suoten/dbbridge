@@ -39,7 +39,6 @@ func TestBackupGuardsRejectBusinessTableNames(t *testing.T) {
 	}
 }
 
-
 func TestRestoreFromBackupRollsBackOnForeignKeyViolation(t *testing.T) {
 	ctx := context.Background()
 	a := newTestAdapter(t)
