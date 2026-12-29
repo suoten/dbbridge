@@ -39,18 +39,14 @@ if ($npmInstall.ExitCode -ne 0) {
     exit 1
 }
 
-# 构建前端（必须检查退出码，否则失败后继续编译会打进旧 dist）
-Write-Host "  Building Vue3 frontend..." -ForegroundColor DarkGray
-$viteBuild = Start-Process -FilePath "cmd.exe" -ArgumentList "/c npm run build" -NoNewWindow -Wait -PassThru
-if ($viteBuild.ExitCode -ne 0 -or -not (Test-Path "dist/index.html")) {
-    # vite build 可能只输出了到 dist（相对于 frontend 目录），也可能是 vue-tsc 报错
-    Write-Host "  First vite build failed (exit $($viteBuild.ExitCode)), retrying..." -ForegroundColor DarkGray
-    Start-Sleep -Seconds 1
-    $viteBuild = Start-Process -FilePath "cmd.exe" -ArgumentList "/c npm run build" -NoNewWindow -Wait -PassThru
+# 构建前先移除旧入口文件，避免本次构建失败却误打包上次的 dist。
+Write-Host "  Building and type-checking Vue3 frontend..." -ForegroundColor DarkGray
+if (Test-Path "dist/index.html") {
+    Remove-Item "dist/index.html" -Force
 }
-
-if (-not (Test-Path "dist/index.html")) {
-    Write-Host "ERROR: Frontend build failed - dist/index.html not found" -ForegroundColor Red
+$frontendBuild = Start-Process -FilePath "cmd.exe" -ArgumentList "/c npm run build" -NoNewWindow -Wait -PassThru
+if ($frontendBuild.ExitCode -ne 0 -or -not (Test-Path "dist/index.html")) {
+    Write-Host "ERROR: Frontend build/type-check failed (exit $($frontendBuild.ExitCode))" -ForegroundColor Red
     Write-Host "  Try running manually: cd frontend && npm run build" -ForegroundColor Yellow
     Pop-Location
     exit 1
