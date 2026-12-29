@@ -32,6 +32,7 @@ echo -e "${NC}"
 
 # ============================ 全局变量 ============================
 INSTALL_DIR="/opt/dbbridge"
+APP_USER="dbbridge"
 LISTEN_PORT="${DBBRIDGE_PORT:-8989}"
 LOG_DIR="/var/log/dbbridge"
 DATA_DIR="/var/lib/dbbridge"
@@ -144,7 +145,11 @@ fi
 echo -e "${GREEN}[4/7]${NC} 创建数据目录"
 mkdir -p "$DATA_DIR"
 mkdir -p "$LOG_DIR"
-chmod 755 "$DATA_DIR" "$LOG_DIR"
+if ! id "$APP_USER" >/dev/null 2>&1; then
+  useradd --system --home-dir "$DATA_DIR" --create-home --shell /usr/sbin/nologin "$APP_USER"
+fi
+chown -R "$APP_USER:$APP_USER" "$INSTALL_DIR" "$DATA_DIR" "$LOG_DIR"
+chmod 750 "$DATA_DIR" "$LOG_DIR"
 
 # ── 安装 systemd 服务 ─────────────────────────────────────────
 echo -e "${GREEN}[5/7]${NC} 配置 systemd 服务"
@@ -182,6 +187,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=${APP_USER}
+Group=${APP_USER}
+Environment=XDG_CONFIG_HOME=${DATA_DIR}
 ExecStart=${INSTALL_DIR}/dbbridge --web --host 127.0.0.1 --port ${LISTEN_PORT}
 WorkingDirectory=${INSTALL_DIR}
 Restart=on-failure
