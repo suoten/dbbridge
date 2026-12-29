@@ -623,6 +623,7 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 				rows, err := o.migrateTable(runCtx, t.name, t.target)
 				tReport := types.TableReport{
 					TableName: t.name,
+					Rows:      rows, // 失败/取消时也保留已成功写入的行数
 					Duration:  time.Since(tStart).Round(time.Millisecond).String(),
 				}
 				if err != nil {

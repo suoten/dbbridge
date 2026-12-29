@@ -84,3 +84,70 @@ func TestMigrateTableParallelCancelsSiblingSegmentsOnWriteFailure(t *testing.T) 
 		t.Fatal("segment reader did not receive a batch-size value")
 	}
 }
+
+type partialSegmentSource struct {
+	types.DatabaseAdapter
+	written chan struct{}
+}
+
+func (s *partialSegmentSource) GetTableSchema(context.Context, string) (types.TableSchema, error) {
+	return types.TableSchema{Columns: []types.ColumnMeta{{Name: "id", BaseType: "INTEGER"}}}, nil
+}
+
+func (s *partialSegmentSource) SegmentBoundaries(context.Context, string, []string, int) ([][]any, error) {
+	return [][]any{{int64(10)}, {int64(20)}}, nil
+}
+
+func (s *partialSegmentSource) ReadDataSegment(ctx context.Context, _ string, _ []string, lastKeys, endKeys []any, _ int) ([]types.Row, error) {
+	if endKeys[0].(int64) == 10 {
+		if len(lastKeys) == 0 {
+			return []types.Row{{"id": int64(1)}}, nil
+		}
+		return nil, nil
+	}
+	select {
+	case <-s.written:
+		if len(lastKeys) == 0 {
+			return []types.Row{{"id": int64(2)}}, nil
+		}
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+type partialSegmentTarget struct {
+	types.DatabaseAdapter
+	writes atomic.Int32
+	written chan struct{}
+	err error
+}
+
+func (t *partialSegmentTarget) WriteData(context.Context, string, []string, []types.Row) error {
+	if t.writes.Add(1) == 1 {
+		close(t.written)
+		return nil
+	}
+	return t.err
+}
+
+func TestMigrateTableParallelReturnsSuccessfullyWrittenRowsOnFailure(t *testing.T) {
+	wantErr := errors.New("second segment write failed")
+	source := &partialSegmentSource{written: make(chan struct{})}
+	target := &partialSegmentTarget{written: source.written, err: wantErr}
+	o := NewOrchestrator(types.MigrationConfig{Concurrency: 2}, nil, nil)
+	o.sourceAdapter = source
+	o.targetAdapter = target
+
+	rows, err := o.migrateTableParallel(context.Background(), source, "source_table", "target_table",
+		[]string{"id"}, 100000, 100)
+	if err == nil || !strings.Contains(err.Error(), wantErr.Error()) {
+		t.Fatalf("migrateTableParallel() error = %v, want %q", err, wantErr)
+	}
+	if rows != 1 {
+		t.Fatalf("migrateTableParallel() rows = %d, want 1 successfully written row", rows)
+	}
+	if got := target.writes.Load(); got != 2 {
+		t.Fatalf("target writes = %d, want one successful and one failed write", got)
+	}
+}
