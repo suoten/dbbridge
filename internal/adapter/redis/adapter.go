@@ -482,15 +482,15 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 		if !entries[i].expiresAt.IsZero() {
 			entries[i].ttl = time.Until(entries[i].expiresAt)
 			if entries[i].ttl < time.Millisecond {
-				if len(stagingKeys) > 0 {
-					_ = a.cleanupRedisStagingKeys(stagingKeys)
+				if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
+					return fmt.Errorf("Redis: backup key %q expired while staging restore; staging cleanup failed: %v", entries[i].backupKey, cleanupErr)
 				}
 				return fmt.Errorf("Redis: backup key %q expired while staging restore", entries[i].backupKey)
 			}
 		}
 		if err := a.client.Restore(ctx, entries[i].stagingKey, 0, entries[i].dump).Err(); err != nil {
-			if len(stagingKeys) > 0 {
-				_ = a.cleanupRedisStagingKeys(stagingKeys)
+			if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
+				return fmt.Errorf("Redis: stage restore key %q failed; live keys were not changed: %w (staging cleanup failed: %v)", entries[i].targetKey, err, cleanupErr)
 			}
 			return fmt.Errorf("Redis: stage restore key %q failed; live keys were not changed: %w", entries[i].targetKey, err)
 		}
@@ -503,7 +503,9 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 	// complete before the single Lua operation changes the live keyspace.
 	targetKeys, err := a.scanKeys(ctx, originalName+":*")
 	if err != nil {
-		_ = a.cleanupRedisStagingKeys(stagingKeys)
+		if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
+			return fmt.Errorf("Redis: scan target keys before restore failed; live keys were not changed: %w (staging cleanup failed: %v)", err, cleanupErr)
+		}
 		return fmt.Errorf("Redis: scan target keys before restore failed; live keys were not changed: %w", err)
 	}
 	wanted := make(map[string]struct{}, len(entries))
@@ -533,7 +535,9 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 	keys = append(keys, stale...)
 	keys = append(keys, backupKeys...)
 	if err := a.client.Eval(ctx, redisPromoteRestoreScript, keys, args...).Err(); err != nil {
-		_ = a.cleanupRedisStagingKeys(stagingKeys)
+		if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
+			return fmt.Errorf("Redis: promote staged restore %q to %q failed; backup keys were retained when promotion did not complete: %w (staging cleanup failed: %v)", backupName, originalName, err, cleanupErr)
+		}
 		return fmt.Errorf("Redis: promote staged restore %q to %q failed; backup keys were retained when promotion did not complete: %w", backupName, originalName, err)
 	}
 	return nil
