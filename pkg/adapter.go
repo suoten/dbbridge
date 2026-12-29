@@ -1,6 +1,9 @@
 package types
 
-import "context"
+import (
+	"context"
+	"sort"
+)
 
 // DatabaseAdapter 数据库适配器接口
 // 每种数据库（MySQL、PostgreSQL、SQLite 等）实现此接口。
@@ -213,6 +216,9 @@ func SupportedDatabases() []DatabaseType {
 	for t := range adapterRegistry {
 		dbs = append(dbs, t)
 	}
+	sort.Slice(dbs, func(i, j int) bool {
+		return dbs[i] < dbs[j]
+	})
 	return dbs
 }
 
