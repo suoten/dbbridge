@@ -174,18 +174,25 @@ return pairCount
 `
 
 type redisBackupEntry struct {
-	backupKey string
-	targetKey string
+	backupKey  string
+	targetKey  string
 	stagingKey string
-	dump      string
-	ttl       time.Duration
+	dump       string
+	ttl        time.Duration
 }
 
 func (a *Adapter) scanKeys(ctx context.Context, pattern string) ([]string, error) {
 	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
 	var keys []string
+	seen := make(map[string]struct{})
 	for iter.Next(ctx) {
-		keys = append(keys, iter.Val())
+		key := iter.Val()
+		// Redis SCAN is allowed to return duplicates while the keyspace changes.
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
 	}
 	if err := iter.Err(); err != nil {
 		return nil, fmt.Errorf("Redis: scan %q failed: %w", pattern, err)
@@ -207,7 +214,7 @@ func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName 
 		if err != nil {
 			return nil, fmt.Errorf("Redis: read TTL for backup key %q failed: %w", backupKey, err)
 		}
-		if ttl == -2*time.Nanosecond {
+		if ttl == -2*time.Millisecond {
 			return nil, fmt.Errorf("Redis: backup key %q expired during restore preparation", backupKey)
 		}
 		dump, err := a.client.Dump(ctx, backupKey).Result()
