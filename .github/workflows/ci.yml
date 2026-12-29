@@ -50,11 +50,18 @@ jobs:
       - name: Build
         run: go build ./...
 
-      - name: Validate Go formatting and deployment scripts
+      - name: Validate Go formatting
         shell: bash
         run: |
-          test -z "$(gofmt -l main.go internal/webserver/webserver.go internal/webserver/security_test.go)"
-          bash -n install.sh deploy/install.sh deploy/baota-proxy.sh
+          test -z "$(gofmt -l main.go internal/webserver/webserver.go internal/webserver/security_test.go internal/orchestrator/orchestrator.go internal/orchestrator/orchestrator_test.go internal/orchestrator/parallel_cancel_test.go)"
+
+      - name: Validate Linux deployment script syntax
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for script in install.sh deploy/install.sh deploy/baota-proxy.sh; do
+            bash -n "$script"
+          done
 
       - name: Verify Linux release binaries
         if: runner.os == 'Linux'
