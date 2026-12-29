@@ -466,6 +466,35 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", escapeIdent(backupName), escapeIdent(originalName))); err != nil {
 		return rollback(fmt.Errorf("sqlite: 恢复备份失败 (%s→%s): %w", backupName, originalName, err))
 	}
+	// Check every foreign key before committing. PRAGMA foreign_keys=ON does not
+	// retroactively validate rows written while enforcement was disabled.
+	fkRows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return rollback(fmt.Errorf("sqlite: 检查恢复后的外键约束失败: %w", err))
+	}
+	var violation string
+	for fkRows.Next() {
+		var tableName, parentName string
+		var rowID sql.NullInt64
+		var fkID int
+		if err := fkRows.Scan(&tableName, &rowID, &parentName, &fkID); err != nil {
+			_ = fkRows.Close()
+			return rollback(fmt.Errorf("sqlite: 读取外键检查结果失败: %w", err))
+		}
+		violation = fmt.Sprintf("table %q rowid %v references %q (foreign key %d)", tableName, rowID, parentName, fkID)
+		break
+	}
+	if err := fkRows.Err(); err != nil {
+		_ = fkRows.Close()
+		return rollback(fmt.Errorf("sqlite: 遍历外键检查结果失败: %w", err))
+	}
+	if err := fkRows.Close(); err != nil {
+		return rollback(fmt.Errorf("sqlite: 关闭外键检查结果失败: %w", err))
+	}
+	if violation != "" {
+		return rollback(fmt.Errorf("sqlite: 恢复会产生外键冲突，已回滚: %s", violation))
+	}
+
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("sqlite: 提交恢复事务失败: %w", err)
 	}

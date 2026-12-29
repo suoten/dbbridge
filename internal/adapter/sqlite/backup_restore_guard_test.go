@@ -39,6 +39,60 @@ func TestBackupGuardsRejectBusinessTableNames(t *testing.T) {
 	}
 }
 
+
+func TestRestoreFromBackupRollsBackOnForeignKeyViolation(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+
+	for _, stmt := range []string{
+		"CREATE TABLE parent (id INTEGER PRIMARY KEY)",
+		"CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent(id))",
+		"INSERT INTO parent(id) VALUES (1)",
+		"INSERT INTO child(id, parent_id) VALUES (1, 1)",
+	} {
+		if err := a.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	backupName, err := a.BackupTable(ctx, "parent")
+	if err != nil {
+		t.Fatalf("backup parent: %v", err)
+	}
+	if err := a.ExecContext(ctx, "CREATE TABLE parent (id INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatalf("recreate target parent: %v", err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO parent(id) VALUES (2)"); err != nil {
+		t.Fatalf("insert replacement parent: %v", err)
+	}
+
+	if _, err := a.db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+		t.Fatalf("disable foreign keys for corruption fixture: %v", err)
+	}
+	if err := a.ExecContext(ctx, "DELETE FROM "+escapeIdent(backupName)+" WHERE id=1"); err != nil {
+		t.Fatalf("corrupt backup fixture: %v", err)
+	}
+	if _, err := a.db.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
+		t.Fatalf("re-enable foreign keys: %v", err)
+	}
+
+	if err := a.RestoreFromBackup(ctx, backupName, "parent"); err == nil {
+		t.Fatal("restore must reject a backup that would leave a foreign-key violation")
+	}
+
+	var targetID int
+	if err := a.db.QueryRowContext(ctx, "SELECT id FROM parent").Scan(&targetID); err != nil {
+		t.Fatalf("original target was not restored after rollback: %v", err)
+	}
+	if targetID != 2 {
+		t.Fatalf("target data changed after rejected restore: got id %d, want 2", targetID)
+	}
+	exists, err := a.TableExists(ctx, backupName)
+	if err != nil || !exists {
+		t.Fatalf("backup table must remain available after rollback: exists=%v err=%v", exists, err)
+	}
+}
+
 func TestBackupTableUsesNanosecondTimestamp(t *testing.T) {
 	ctx := context.Background()
 	a := newTestAdapter(t)
