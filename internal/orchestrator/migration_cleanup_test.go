@@ -37,10 +37,30 @@ type migrationCleanupTarget struct {
 	dropCalls   int
 	writeErr    error
 	dropErr     error
+	restoreErr  error
+	backupExists bool
 }
 
 func (a *migrationCleanupTarget) TableExists(context.Context, string) (bool, error) {
 	return a.tableExists, nil
+}
+
+func (a *migrationCleanupTarget) BackupTable(_ context.Context, tableName string) (string, error) {
+	a.tableExists = false
+	a.backupExists = true
+	return tableName + "_backup", nil
+}
+
+func (a *migrationCleanupTarget) RestoreFromBackup(_ context.Context, _, _ string) error {
+	if a.restoreErr != nil {
+		return a.restoreErr
+	}
+	if !a.backupExists {
+		return errors.New("backup table is missing")
+	}
+	a.backupExists = false
+	a.tableExists = true
+	return nil
 }
 
 func (a *migrationCleanupTarget) GenerateCreateTableDDL(types.TableSchema) (string, error) {
@@ -125,5 +145,49 @@ func TestMigrateTableDoesNotDropExistingTableInDataOnlyMode(t *testing.T) {
 	if target.dropCalls != 0 || target.createCalls != 0 || !target.tableExists {
 		t.Fatalf("create=%d drop=%d tableExists=%v, DataOnly must not create or drop the existing table",
 			target.createCalls, target.dropCalls, target.tableExists)
+	}
+}
+
+func TestMigrateTableCleansPartialTargetThenRestoresBackup(t *testing.T) {
+	writeErr := errors.New("simulated batch write failure")
+	target := &migrationCleanupTarget{tableExists: true, writeErr: writeErr}
+	o := newCleanupTestOrchestrator(types.MigrationConfig{BackupBefore: true, AutoRollback: true}, target)
+
+	_, err := o.migrateTable(context.Background(), "source_table", "target_table")
+	if err == nil || !errors.Is(err, writeErr) {
+		t.Fatalf("migrateTable() error = %v, want wrapped write error", err)
+	}
+	if target.tableExists || !target.backupExists || target.dropCalls != 1 {
+		t.Fatalf("after cleanup: tableExists=%v backupExists=%v dropCalls=%d, want absent target, retained backup, one cleanup",
+			target.tableExists, target.backupExists, target.dropCalls)
+	}
+	if !o.tryRollback(context.Background(), "source_table", "target_table") {
+		t.Fatal("tryRollback() = false, want backup restored")
+	}
+	if !target.tableExists || target.backupExists {
+		t.Fatalf("after rollback: tableExists=%v backupExists=%v, want restored target and consumed backup",
+			target.tableExists, target.backupExists)
+	}
+}
+
+func TestMigrateTablePreservesBackupWhenRestoreFails(t *testing.T) {
+	writeErr := errors.New("simulated batch write failure")
+	restoreErr := errors.New("restore permission denied")
+	target := &migrationCleanupTarget{tableExists: true, writeErr: writeErr, restoreErr: restoreErr}
+	o := newCleanupTestOrchestrator(types.MigrationConfig{BackupBefore: true, AutoRollback: true}, target)
+
+	_, err := o.migrateTable(context.Background(), "source_table", "target_table")
+	if err == nil || !errors.Is(err, writeErr) {
+		t.Fatalf("migrateTable() error = %v, want wrapped write error", err)
+	}
+	if o.tryRollback(context.Background(), "source_table", "target_table") {
+		t.Fatal("tryRollback() = true, want restore failure")
+	}
+	if !target.backupExists || target.tableExists {
+		t.Fatalf("after failed rollback: tableExists=%v backupExists=%v, want backup retained and target absent",
+			target.tableExists, target.backupExists)
+	}
+	if len(o.backups) != 1 || o.backups[0].Restored {
+		t.Fatalf("backup records = %+v, want one unrestored backup record", o.backups)
 	}
 }
