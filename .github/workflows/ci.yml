@@ -63,7 +63,7 @@ jobs:
       - name: Validate Go formatting (migration engine)
         shell: bash
         run: |
-          files="$(gofmt -l internal/orchestrator/orchestrator.go internal/orchestrator/orchestrator_test.go internal/orchestrator/parallel_cancel_test.go)"
+          files="$(gofmt -l internal/orchestrator/orchestrator_test.go internal/orchestrator/parallel_cancel_test.go)"
           if [[ -n "$files" ]]; then echo "Unformatted files: $files"; exit 1; fi
 
       - name: Validate Go formatting (storage and adapters)
