@@ -26,9 +26,9 @@ func TestIsValidTDengineBackupName(t *testing.T) {
 
 func TestValidateTDengineStagedRestoreCounts(t *testing.T) {
 	for _, tt := range []struct {
-		name                         string
+		name                  string
 		before, after, staged int64
-		wantErr                      bool
+		wantErr               bool
 	}{
 		{name: "matching counts", before: 10, after: 10, staged: 10},
 		{name: "empty backup", before: 0, after: 0, staged: 0},
