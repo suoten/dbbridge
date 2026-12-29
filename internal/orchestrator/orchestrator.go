@@ -830,8 +830,24 @@ type indexedTable struct {
 // 表迁移在并行 worker 中执行，因此 schema 解析必须无状态：
 // 禁止在目标连接上做 SetSchema（连接池复用会产生竞争），
 // 统一用 "schema.table" 限定名传递。
-func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName string) (int64, error) {
-	var processed int64
+func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName string) (processed int64, retErr error) {
+	// 仅清理本次迁移新建的目标表；DataOnly 写入已有表，不能安全地整表删除。
+	createdTarget := false
+	defer func() {
+		if retErr == nil || !createdTarget {
+			return
+		}
+		// 即使迁移因用户取消而失败，也尽力清理本次创建的部分目标表。
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := o.dropTargetTable(cleanupCtx, targetName); err != nil {
+			retErr = fmt.Errorf("%w；清理本次创建的目标表 %s 失败: %v", retErr, targetName, err)
+			o.log("ERROR", tableName, fmt.Sprintf("部分目标表清理失败: %v", err))
+			return
+		}
+		o.log("WARN", tableName, fmt.Sprintf("迁移失败，已清理本次创建的部分目标表 %s", targetName))
+	}()
+
 	// 延后索引模式收集的二级索引 DDL（结构迁移时收集，数据迁移完成后统一创建）
 	var deferredIndexDDLs []string
 
@@ -949,6 +965,9 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			}
 			if err := o.targetAdapter.ExecContext(ctx, stmt); err != nil {
 				return 0, fmt.Errorf("执行建表SQL失败: %w (SQL: %s)%s", err, truncate(stmt, 500), missingTypeHint(schema, err))
+			}
+			if strings.HasPrefix(upper, "CREATE TABLE") || strings.HasPrefix(upper, "CREATE TEMPORARY TABLE") {
+				createdTarget = true
 			}
 		}
 		o.log("INFO", tableName, "表结构创建完成")
