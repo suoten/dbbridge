@@ -995,24 +995,38 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 		}
 	}
 
-	var targetExists bool
-	if err := tx.QueryRowContext(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM pg_class c
-			JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
-			  AND c.relkind IN ('r', 'p')
-		)
-	`, originalBare, originalSchema).Scan(&targetExists); err != nil {
-		return fmt.Errorf("%s: 检查目标表 %s 是否存在失败: %w", a.brand(), originalName, err)
+	var targetOID int64
+	targetErr := tx.QueryRowContext(ctx, `
+		SELECT c.oid
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+		  AND c.relkind IN ('r', 'p')
+	`, originalBare, originalSchema).Scan(&targetOID)
+	targetExists := targetErr == nil
+	if targetErr != nil && targetErr != sql.ErrNoRows {
+		return fmt.Errorf("%s: 检查目标表 %s 是否存在失败: %w", a.brand(), originalName, targetErr)
 	}
 	if targetExists {
-		// Re-acquire the target under an exclusive lock after the existence
-		// check; if another session removed/replaced it, fail safely and roll back.
+		// Lock and re-read the target identity. If a concurrent session replaced
+		// the relation after the first lookup, never drop the replacement.
 		if a.supportsTableLocks {
 			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(originalName))); err != nil {
 				return fmt.Errorf("%s: 锁定恢复目标 %s 失败，事务已回滚: %w", a.brand(), originalName, err)
 			}
+		}
+		var lockedTargetOID int64
+		if err := tx.QueryRowContext(ctx, `
+			SELECT c.oid
+			FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+			  AND c.relkind IN ('r', 'p')
+		`, originalBare, originalSchema).Scan(&lockedTargetOID); err != nil {
+			return fmt.Errorf("%s: 锁定后重新检查恢复目标 %s 失败，事务已回滚: %w", a.brand(), originalName, err)
+		}
+		if lockedTargetOID != targetOID {
+			return fmt.Errorf("%s: 恢复目标 %s 在加锁期间被替换，拒绝删除新对象", a.brand(), originalName)
 		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(originalName))); err != nil {
 			return fmt.Errorf("%s: 删除当前表失败（可能存在依赖视图/外键），事务已回滚: %w", a.brand(), err)
