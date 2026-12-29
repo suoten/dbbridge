@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	types "dbbridge/pkg"
 )
@@ -24,12 +25,21 @@ type BackupTableItem struct {
 }
 
 // backupNameRe 备份表名格式: _bak_原表名_20260830_153022
-var backupNameRe = regexp.MustCompile(`^_bak_(.+)_\d{8}_\d{6}(?:_\d{9})?$`)
+var backupNameRe = regexp.MustCompile(`^_bak_(.+)_(\d{8}_\d{6}(?:_\d{9})?)$`)
 
 // isValidBackupName 校验表名确实是本工具生成的备份表，防止恶意/误传表名
 // 直接触发 DROP/RENAME（旧实现任意表名都会被执行，可删除生产库任意表）
 func isValidBackupName(backupName string) bool {
-	return backupNameRe.MatchString(backupName)
+	match := backupNameRe.FindStringSubmatch(backupName)
+	if match == nil {
+		return false
+	}
+	layout := "20060102_150405"
+	if len(match[2]) == len("20060102_150405_000000000") {
+		layout = "20060102_150405_000000000"
+	}
+	_, err := time.Parse(layout, match[2])
+	return err == nil
 }
 
 // ParseBackupName 从备份表名解析出原表名（正则匹配时间戳后缀，避免数下划线的歧义）

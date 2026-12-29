@@ -79,6 +79,18 @@ func TestBackupNameParsingSupportsNanosecondBatches(t *testing.T) {
 	}
 }
 
+func TestBackupNameParsingRejectsInvalidCalendarTimestamp(t *testing.T) {
+	for _, name := range []string{
+		"_bak_users_20261340_251199",
+		"_bak_users_20261229_246000_123456789",
+		"_bak_users_20261229_101112_1234567890",
+	} {
+		if isValidBackupName(name) {
+			t.Errorf("invalid backup timestamp accepted: %q", name)
+		}
+	}
+}
+
 func TestBackupNameParsingRejectsMalformedNanosecondBatch(t *testing.T) {
 	for _, name := range []string{
 		"_bak_users_20261229_101112_123",

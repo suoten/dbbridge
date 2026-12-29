@@ -61,6 +61,31 @@ func TestPGBackupIdentifier(t *testing.T) {
 	}
 }
 
+func TestBackupTimestampFromNameSupportsLegacyAndCurrentFormats(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{name: "_bak_orders_20261229_101112", want: "20261229_101112"},
+		{name: "_bak_orders_20261229_101112_123456789", want: "20261229_101112_123456789"},
+	} {
+		got, err := backupTimestampFromName(tc.name)
+		if err != nil || got != tc.want {
+			t.Errorf("backupTimestampFromName(%q) = %q, %v; want %q", tc.name, got, err, tc.want)
+		}
+	}
+	for _, name := range []string{
+		"_bak_orders_20261340_251199",
+		"_bak_orders_20261229_101112_123",
+		"_bak_orders_20261229_101112_1234567890",
+		"_bak_orders_not-a-timestamp",
+	} {
+		if _, err := backupTimestampFromName(name); err == nil {
+			t.Errorf("backupTimestampFromName(%q) should reject invalid timestamp", name)
+		}
+	}
+}
+
 func TestRestorePartitionNameMap(t *testing.T) {
 	const timestamp = "20261229_101112_123456789"
 	root := "_bak_orders_" + timestamp

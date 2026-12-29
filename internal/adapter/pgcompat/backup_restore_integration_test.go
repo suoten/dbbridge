@@ -170,6 +170,21 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	exec(`DROP TABLE restore_malformed`)
 
 
+	// Legacy partition backups used second-resolution timestamps. They must
+	// remain restorable after upgrading to nanosecond batch names.
+	exec(`CREATE TABLE _bak_restore_legacy_20261229_101112 (id INTEGER, bucket INTEGER) PARTITION BY RANGE (bucket)`)
+	exec(`CREATE TABLE _bak_restore_legacy_p0_20261229_101112 PARTITION OF _bak_restore_legacy_20261229_101112 FOR VALUES FROM (0) TO (10)`)
+	exec(`INSERT INTO _bak_restore_legacy_20261229_101112 VALUES (1, 1)`)
+	exec(`CREATE TABLE restore_legacy (id INTEGER, bucket INTEGER) PARTITION BY RANGE (bucket)`)
+	exec(`CREATE TABLE restore_legacy_p0 PARTITION OF restore_legacy FOR VALUES FROM (0) TO (10)`)
+	exec(`INSERT INTO restore_legacy VALUES (9, 2)`)
+	if err := pg.RestoreFromBackup(ctx, "_bak_restore_legacy_20261229_101112", "restore_legacy"); err != nil {
+		t.Fatalf("恢复旧版秒级时间戳分区备份失败: %v", err)
+	}
+	if err := pg.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM restore_legacy`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("旧版分区备份恢复后行数异常: rows=%d err=%v", rows, err)
+	}
+
 	// Names that fit PostgreSQL's 63-byte relation limit may still be too long
 	// after adding the reversible backup prefix and batch token. Reject these
 	// before any rename, preserving both ordinary tables and partition trees.

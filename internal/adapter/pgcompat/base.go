@@ -783,6 +783,24 @@ func restorePartitionNameMap(children []types.PartitionMeta, backupRoot, origina
 	return originalByBackup, nil
 }
 
+// backupTimestampFromName accepts both the legacy second-resolution format
+// and the current nanosecond-resolution format. Existing partition backups
+// must remain restorable after upgrading DBBridge.
+func backupTimestampFromName(name string) (string, error) {
+	match := regexp.MustCompile(`_(\d{8}_\d{6}(?:_\d{9})?)$`).FindStringSubmatch(name)
+	if match == nil {
+		return "", fmt.Errorf("备份名称不包含受支持的时间戳")
+	}
+	layout := "20060102_150405"
+	if len(match[1]) == len("20060102_150405_000000000") {
+		layout = "20060102_150405_000000000"
+	}
+	if _, err := time.Parse(layout, match[1]); err != nil {
+		return "", fmt.Errorf("备份时间戳 %q 无效: %w", match[1], err)
+	}
+	return match[1], nil
+}
+
 // PostgreSQL 标识符默认最多 63 字节。备份名不能依赖服务端静默截断，
 // 否则恢复时无法可靠还原原始名称；遇到超长名称时必须在任何 DDL 前失败。
 const pgMaxIdentifierBytes = 63
@@ -950,12 +968,10 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 	var children []types.PartitionMeta
 	backupTimestamp := ""
 	if relKind == "p" {
-		tsRe := regexp.MustCompile(`_(\d{8}_\d{6}_\d{9})$`)
-		match := tsRe.FindStringSubmatch(backupBare)
-		if match == nil {
-			return fmt.Errorf("%s: 分区备份表 %s 缺少有效时间戳，拒绝恢复", a.brand(), backupName)
+		backupTimestamp, err = backupTimestampFromName(backupBare)
+		if err != nil {
+			return fmt.Errorf("%s: 分区备份表 %s 缺少有效时间戳，拒绝恢复: %w", a.brand(), backupName, err)
 		}
-		backupTimestamp = match[1]
 		children, err = a.partitionDescendantsWith(ctx, tx, backupBare, backupOID)
 		if err != nil {
 			return fmt.Errorf("%s: 读取备份分区层级失败，未修改目标表: %w", a.brand(), err)
