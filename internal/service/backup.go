@@ -24,33 +24,7 @@ type BackupTableItem struct {
 }
 
 // backupNameRe 备份表名格式: _bak_原表名_20260830_153022
-var backupNameRe = regexp.MustCompile(`^_bak_(.+)_\d{8}_\d{6}(?:_\d{9})?package service
-
-import (
-	"context"
-	"fmt"
-	"regexp"
-	"strings"
-
-	types "dbbridge/pkg"
-)
-
-// BackupService 备份与回滚服务
-type BackupService struct{}
-
-// NewBackupService 创建备份服务
-func NewBackupService() *BackupService {
-	return &BackupService{}
-}
-
-// BackupTableItem 备份表信息（前端展示用）
-type BackupTableItem struct {
-	BackupName   string `json:"backupName"`
-	OriginalName string `json:"originalName"`
-}
-
-// backupNameRe 备份表名格式: _bak_原表名_20260830_153022
-)
+var backupNameRe = regexp.MustCompile(`^_bak_(.+)_\d{8}_\d{6}(?:_\d{9})?$`)
 
 // isValidBackupName 校验表名确实是本工具生成的备份表，防止恶意/误传表名
 // 直接触发 DROP/RENAME（旧实现任意表名都会被执行，可删除生产库任意表）
