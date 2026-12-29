@@ -707,6 +707,76 @@ func (a *Base) partitionDescendantsWith(ctx context.Context, queryer partitionQu
 	return out, nil
 }
 
+
+// restorePartitionNameMap validates that every backup partition belongs to the
+// same batch, has a unique reversible name, and remains connected to the
+// expected root through its recorded direct-parent chain.
+func restorePartitionNameMap(children []types.PartitionMeta, backupRoot, originalRoot, timestamp string) (map[string]string, error) {
+	if backupRoot == "" || originalRoot == "" || timestamp == "" {
+		return nil, fmt.Errorf("备份根表名、目标根表名或批次时间戳为空")
+	}
+	if !strings.HasPrefix(backupRoot, "_bak_") || !strings.HasSuffix(backupRoot, "_"+timestamp) {
+		return nil, fmt.Errorf("备份根表 %s 与批次时间戳不匹配", backupRoot)
+	}
+
+	originalByBackup := make(map[string]string, len(children))
+	backupByOriginal := make(map[string]string, len(children))
+	parentByBackup := make(map[string]string, len(children))
+	for _, child := range children {
+		if child.Name == "" || child.Name == backupRoot {
+			return nil, fmt.Errorf("分区备份名为空或与根表重名")
+		}
+		if !strings.HasPrefix(child.Name, "_bak_") || !strings.HasSuffix(child.Name, "_"+timestamp) {
+			return nil, fmt.Errorf("分区 %s 与父表备份批次不一致", child.Name)
+		}
+		original := strings.TrimSuffix(strings.TrimPrefix(child.Name, "_bak_"), "_"+timestamp)
+		if original == "" {
+			return nil, fmt.Errorf("无法解析备份分区名 %s", child.Name)
+		}
+		canonical, err := pgBackupIdentifier(original, timestamp)
+		if err != nil || canonical != child.Name {
+			return nil, fmt.Errorf("备份分区名 %s 不是可逆的规范名称", child.Name)
+		}
+		if previous, exists := backupByOriginal[original]; exists {
+			return nil, fmt.Errorf("分区 %s 与 %s 还原后名称冲突: %s", previous, child.Name, original)
+		}
+		if _, exists := originalByBackup[child.Name]; exists {
+			return nil, fmt.Errorf("备份分区名重复: %s", child.Name)
+		}
+		originalByBackup[child.Name] = original
+		backupByOriginal[original] = child.Name
+		parentByBackup[child.Name] = child.Parent
+	}
+
+	for _, child := range children {
+		parent := parentByBackup[child.Name]
+		if parent == "" {
+			return nil, fmt.Errorf("分区 %s 缺少父分区关系", child.Name)
+		}
+		if parent != backupRoot {
+			if _, ok := originalByBackup[parent]; !ok {
+				return nil, fmt.Errorf("分区 %s 的父分区 %s 不属于本次备份", child.Name, parent)
+			}
+		}
+		// Walk the recorded ancestry to ensure it reaches this backup root;
+		// a detached branch or a cycle must never be restored as a valid tree.
+		seen := map[string]bool{child.Name: true}
+		ancestor := parent
+		for ancestor != backupRoot {
+			if seen[ancestor] {
+				return nil, fmt.Errorf("分区层级存在循环: %s", child.Name)
+			}
+			seen[ancestor] = true
+			ancestorParent, ok := parentByBackup[ancestor]
+			if !ok || ancestorParent == "" {
+				return nil, fmt.Errorf("分区 %s 的层级无法追溯到备份根表", child.Name)
+			}
+			ancestor = ancestorParent
+		}
+	}
+	return originalByBackup, nil
+}
+
 // PostgreSQL 标识符默认最多 63 字节。备份名不能依赖服务端静默截断，
 // 否则恢复时无法可靠还原原始名称；遇到超长名称时必须在任何 DDL 前失败。
 const pgMaxIdentifierBytes = 63
@@ -868,13 +938,8 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 		if err != nil {
 			return fmt.Errorf("%s: 读取备份分区层级失败，未修改目标表: %w", a.brand(), err)
 		}
-		for _, child := range children {
-			if !strings.HasPrefix(child.Name, "_bak_") || !strings.HasSuffix(child.Name, "_"+backupTimestamp) {
-				return fmt.Errorf("%s: 备份分区 %s 与父表备份批次不一致，拒绝不完整恢复", a.brand(), child.Name)
-			}
-			if strings.TrimSuffix(strings.TrimPrefix(child.Name, "_bak_"), "_"+backupTimestamp) == "" {
-				return fmt.Errorf("%s: 无法解析备份分区名 %s", a.brand(), child.Name)
-			}
+		if _, err := restorePartitionNameMap(children, backupBare, originalBare, backupTimestamp); err != nil {
+			return fmt.Errorf("%s: 备份分区树校验失败，未修改目标表: %w", a.brand(), err)
 		}
 	}
 
@@ -895,8 +960,12 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 		}
 	}
 
+	partitionNames, err := restorePartitionNameMap(children, backupBare, originalBare, backupTimestamp)
+	if err != nil {
+		return fmt.Errorf("%s: 备份分区树校验失败，事务已回滚: %w", a.brand(), err)
+	}
 	for _, child := range children {
-		originalChild := strings.TrimSuffix(strings.TrimPrefix(child.Name, "_bak_"), "_"+backupTimestamp)
+		originalChild := partitionNames[child.Name]
 		childRef := qualifyTable(child.Name)
 		if backupSchema != "" {
 			childRef = qualifyTable(backupSchema + "." + child.Name)

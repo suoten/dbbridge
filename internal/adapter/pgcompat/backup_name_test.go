@@ -3,6 +3,8 @@ package pgcompat
 import (
 	"strings"
 	"testing"
+
+	types "dbbridge/pkg"
 )
 
 func TestPGBackupIdentifier(t *testing.T) {
@@ -45,5 +47,60 @@ func TestPGBackupIdentifier(t *testing.T) {
 	multibyte := strings.Repeat("表", 20)
 	if _, err := pgBackupIdentifier(multibyte, token); err == nil {
 		t.Fatal("expected multibyte identifier exceeding PostgreSQL byte limit to be rejected")
+	}
+}
+
+func TestRestorePartitionNameMap(t *testing.T) {
+	const timestamp = "20261229_101112_123456789"
+	root := "_bak_orders_" + timestamp
+	children := []types.PartitionMeta{
+		{Name: "_bak_orders_r0_" + timestamp, Parent: root},
+		{Name: "_bak_orders_r0_p0_" + timestamp, Parent: "_bak_orders_r0_" + timestamp},
+	}
+	got, err := restorePartitionNameMap(children, root, "orders", timestamp)
+	if err != nil {
+		t.Fatalf("valid nested partition tree rejected: %v", err)
+	}
+	if got[children[0].Name] != "orders_r0" || got[children[1].Name] != "orders_r0_p0" {
+		t.Fatalf("unexpected restored names: %#v", got)
+	}
+
+	tests := []struct {
+		name string
+		children []types.PartitionMeta
+	}{
+		{
+			name: "foreign batch",
+			children: []types.PartitionMeta{{Name: "_bak_orders_p0_20261229_101112_123456788", Parent: root}},
+		},
+		{
+			name: "orphan parent",
+			children: []types.PartitionMeta{{Name: "_bak_orders_p0_" + timestamp, Parent: "_bak_missing_" + timestamp}},
+		},
+		{
+			name: "missing parent",
+			children: []types.PartitionMeta{{Name: "_bak_orders_p0_" + timestamp}},
+		},
+		{
+			name: "cycle",
+			children: []types.PartitionMeta{
+				{Name: "_bak_orders_p0_" + timestamp, Parent: "_bak_orders_p1_" + timestamp},
+				{Name: "_bak_orders_p1_" + timestamp, Parent: "_bak_orders_p0_" + timestamp},
+			},
+		},
+		{
+			name: "duplicate original name",
+			children: []types.PartitionMeta{
+				{Name: "_bak_orders_p0_" + timestamp, Parent: root},
+				{Name: "_bak_orders_p0_" + timestamp, Parent: root},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := restorePartitionNameMap(tc.children, root, "orders", timestamp); err == nil {
+				t.Fatal("expected malformed partition tree to be rejected")
+			}
+		})
 	}
 }
