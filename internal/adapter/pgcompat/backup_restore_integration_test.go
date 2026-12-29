@@ -167,5 +167,38 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	exec(`DROP TABLE _bak_restore_malformed_20261229_101112_123456789`)
 	exec(`DROP TABLE restore_malformed`)
 
+
+	// Names that fit PostgreSQL's 63-byte relation limit may still be too long
+	// after adding the reversible backup prefix and batch token. Reject these
+	// before any rename, preserving both ordinary tables and partition trees.
+	longTable := strings.Repeat("t", 35)
+	exec(`CREATE TABLE ` + `"` + longTable + `" (id INTEGER PRIMARY KEY, value TEXT)`)
+	exec(`INSERT INTO ` + `"` + longTable + `" VALUES (1, 'preserve-long-name')`)
+	if _, err := pg.BackupTable(ctx, longTable); err == nil {
+		t.Fatal("超长备份名称应在修改原表前被拒绝")
+	}
+	var longValue string
+	if err := pg.db.QueryRowContext(ctx, `SELECT value FROM "`+longTable+`" WHERE id = 1`).Scan(&longValue); err != nil {
+		t.Fatalf("超长名称备份失败后原表不可读取: %v", err)
+	}
+	if longValue != "preserve-long-name" {
+		t.Fatalf("超长名称备份失败后原表数据改变: %q", longValue)
+	}
+	longPartition := strings.Repeat("p", 35)
+	exec(`CREATE TABLE restore_long_partition (id INTEGER, bucket INTEGER) PARTITION BY RANGE (bucket)`)
+	exec(`CREATE TABLE "` + longPartition + `" PARTITION OF restore_long_partition FOR VALUES FROM (0) TO (10)`)
+	exec(`INSERT INTO restore_long_partition VALUES (1, 1)`)
+	if _, err := pg.BackupTable(ctx, "restore_long_partition"); err == nil {
+		t.Fatal("超长分区备份名称应在修改分区树前被拒绝")
+	}
+	if err := pg.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM restore_long_partition`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("超长分区名称备份失败后父表数据异常: rows=%d err=%v", rows, err)
+	}
+	if exists, err := pg.TableExists(ctx, longPartition); err != nil || !exists {
+		t.Fatalf("超长分区名称备份失败后原分区应保留: exists=%v err=%v", exists, err)
+	}
+	exec(`DROP TABLE "` + longTable + `"`)
+	exec(`DROP TABLE restore_long_partition`)
+
 	t.Logf("普通表备份 %s、分区表备份 %s 和嵌套分区表备份 %s 均已成功恢复", backupName, partitionBackup, nestedBackup)
 }
