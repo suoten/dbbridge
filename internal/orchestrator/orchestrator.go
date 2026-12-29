@@ -987,36 +987,9 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 		totalRows, _ := o.sourceAdapter.GetRowCount(ctx, tableName)
 		o.log("INFO", tableName, fmt.Sprintf("开始迁移数据, 总行数: %d", totalRows))
 
-		batchSize := o.config.BatchSize
-		if batchSize <= 0 {
-			batchSize = 5000
-		}
-
-		// 大字段自适应：表含 BLOB/TEXT/JSON/CLOB 列时减小批量，避免 OOM。
-		// 每行可能携带数 MB 的 LOB 数据，5000 行 × 1MB = 5GB 会触发 OOM。
-		// 默认降至 200 行；COPY 流式写入（v2.1.5 起）整批一次传输、
-		// 内存占用低于参数化 INSERT，可通过 LobBatchSize 配置调大提速。
-		lobLimit := 200
-		if o.config.LobBatchSize > 0 {
-			lobLimit = o.config.LobBatchSize
-		}
-		hasLOB := false
-		for _, c := range schema.Columns {
-			switch typeconv.Normalize(c.BaseType) {
-			case typeconv.KindBlob, typeconv.KindText, typeconv.KindJSON:
-				hasLOB = true
-			}
-			// 扩展类型（如 PostGIS geometry）的十六进制文本编码可能很大，同样按大字段处理
-			if c.ExactType {
-				hasLOB = true
-			}
-			if hasLOB {
-				break
-			}
-		}
-		if hasLOB && batchSize > lobLimit {
-			o.log("INFO", tableName, fmt.Sprintf("检测到大字段列(LOB)，批量大小 %d → %d 以控制内存（可在迁移选项中调整）", batchSize, lobLimit))
-			batchSize = lobLimit
+		batchSize, hasLOB := effectiveBatchSize(o.config, schema)
+		if hasLOB && o.config.BatchSize > batchSize {
+			o.log("INFO", tableName, fmt.Sprintf("检测到大字段列(LOB)，批量大小 %d → %d 以控制内存（可在迁移选项中调整）", o.config.BatchSize, batchSize))
 		}
 
 		// 主键游标分页优先级：单列主键 keyset > 复合主键行值比较 keyset
@@ -1090,7 +1063,7 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 		// 段数取并发表数配置（clamp 2~8），段间行不相交可安全并发写入。
 		if segReader, okSeg := o.sourceAdapter.(types.SegmentParallelReader); okSeg &&
 			len(pkCols) > 0 && totalRows >= segmentParallelMinRows {
-			rows, err := o.migrateTableParallel(ctx, segReader, tableName, targetName, pkCols, totalRows)
+			rows, err := o.migrateTableParallel(ctx, segReader, tableName, targetName, pkCols, totalRows, batchSize)
 			if err != nil {
 				return processed, err
 			}
@@ -1235,6 +1208,39 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 	return processed, nil
 }
 
+// effectiveBatchSize 统一计算串行与并行迁移的批量大小及 LOB 内存保护。
+func effectiveBatchSize(config types.MigrationConfig, schema types.TableSchema) (int, bool) {
+	batchSize := config.BatchSize
+	if batchSize <= 0 {
+		batchSize = 5000
+	}
+
+	hasLOB := false
+	for _, column := range schema.Columns {
+		switch typeconv.Normalize(column.BaseType) {
+		case typeconv.KindBlob, typeconv.KindText, typeconv.KindJSON:
+			hasLOB = true
+		}
+		if column.ExactType {
+			hasLOB = true
+		}
+		if hasLOB {
+			break
+		}
+	}
+
+	if hasLOB {
+		lobLimit := config.LobBatchSize
+		if lobLimit <= 0 {
+			lobLimit = 200
+		}
+		if batchSize > lobLimit {
+			batchSize = lobLimit
+		}
+	}
+	return batchSize, hasLOB
+}
+
 // segmentParallelMinRows 单表并行分段的行数阈值：NTILE 切分要全表扫一遍
 // 主键，小表上切分成本高于收益，行数不足时走串行流水线。
 const segmentParallelMinRows = 50000
@@ -1244,7 +1250,7 @@ const segmentParallelMinRows = 50000
 // 段间行不相交（(prev, cur] 半开区间）可安全并发写入；
 // 任一段失败即整表失败，其余段跑完后返回首个错误。
 func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types.SegmentParallelReader,
-	tableName, targetName string, pkCols []string, totalRows int64) (int64, error) {
+	tableName, targetName string, pkCols []string, totalRows int64, batchSize int) (int64, error) {
 
 	segments := o.config.Concurrency
 	if segments < 2 {
@@ -1275,10 +1281,21 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 		}
 	}
 
+	parallelCtx, cancelParallel := context.WithCancel(ctx)
+	defer cancelParallel()
+
 	var mu sync.Mutex
 	var processed int64
 	var firstErr error
 	var wg sync.WaitGroup
+	recordSegmentError := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancelParallel()
+		}
+		mu.Unlock()
+	}
 
 	// 段 worker：段间并行 + 段内双缓冲流水线（producer 预读下一批与
 	// consumer 写当前批重叠），单段吞吐同样趋近读取/写入较大者
@@ -1290,7 +1307,7 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 		go func(segIdx int, start, end []any) {
 			defer wg.Done()
 
-			segCtx, segCancel := context.WithCancel(ctx)
+			segCtx, segCancel := context.WithCancel(parallelCtx)
 			defer segCancel()
 
 			type segBatch struct {
@@ -1310,12 +1327,15 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 					if segCtx.Err() != nil {
 						return
 					}
-					rows, err := segReader.ReadDataSegment(segCtx, tableName, pkCols, lastKeys, end, o.config.BatchSize)
+					rows, err := segReader.ReadDataSegment(segCtx, tableName, pkCols, lastKeys, end, batchSize)
 					if err != nil {
 						if segCtx.Err() != nil {
 							return // 取消中断不算失败
 						}
-						batches <- segBatch{err: fmt.Errorf("读取数据失败: %w", err)}
+						select {
+						case batches <- segBatch{err: fmt.Errorf("读取数据失败: %w", err)}:
+						case <-segCtx.Done():
+						}
 						return
 					}
 					if len(rows) == 0 {
@@ -1339,7 +1359,10 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 					for i, c := range pkCols {
 						v := last[c]
 						if v == nil {
-							batches <- segBatch{err: fmt.Errorf("主键列 %s 存在 NULL 值，无法使用游标分页", c)}
+							select {
+							case batches <- segBatch{err: fmt.Errorf("主键列 %s 存在 NULL 值，无法使用游标分页", c)}:
+							case <-segCtx.Done():
+							}
 							return
 						}
 						lastKeys[i] = v
@@ -1356,19 +1379,15 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 			// consumer：写入 + 进度汇总
 			for br := range batches {
 				if br.err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("段 %d: %w", segIdx+1, br.err)
+					if parallelCtx.Err() == nil {
+						recordSegmentError(fmt.Errorf("段 %d: %w", segIdx+1, br.err))
 					}
-					mu.Unlock()
 					return
 				}
-				if err := o.targetAdapter.WriteData(ctx, targetName, columns, br.rows); err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("段 %d 写入失败: %w", segIdx+1, err)
+				if err := o.targetAdapter.WriteData(segCtx, targetName, columns, br.rows); err != nil {
+					if parallelCtx.Err() == nil {
+						recordSegmentError(fmt.Errorf("段 %d 写入失败: %w", segIdx+1, err))
 					}
-					mu.Unlock()
 					return
 				}
 				mu.Lock()
