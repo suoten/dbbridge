@@ -809,6 +809,14 @@ func backupTimestampFromName(name string) (string, error) {
 // 否则恢复时无法可靠还原原始名称；遇到超长名称时必须在任何 DDL 前失败。
 const pgMaxIdentifierBytes = 63
 
+// formatPGBackupTimestamp emits a fixed-width nanosecond token. Go's time
+// layout syntax only recognizes fractional seconds after a dot or comma, so
+// formatting with an underscore before nine zeros would emit literal zeros.
+func formatPGBackupTimestamp(now time.Time) string {
+	utc := now.UTC()
+	return fmt.Sprintf("%s_%09d", utc.Format("20060102_150405"), utc.Nanosecond())
+}
+
 func pgBackupIdentifier(originalName, token string) (string, error) {
 	name := fmt.Sprintf("_bak_%s_%s", originalName, token)
 	if len([]byte(name)) > pgMaxIdentifierBytes {
@@ -832,7 +840,7 @@ func (a *Base) backupTableAt(ctx context.Context, tableName string, now time.Tim
 	schemaName, table := types.SplitQualified(tableName)
 	// 纳秒级 UTC 批次令同一秒内连续备份拥有不同名称；名称超限时明确拒绝，
 	// 不让 PostgreSQL 自动截断后造成备份覆盖或无法恢复。
-	ts := now.UTC().Format("20060102_150405_000000000")
+	ts := formatPGBackupTimestamp(now)
 	backupName, err := pgBackupIdentifier(table, ts)
 	if err != nil {
 		return "", fmt.Errorf("%s: 生成备份表名失败: %w", a.brand(), err)

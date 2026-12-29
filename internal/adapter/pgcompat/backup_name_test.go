@@ -1,7 +1,21 @@
+func TestFormatPGBackupTimestampPreservesNanoseconds(t *testing.T) {
+	instant := time.Date(2026, time.December, 29, 10, 11, 12, 123456789, time.FixedZone("UTC+8", 8*60*60))
+	got := formatPGBackupTimestamp(instant)
+	if want := "20261229_021112_123456789"; got != want {
+		t.Fatalf("formatPGBackupTimestamp() = %q, want %q", got, want)
+	}
+	first := formatPGBackupTimestamp(time.Date(2026, time.December, 29, 10, 11, 12, 1, time.UTC))
+	second := formatPGBackupTimestamp(time.Date(2026, time.December, 29, 10, 11, 12, 2, time.UTC))
+	if first == second {
+		t.Fatalf("distinct nanoseconds generated the same token: %q", first)
+	}
+}
+
 package pgcompat
 
 import (
 	"strings"
+	"time"
 	"testing"
 
 	types "dbbridge/pkg"
