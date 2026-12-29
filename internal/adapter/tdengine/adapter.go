@@ -370,8 +370,8 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(originalName))); err != nil {
 		if targetExists {
-			if err := dropTable(rollbackName); err != nil {
-				return fmt.Errorf("TDengine: drop target %q failed: %v; rollback snapshot %q cleanup failed: %w", originalName, err, rollbackName, err)
+			if cleanupErr := dropTable(rollbackName); cleanupErr != nil {
+				return fmt.Errorf("TDengine: drop target %q failed: %v; rollback snapshot %q cleanup failed: %w", originalName, err, rollbackName, cleanupErr)
 			}
 		}
 		return cleanupStaging(fmt.Errorf("TDengine: drop target %q failed: %w", originalName, err))
