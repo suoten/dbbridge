@@ -19,6 +19,7 @@ NC='\033[0m' # No Color
 APP_NAME="DBBridge"
 APP_USER="dbbridge"
 APP_DIR="/opt/dbbridge"
+DATA_DIR="/var/lib/dbbridge"
 APP_BIN="${APP_DIR}/dbbridge"
 PID_FILE="/var/run/dbbridge.pid"
 LOG_DIR="/var/log/dbbridge"
@@ -272,6 +273,9 @@ Type=simple
 User=${APP_USER}
 Group=${APP_USER}
 WorkingDirectory=${WORK_DIR}
+User=${APP_USER}
+Group=${APP_USER}
+Environment=XDG_CONFIG_HOME=${DATA_DIR}
 ExecStart=${APP_BIN} --web --host 127.0.0.1 --port ${WEB_PORT}
 ExecStop=/bin/kill -TERM \$MAINPID
 Restart=on-failure
@@ -288,13 +292,14 @@ NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=true
 PrivateTmp=true
+ReadWritePaths=${DATA_DIR} ${LOG_DIR} ${APP_DIR}
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-    mkdir -p "$LOG_DIR"
-    chown -R "$APP_USER":"$APP_USER" "$LOG_DIR" "$APP_DIR" "$WORK_DIR"
+    mkdir -p "$LOG_DIR" "$DATA_DIR"
+    chown -R "$APP_USER":"$APP_USER" "$LOG_DIR" "$APP_DIR" "$WORK_DIR" "$DATA_DIR"
 
     systemctl daemon-reload
     systemctl enable dbbridge
