@@ -1,0 +1,120 @@
+package pgcompat
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	types "dbbridge/pkg"
+
+	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
+)
+
+// TestEmbeddedPGBackupRestoreAtomic exercises real PostgreSQL transactional
+// backup/restore behavior, including rollback when a dependent view blocks DROP.
+func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
+	if !strings.EqualFold(envOr("DBBRIDGE_TEST_EMBEDDED_PG", ""), "1") {
+		t.Skip("跳过嵌入式 PG 测试（设置 DBBRIDGE_TEST_EMBEDDED_PG=1 启用）")
+	}
+	ctx := context.Background()
+	runtimePath := filepath.Join(os.TempDir(), "dbbridge-pg-restore-atomic")
+	_ = os.RemoveAll(runtimePath)
+
+	ep := embeddedpostgres.NewDatabase(embeddedpostgres.DefaultConfig().
+		Username("postgres").
+		Password("pgpass").
+		Database("dbbridge_restore").
+		Port(54330).
+		Locale("C").
+		RuntimePath(runtimePath))
+	if err := ep.Start(); err != nil {
+		t.Fatalf("启动嵌入式 PG 失败: %v", err)
+	}
+	defer func() {
+		_ = ep.Stop()
+		_ = os.RemoveAll(runtimePath)
+	}()
+
+	pg := New("postgres")
+	if err := pg.Connect(ctx, types.ConnectionConfig{
+		Host: "127.0.0.1", Port: 54330, Username: "postgres", Password: "pgpass",
+		Database: "dbbridge_restore",
+	}); err != nil {
+		t.Fatalf("连接 PG 失败: %v", err)
+	}
+	defer pg.Close()
+
+	exec := func(statement string) {
+		t.Helper()
+		if err := pg.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("执行 SQL 失败: %v (SQL: %s)", err, statement)
+		}
+	}
+
+	exec(`CREATE TABLE restore_atomic (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`)
+	exec(`INSERT INTO restore_atomic VALUES (1, 'backup-value')`)
+	backupName, err := pg.BackupTable(ctx, "restore_atomic")
+	if err != nil {
+		t.Fatalf("备份普通表失败: %v", err)
+	}
+	exec(`CREATE TABLE restore_atomic (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`)
+	exec(`INSERT INTO restore_atomic VALUES (1, 'replacement-value')`)
+	exec(`CREATE VIEW restore_atomic_view AS SELECT * FROM restore_atomic`)
+
+	if err := pg.RestoreFromBackup(ctx, backupName, "restore_atomic"); err == nil {
+		t.Fatal("目标表存在依赖视图时，恢复应失败")
+	}
+	var currentValue string
+	if err := pg.db.QueryRowContext(ctx, `SELECT value FROM restore_atomic WHERE id = 1`).Scan(&currentValue); err != nil {
+		t.Fatalf("恢复失败后读取当前表失败: %v", err)
+	}
+	if currentValue != "replacement-value" {
+		t.Fatalf("恢复失败后当前表数据 = %q，目标表应保持原状", currentValue)
+	}
+	if exists, err := pg.TableExists(ctx, backupName); err != nil || !exists {
+		t.Fatalf("恢复失败后备份应保留，exists=%v err=%v", exists, err)
+	}
+	exec(`DROP VIEW restore_atomic_view`)
+	if err := pg.RestoreFromBackup(ctx, backupName, "restore_atomic"); err != nil {
+		t.Fatalf("解除依赖后恢复普通表失败: %v", err)
+	}
+	if err := pg.db.QueryRowContext(ctx, `SELECT value FROM restore_atomic WHERE id = 1`).Scan(&currentValue); err != nil {
+		t.Fatalf("读取恢复后的表失败: %v", err)
+	}
+	if currentValue != "backup-value" {
+		t.Fatalf("恢复后的值 = %q, want backup-value", currentValue)
+	}
+
+	exec(`CREATE TABLE restore_partitioned (id INTEGER, bucket INTEGER) PARTITION BY RANGE (bucket)`)
+	exec(`CREATE TABLE restore_partitioned_p0 PARTITION OF restore_partitioned FOR VALUES FROM (0) TO (10)`)
+	exec(`CREATE TABLE restore_partitioned_p1 PARTITION OF restore_partitioned FOR VALUES FROM (10) TO (20)`)
+	exec(`INSERT INTO restore_partitioned VALUES (1, 1), (2, 11)`)
+	partitionBackup, err := pg.BackupTable(ctx, "restore_partitioned")
+	if err != nil {
+		t.Fatalf("备份分区表失败: %v", err)
+	}
+	exec(`CREATE TABLE restore_partitioned (id INTEGER, bucket INTEGER) PARTITION BY RANGE (bucket)`)
+	exec(`CREATE TABLE restore_partitioned_p0 PARTITION OF restore_partitioned FOR VALUES FROM (0) TO (10)`)
+	exec(`CREATE TABLE restore_partitioned_p1 PARTITION OF restore_partitioned FOR VALUES FROM (10) TO (20)`)
+	exec(`INSERT INTO restore_partitioned VALUES (9, 2)`)
+	if err := pg.RestoreFromBackup(ctx, partitionBackup, "restore_partitioned"); err != nil {
+		t.Fatalf("恢复分区表失败: %v", err)
+	}
+	var rows int
+	if err := pg.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM restore_partitioned`).Scan(&rows); err != nil {
+		t.Fatalf("统计恢复后的分区表失败: %v", err)
+	}
+	if rows != 2 {
+		t.Fatalf("恢复后的分区表行数 = %d, want 2", rows)
+	}
+	for _, name := range []string{"restore_partitioned_p0", "restore_partitioned_p1"} {
+		if exists, err := pg.TableExists(ctx, name); err != nil || !exists {
+			t.Fatalf("恢复后分区 %s 不存在，exists=%v err=%v", name, exists, err)
+		}
+	}
+	t.Logf("普通表备份 %s 和分区表备份 %s 已成功恢复", backupName, partitionBackup)
+	_ = fmt.Sprintf("%s", backupName)
+}
