@@ -326,14 +326,14 @@ type MigrationReport struct {
 
 // TableReport 单表迁移报告
 type TableReport struct {
-	TableName   string `json:"tableName"`
-	Rows        int64  `json:"rows"`
-	Status      string `json:"status"` // "success", "failed", "skipped", "rolled_back"
+	TableName     string `json:"tableName"`
+	Rows          int64  `json:"rows"`
+	Status        string `json:"status"` // "success", "failed", "skipped", "rolled_back"
 	Error         string `json:"error,omitempty"`
 	RollbackError string `json:"rollbackError,omitempty"` // 自动回滚失败原因（保留原始迁移错误）
 	Duration      string `json:"duration"`
-	BackupTable string `json:"backupTable,omitempty"` // 备份表名（如果有）
-	RolledBack  bool   `json:"rolledBack,omitempty"`  // 是否已回滚
+	BackupTable   string `json:"backupTable,omitempty"` // 备份表名（如果有）
+	RolledBack    bool   `json:"rolledBack,omitempty"`  // 是否已回滚
 }
 
 // BackupInfo 单表备份信息
