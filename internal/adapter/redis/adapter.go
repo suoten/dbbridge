@@ -382,7 +382,6 @@ func validateRedisRestoreNames(backupName, originalName string) error {
 	return nil
 }
 
-
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
 	return a.backupTableAt(ctx, tableName, time.Now())
 }

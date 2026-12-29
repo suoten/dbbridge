@@ -18,6 +18,7 @@ func TestIsValidRedisBackupName(t *testing.T) {
 		{name: "_bak_orders_20260230_021112_123456789", want: false},
 		{name: "_bak_orders_20261229_251112_123456789", want: false},
 		{name: "_bak_orders_20261229_021112_12345678", want: false},
+		{name: "_bak_orders_20261229_021112_12345678x", want: false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := isValidRedisBackupName(tt.name); got != tt.want {
