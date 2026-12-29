@@ -189,14 +189,34 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 }
 
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405"))
-	a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(backupName), escapeIdent(tableName)))
+	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405_000000000"))
+	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(backupName), escapeIdent(tableName))); err != nil {
+		return "", fmt.Errorf("TDengine: create backup for %q failed: %w", tableName, err)
+	}
 	return backupName, nil
 }
 
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(originalName)))
-	a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(originalName), escapeIdent(backupName)))
+	// Stage a complete copy first. If the backup is missing or cannot be read,
+	// the live table remains untouched. Keep the staging table if final creation
+	// fails so the data remains available for a retry/manual recovery.
+	stagingName := fmt.Sprintf("_dbbridge_restore_%d", time.Now().UnixNano())
+	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(stagingName), escapeIdent(backupName))); err != nil {
+		return fmt.Errorf("TDengine: prepare restore from backup %q failed; target %q was not changed: %w", backupName, originalName, err)
+	}
+	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(originalName))); err != nil {
+		_, cleanupErr := a.db.ExecContext(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(stagingName)))
+		if cleanupErr != nil {
+			return fmt.Errorf("TDengine: drop target %q failed: %w; staging table %q cleanup failed: %v", originalName, err, stagingName, cleanupErr)
+		}
+		return fmt.Errorf("TDengine: drop target %q failed: %w", originalName, err)
+	}
+	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(originalName), escapeIdent(stagingName))); err != nil {
+		return fmt.Errorf("TDengine: recreate target %q failed: %w; staged recovery data remains in %q", originalName, err, stagingName)
+	}
+	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(stagingName))); err != nil {
+		return fmt.Errorf("TDengine: restore completed but staging table %q cleanup failed: %w", stagingName, err)
+	}
 	return nil
 }
 

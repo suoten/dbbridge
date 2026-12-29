@@ -135,64 +135,160 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 	return count > 0, nil
 }
 
-func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405"))
-	// Redis 备份：将所有 key 前缀替换
-	pattern := tableName + ":*"
-	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
-	for iter.Next(ctx) {
-		oldKey := iter.Val()
-		newKey := strings.Replace(oldKey, tableName+":", backupName+":", 1)
-		// 用 DUMP + RESTORE 复制
-		dump, err := a.client.Dump(ctx, oldKey).Result()
-		if err != nil {
-			continue
-		}
-		ttl, _ := a.client.PTTL(ctx, oldKey).Result()
-		a.client.RestoreReplace(ctx, newKey, ttl, dump)
-	}
-	return backupName, iter.Err()
+type redisBackupEntry struct {
+	backupKey string
+	targetKey string
+	dump      string
+	ttl       time.Duration
 }
 
-func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	// 删除原 key，将备份 key 改回原名
-	pattern := originalName + ":*"
-	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
-	var keysToDelete []string
-	for iter.Next(ctx) {
-		keysToDelete = append(keysToDelete, iter.Val())
-	}
-	if len(keysToDelete) > 0 {
-		a.client.Del(ctx, keysToDelete...)
-	}
-	// 恢复
-	bakPattern := backupName + ":*"
-	bakIter := a.client.Scan(ctx, 0, bakPattern, 1000).Iterator()
-	for bakIter.Next(ctx) {
-		oldKey := bakIter.Val()
-		newKey := strings.Replace(oldKey, backupName+":", originalName+":", 1)
-		dump, err := a.client.Dump(ctx, oldKey).Result()
-		if err != nil {
-			continue
-		}
-		ttl, _ := a.client.PTTL(ctx, oldKey).Result()
-		a.client.RestoreReplace(ctx, newKey, ttl, dump)
-		a.client.Del(ctx, oldKey)
-	}
-	return bakIter.Err()
-}
-
-func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
-	pattern := backupName + ":*"
+func (a *Adapter) scanKeys(ctx context.Context, pattern string) ([]string, error) {
 	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
 	var keys []string
 	for iter.Next(ctx) {
 		keys = append(keys, iter.Val())
 	}
-	if len(keys) > 0 {
-		a.client.Del(ctx, keys...)
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("Redis: scan %q failed: %w", pattern, err)
 	}
-	return iter.Err()
+	return keys, nil
+}
+
+func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName string) ([]redisBackupEntry, error) {
+	keys, err := a.scanKeys(ctx, backupName+":*")
+	if err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("Redis: backup %q contains no keys; refusing to replace target", backupName)
+	}
+	entries := make([]redisBackupEntry, 0, len(keys))
+	for _, backupKey := range keys {
+		ttl, err := a.client.PTTL(ctx, backupKey).Result()
+		if err != nil {
+			return nil, fmt.Errorf("Redis: read TTL for backup key %q failed: %w", backupKey, err)
+		}
+		if ttl == -2*time.Nanosecond {
+			return nil, fmt.Errorf("Redis: backup key %q expired during restore preparation", backupKey)
+		}
+		dump, err := a.client.Dump(ctx, backupKey).Result()
+		if err != nil {
+			return nil, fmt.Errorf("Redis: dump backup key %q failed: %w", backupKey, err)
+		}
+		if dump == "" {
+			return nil, fmt.Errorf("Redis: backup key %q returned an empty DUMP payload", backupKey)
+		}
+		// RESTORE uses zero to mean no expiration; Redis PTTL reports -1 for
+		// persistent keys, so normalize every negative non-missing TTL to zero.
+		if ttl < 0 {
+			ttl = 0
+		}
+		suffix := strings.TrimPrefix(backupKey, backupName+":")
+		entries = append(entries, redisBackupEntry{
+			backupKey: backupKey,
+			targetKey: targetName + ":" + suffix,
+			dump: dump,
+			ttl: ttl,
+		})
+	}
+	return entries, nil
+}
+
+func (a *Adapter) cleanupBackup(ctx context.Context, backupName string) error {
+	keys, err := a.scanKeys(ctx, backupName+":*")
+	if err != nil {
+		return err
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	if err := a.client.Del(ctx, keys...).Err(); err != nil {
+		return fmt.Errorf("Redis: cleanup partial backup %q failed: %w", backupName, err)
+	}
+	return nil
+}
+
+func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
+	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405_000000000"))
+	keys, err := a.scanKeys(ctx, tableName+":*")
+	if err != nil {
+		return "", err
+	}
+	for _, oldKey := range keys {
+		newKey := backupName + ":" + strings.TrimPrefix(oldKey, tableName+":")
+		ttl, err := a.client.PTTL(ctx, oldKey).Result()
+		if err != nil {
+			return "", fmt.Errorf("Redis: read TTL for key %q failed: %w", oldKey, err)
+		}
+		if ttl == -2*time.Nanosecond {
+			return "", fmt.Errorf("Redis: key %q expired during backup", oldKey)
+		}
+		dump, err := a.client.Dump(ctx, oldKey).Result()
+		if err != nil {
+			return "", fmt.Errorf("Redis: dump key %q failed: %w", oldKey, err)
+		}
+		if dump == "" {
+			return "", fmt.Errorf("Redis: key %q returned an empty DUMP payload", oldKey)
+		}
+		if ttl < 0 {
+			ttl = 0
+		}
+		if err := a.client.RestoreReplace(ctx, newKey, ttl, dump).Err(); err != nil {
+			cleanupErr := a.cleanupBackup(context.Background(), backupName)
+			if cleanupErr != nil {
+				return "", fmt.Errorf("Redis: backup key %q failed: %w; %v", newKey, err, cleanupErr)
+			}
+			return "", fmt.Errorf("Redis: backup key %q failed: %w", newKey, err)
+		}
+	}
+	return backupName, nil
+}
+
+func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+	// Read and validate every backup payload before touching the live keyspace.
+	entries, err := a.readBackupEntries(ctx, backupName, originalName)
+	if err != nil {
+		return err
+	}
+	keysToDelete, err := a.scanKeys(ctx, originalName+":*")
+	if err != nil {
+		return err
+	}
+
+	// Redis MULTI/EXEC ensures the target deletion, key restoration, and backup
+	// cleanup are committed together. Any command error is returned to caller.
+	_, err = a.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		if len(keysToDelete) > 0 {
+			pipe.Del(ctx, keysToDelete...)
+		}
+		for _, entry := range entries {
+			pipe.RestoreReplace(ctx, entry.targetKey, entry.ttl, entry.dump)
+		}
+		backupKeys := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			backupKeys = append(backupKeys, entry.backupKey)
+		}
+		pipe.Del(ctx, backupKeys...)
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("Redis: transactional restore %q to %q failed: %w", backupName, originalName, err)
+	}
+	return nil
+}
+
+func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
+	keys, err := a.scanKeys(ctx, backupName+":*")
+	if err != nil {
+		return err
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	if err := a.client.Del(ctx, keys...).Err(); err != nil {
+		return fmt.Errorf("Redis: delete backup %q failed: %w", backupName, err)
+	}
+	return nil
 }
 
 func (a *Adapter) GenerateCreateTableDDL(table types.TableSchema) (string, error) {
