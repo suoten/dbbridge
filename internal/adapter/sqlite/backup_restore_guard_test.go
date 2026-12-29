@@ -148,6 +148,72 @@ func TestRestoreFromBackupPreservesForeignKeyRelationships(t *testing.T) {
 	}
 }
 
+func TestRestorePreservesIndexesTriggersAndViews(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+
+	for _, stmt := range []string{
+		"CREATE TABLE inventory (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)",
+		"CREATE UNIQUE INDEX inventory_sku_unique ON inventory(sku)",
+		"CREATE TABLE inventory_audit (inventory_id INTEGER NOT NULL, action TEXT NOT NULL)",
+		"CREATE TRIGGER inventory_insert_audit AFTER INSERT ON inventory BEGIN INSERT INTO inventory_audit(inventory_id, action) VALUES (NEW.id, 'insert'); END",
+		"CREATE VIEW inventory_view AS SELECT id, sku FROM inventory",
+		"INSERT INTO inventory(id, sku) VALUES (1, 'original-sku')",
+	} {
+		if err := a.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	backupName, err := a.BackupTable(ctx, "inventory")
+	if err != nil {
+		t.Fatalf("backup inventory: %v", err)
+	}
+	if err := a.ExecContext(ctx, "CREATE TABLE inventory (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)"); err != nil {
+		t.Fatalf("create replacement inventory: %v", err)
+	}
+	if err := a.ExecContext(ctx, "CREATE INDEX inventory_replacement_sku ON inventory(sku)"); err != nil {
+		t.Fatalf("create replacement index: %v", err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO inventory(id, sku) VALUES (2, 'replacement-sku')"); err != nil {
+		t.Fatalf("insert replacement inventory: %v", err)
+	}
+
+	if err := a.RestoreFromBackup(ctx, backupName, "inventory"); err != nil {
+		t.Fatalf("restore inventory: %v", err)
+	}
+
+	var sku string
+	if err := a.db.QueryRowContext(ctx, "SELECT sku FROM inventory WHERE id=1").Scan(&sku); err != nil || sku != "original-sku" {
+		t.Fatalf("restored inventory data mismatch: sku=%q err=%v", sku, err)
+	}
+	var indexCount int
+	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='inventory_sku_unique' AND tbl_name='inventory'").Scan(&indexCount); err != nil {
+		t.Fatalf("check restored unique index: %v", err)
+	}
+	if indexCount != 1 {
+		t.Fatalf("restored unique index count = %d, want 1", indexCount)
+	}
+	var triggerCount int
+	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='inventory_insert_audit' AND tbl_name='inventory'").Scan(&triggerCount); err != nil {
+		t.Fatalf("check restored trigger: %v", err)
+	}
+	if triggerCount != 1 {
+		t.Fatalf("restored trigger count = %d, want 1", triggerCount)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO inventory(id, sku) VALUES (3, 'trigger-check')"); err != nil {
+		t.Fatalf("insert through restored trigger: %v", err)
+	}
+	var auditAction string
+	if err := a.db.QueryRowContext(ctx, "SELECT action FROM inventory_audit WHERE inventory_id=3").Scan(&auditAction); err != nil || auditAction != "insert" {
+		t.Fatalf("restored trigger did not fire: action=%q err=%v", auditAction, err)
+	}
+	var viewSKU string
+	if err := a.db.QueryRowContext(ctx, "SELECT sku FROM inventory_view WHERE id=1").Scan(&viewSKU); err != nil || viewSKU != "original-sku" {
+		t.Fatalf("restored view did not resolve original table: sku=%q err=%v", viewSKU, err)
+	}
+}
+
 func TestBackupTableUsesNanosecondTimestamp(t *testing.T) {
 	ctx := context.Background()
 	a := newTestAdapter(t)
