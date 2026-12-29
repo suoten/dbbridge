@@ -331,15 +331,19 @@ func TestRedisRestorePromotionRejectsConcurrentTargetMutation(t *testing.T) {
 			if err == nil {
 				t.Fatal("promotion must reject a changed target or backup snapshot")
 			}
-			if got, getErr := client.Get(ctx, "orders:1").Result(); getErr != nil || got != "concurrent-write" && scenario == "target" {
-				if scenario == "target" {
-					t.Fatalf("concurrent target write was overwritten: value=%q err=%v", got, getErr)
-				}
+			wantTarget := "before"
+			if scenario == "target" {
+				wantTarget = "concurrent-write"
 			}
+			if got, getErr := client.Get(ctx, "orders:1").Result(); getErr != nil || got != wantTarget {
+				t.Fatalf("target changed unexpectedly after rejected promotion: value=%q err=%v want=%q", got, getErr, wantTarget)
+			}
+			wantBackup := "backup-before"
 			if scenario == "backup" {
-				if got, getErr := client.Get(ctx, "backup:1").Result(); getErr != nil || got != "concurrent-backup-change" {
-					t.Fatalf("concurrent backup change was deleted: value=%q err=%v", got, getErr)
-				}
+				wantBackup = "concurrent-backup-change"
+			}
+			if got, getErr := client.Get(ctx, "backup:1").Result(); getErr != nil || got != wantBackup {
+				t.Fatalf("backup changed unexpectedly after rejected promotion: value=%q err=%v want=%q", got, getErr, wantBackup)
 			}
 			if got, getErr := client.Get(ctx, "stage:1").Result(); getErr != nil || got != "restored" {
 				t.Fatalf("staging key should remain after rejected promotion: value=%q err=%v", got, getErr)

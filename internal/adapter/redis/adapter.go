@@ -545,7 +545,9 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 			continue // The key expired between SCAN and DUMP.
 		}
 		if dumpErr != nil {
-			_ = a.cleanupRedisStagingKeys(stagingKeys)
+			if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
+				return fmt.Errorf("Redis: snapshot target key %q before restore failed: %w (staging cleanup failed: %v)", key, dumpErr, cleanupErr)
+			}
 			return fmt.Errorf("Redis: snapshot target key %q before restore failed: %w", key, dumpErr)
 		}
 		targetSnapshots[key] = dump
