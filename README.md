@@ -337,7 +337,7 @@ location / {
 
 3. **保存 → 重启 Nginx**
 
-4. **启用访问认证**：在 Nginx `server` 块内添加 `auth_basic "DBBridge";` 与 `auth_basic_user_file /etc/nginx/.htpasswd-dbbridge;`，并使用 `htpasswd -c /etc/nginx/.htpasswd-dbbridge <用户名>` 创建账号（需要 `apache2-utils`/`httpd-tools`）。
+4. **启用访问认证**（`baota-proxy.sh` 会交互创建账号；手动配置时）：在 Nginx `server` 块内添加 `auth_basic "DBBridge";` 与 `auth_basic_user_file /etc/nginx/.htpasswd-dbbridge;`，并使用 `htpasswd -cB /etc/nginx/.htpasswd-dbbridge <用户名>` 创建账号（需要 `apache2-utils`/`httpd-tools`）。
 5. **（建议）申请 SSL 证书**：站点设置 → SSL → Let's Encrypt → 申请
 
 </details>
