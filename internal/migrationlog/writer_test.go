@@ -3,6 +3,7 @@ package migrationlog
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -47,5 +48,39 @@ func TestWriterRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(content, "[ERROR] : 包含\n换行的错误详情") {
 		t.Errorf("无表名/多行错误日志格式不符:\n%s", content)
+	}
+}
+
+func TestWriterFilesAreUniqueAndPrivate(t *testing.T) {
+	first, err := NewWriter()
+	if err != nil {
+		t.Fatalf("创建第一个日志文件失败: %v", err)
+	}
+	defer first.Close()
+
+	second, err := NewWriter()
+	if err != nil {
+		t.Fatalf("创建第二个日志文件失败: %v", err)
+	}
+	defer second.Close()
+
+	if first.Path() == second.Path() {
+		t.Fatalf("并发迁移日志不应复用同一路径: %s", first.Path())
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(first.Path())
+		if err != nil {
+			t.Fatalf("读取日志文件权限失败: %v", err)
+		}
+		if info.Mode().Perm()&0077 != 0 {
+			t.Errorf("日志文件权限过宽: %o，期望仅所有者可访问", info.Mode().Perm())
+		}
+		dirInfo, err := os.Stat(filepath.Dir(first.Path()))
+		if err != nil {
+			t.Fatalf("读取日志目录权限失败: %v", err)
+		}
+		if dirInfo.Mode().Perm()&0077 != 0 {
+			t.Errorf("日志目录权限过宽: %o，期望仅所有者可访问", dirInfo.Mode().Perm())
+		}
 	}
 }
