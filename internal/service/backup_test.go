@@ -58,6 +58,38 @@ func TestDeleteBackupRejectsNonBackupName(t *testing.T) {
 }
 
 // TestRestoreTableRejectsNonBackupName RestoreTable 同样必须校验
+func TestBackupNameParsingSupportsNanosecondBatches(t *testing.T) {
+	tests := []struct {
+		name string
+		want string
+	}{
+		{name: "_bak_users_20260915_120000", want: "users"},
+		{name: "_bak_orders_archive_20261229_101112_123456789", want: "orders_archive"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if !isValidBackupName(tc.name) {
+				t.Fatalf("generated backup name rejected: %q", tc.name)
+			}
+			if got := ParseBackupName(tc.name); got != tc.want {
+				t.Fatalf("ParseBackupName(%q) = %q, want %q", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBackupNameParsingRejectsMalformedNanosecondBatch(t *testing.T) {
+	for _, name := range []string{
+		"_bak_users_20261229_101112_123",
+		"_bak_users_20261229_101112_1234567890",
+		"_bak_users_20261229_101112_abcdefghi",
+	} {
+		if isValidBackupName(name) {
+			t.Errorf("malformed backup name accepted: %q", name)
+		}
+	}
+}
+
 func TestRestoreTableRejectsNonBackupName(t *testing.T) {
 	s := NewBackupService()
 	config := types.ConnectionConfig{Type: types.SQLite, Database: ":memory:"}
