@@ -47,11 +47,14 @@ func NewWriter() (*Writer, error) {
 
 // Write 追加一条日志（线程安全；writer 为 nil 时静默跳过，方便调用方省判空）
 func (w *Writer) Write(entry types.LogEntry) {
-	if w == nil || w.file == nil {
+	if w == nil {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.file == nil {
+		return
+	}
 	fmt.Fprintf(w.file, "%s [%s] %s: %s\n", entry.Time, entry.Level, entry.Table, entry.Message)
 }
 
@@ -65,11 +68,14 @@ func (w *Writer) Path() string {
 
 // Close 关闭日志文件
 func (w *Writer) Close() error {
-	if w == nil || w.file == nil {
+	if w == nil {
 		return nil
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil
+	}
 	err := w.file.Close()
 	w.file = nil
 	return err
