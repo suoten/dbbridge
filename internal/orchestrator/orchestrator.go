@@ -1912,32 +1912,59 @@ func (o *Orchestrator) migrateRoutines(ctx context.Context, report *types.Migrat
 // 不会删除 users 表。此方法先尝试用源表名删除，失败后通过 GetTables 查找
 // 目标库中大小写不敏感匹配的实际表名再删除。
 func (o *Orchestrator) dropTargetTable(ctx context.Context, tableName string) error {
-	dropDDL, _ := o.targetAdapter.GenerateDropTableDDL(tableName)
-	if err := o.targetAdapter.ExecContext(ctx, dropDDL); err == nil {
-		// 删除成功，检查表是否真的不存在了（DROP TABLE IF EXISTS 在某些库中
-		// 即使表不存在也不报错，但大小写不匹配时可能"成功"但未实际删除）
-		stillExists, _ := o.targetAdapter.TableExists(ctx, tableName)
-		if !stillExists {
+	dropDDL, err := o.targetAdapter.GenerateDropTableDDL(tableName)
+	if err != nil {
+		return fmt.Errorf("生成删除目标表 SQL 失败: %w", err)
+	}
+	dropErr := o.targetAdapter.ExecContext(ctx, dropDDL)
+	if dropErr == nil {
+		// DROP TABLE IF EXISTS 在某些库中即使未删除也不报错，必须复查元数据。
+		stillExists, existsErr := o.targetAdapter.TableExists(ctx, tableName)
+		if existsErr == nil && !stillExists {
 			return nil
 		}
+		if existsErr != nil {
+			dropErr = fmt.Errorf("删除后检查目标表状态失败: %w", existsErr)
+		} else if stillExists {
+			dropErr = fmt.Errorf("执行删除语句后目标表 %s 仍然存在", tableName)
+		}
 	}
-	// 第一次删除失败或表仍然存在，通过 GetTables 查找实际表名
-	targetTables, err := o.targetAdapter.GetTables(ctx)
-	if err != nil {
-		return fmt.Errorf("查找目标库表列表失败: %w", err)
+
+	// 首次删除失败或表仍存在时，查找数据库返回的实际大小写名称。
+	targetTables, listErr := o.targetAdapter.GetTables(ctx)
+	if listErr != nil {
+		if dropErr != nil {
+			return fmt.Errorf("%w；查找目标库表列表失败: %v", dropErr, listErr)
+		}
+		return fmt.Errorf("查找目标库表列表失败: %w", listErr)
 	}
 	lowerTarget := strings.ToLower(tableName)
-	for _, t := range targetTables {
-		if strings.ToLower(t.Name) == lowerTarget && t.Name != tableName {
-			// 找到大小写不同的实际表名，用实际名称重新删除
-			actualDropDDL, _ := o.targetAdapter.GenerateDropTableDDL(t.Name)
-			if err := o.targetAdapter.ExecContext(ctx, actualDropDDL); err != nil {
-				return fmt.Errorf("删除目标表 %s (实际名 %s) 失败: %w", tableName, t.Name, err)
-			}
-			o.log("INFO", tableName, fmt.Sprintf("目标表大小写不匹配，已用实际名 %s 删除", t.Name))
-			return nil
+	for _, table := range targetTables {
+		if strings.ToLower(table.Name) != lowerTarget {
+			continue
 		}
+		if table.Name == tableName {
+			// 不能把"仍存在的同名表"误判为已清理；这会让迁移失败后留下半成品。
+			return fmt.Errorf("删除目标表 %s 失败，表仍存在: %v", tableName, dropErr)
+		}
+		actualDDL, genErr := o.targetAdapter.GenerateDropTableDDL(table.Name)
+		if genErr != nil {
+			return fmt.Errorf("为目标表 %s (实际名 %s) 生成删除 SQL 失败: %w", tableName, table.Name, genErr)
+		}
+		if execErr := o.targetAdapter.ExecContext(ctx, actualDDL); execErr != nil {
+			return fmt.Errorf("删除目标表 %s (实际名 %s) 失败: %w", tableName, table.Name, execErr)
+		}
+		stillExists, verifyErr := o.targetAdapter.TableExists(ctx, table.Name)
+		if verifyErr != nil {
+			return fmt.Errorf("删除目标表 %s 后验证失败: %w", table.Name, verifyErr)
+		}
+		if stillExists {
+			return fmt.Errorf("删除目标表 %s (实际名 %s) 后表仍然存在", tableName, table.Name)
+		}
+		o.log("INFO", tableName, fmt.Sprintf("目标表大小写不匹配，已用实际名 %s 删除", table.Name))
+		return nil
 	}
-	// 如果没找到匹配的表，说明表可能已被删除，忽略错误
+
+	// 元数据列表已确认不存在匹配表：即使首次 DROP 返回错误，也无需继续清理。
 	return nil
 }
