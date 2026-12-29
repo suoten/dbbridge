@@ -11,12 +11,12 @@ import (
 
 type dropTableTestAdapter struct {
 	types.DatabaseAdapter
-	tables       []types.TableMeta
-	exists       bool
-	generateErr  error
-	execErrors   []error
-	execCalls    int
-	lastDropSQL  string
+	tables      []types.TableMeta
+	exists      bool
+	generateErr error
+	execErrors  []error
+	execCalls   int
+	lastDropSQL string
 }
 
 func (a *dropTableTestAdapter) GenerateDropTableDDL(name string) (string, error) {
@@ -45,8 +45,8 @@ func (a *dropTableTestAdapter) GetTables(context.Context) ([]types.TableMeta, er
 
 func TestDropTargetTableDoesNotHideFailedExactNameDrop(t *testing.T) {
 	adapter := &dropTableTestAdapter{
-		exists:      true,
-		tables:      []types.TableMeta{{Name: "orders"}},
+		exists:     true,
+		tables:     []types.TableMeta{{Name: "orders"}},
 		execErrors: []error{errors.New("permission denied")},
 	}
 	o := NewOrchestrator(types.MigrationConfig{}, nil, nil)
@@ -60,8 +60,8 @@ func TestDropTargetTableDoesNotHideFailedExactNameDrop(t *testing.T) {
 
 func TestDropTargetTableRetriesActualCaseAndVerifies(t *testing.T) {
 	adapter := &dropTableTestAdapter{
-		exists:      true,
-		tables:      []types.TableMeta{{Name: "Orders"}},
+		exists:     true,
+		tables:     []types.TableMeta{{Name: "Orders"}},
 		execErrors: []error{errors.New("table not found"), nil},
 	}
 	o := NewOrchestrator(types.MigrationConfig{}, nil, nil)
