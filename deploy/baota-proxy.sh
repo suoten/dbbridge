@@ -148,7 +148,22 @@ write_nginx_conf() {
     else
         htpasswd -cB "$auth_file" "$auth_user"
     fi
-    chmod 600 "$auth_file"
+    # Nginx worker 需要读取 htpasswd；使用 worker 组权限而不是 600，
+    # 避免认证文件只能由 root 读取导致所有请求认证失败。
+    local nginx_group=""
+    if [[ -f "/www/server/nginx/conf/nginx.conf" ]]; then
+        nginx_group=$(awk '$1 == "user" { gsub(/;/, "", $2); gsub(/;/, "", $3); print ($3 != "" ? $3 : $2); exit }' /www/server/nginx/conf/nginx.conf)
+    fi
+    if [[ -z "$nginx_group" ]] && id www >/dev/null 2>&1; then
+        nginx_group=$(id -gn www)
+    fi
+    if [[ -n "$nginx_group" ]] && getent group "$nginx_group" >/dev/null 2>&1; then
+        chown "root:$nginx_group" "$auth_file"
+        chmod 640 "$auth_file"
+    else
+        chmod 644 "$auth_file"
+        warn "无法识别 Nginx worker 用户组，密码哈希文件暂设为 644；请手动设置为 Nginx worker 可读的最小权限。"
+    fi
 
     info "写入 Nginx 配置: $conf_file"
 
