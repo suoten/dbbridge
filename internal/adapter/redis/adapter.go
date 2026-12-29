@@ -139,11 +139,13 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 // server-side operation. Separate PTTL and DUMP calls can observe different
 // versions when a key is updated or expires during backup.
 func snapshotRedisKey(ctx context.Context, client *redis.Client, key string) (string, time.Time, error) {
+	started := time.Now()
 	result, err := client.Eval(ctx, redisBackupSnapshotScript, []string{key}).Slice()
+	elapsed := time.Since(started)
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	if len(result) != 4 {
+	if len(result) != 2 {
 		return "", time.Time{}, fmt.Errorf("unexpected Redis snapshot response length %d", len(result))
 	}
 	dump, ok := result[0].(string)
@@ -160,28 +162,24 @@ func snapshotRedisKey(ctx context.Context, client *redis.Client, key string) (st
 	if !ok {
 		return "", time.Time{}, fmt.Errorf("unexpected Redis snapshot TTL type %T", result[1])
 	}
-	if ttlMillis == -2 {
-		return "", time.Time{}, fmt.Errorf("key expired during snapshot")
-	}
-	if ttlMillis == 0 {
-		return "", time.Time{}, fmt.Errorf("key is within one millisecond of expiration")
-	}
 	if ttlMillis == -1 {
 		return dump, time.Time{}, nil
 	}
-	if ttlMillis < 0 {
-		return "", time.Time{}, fmt.Errorf("unexpected negative Redis TTL %dms", ttlMillis)
+	if ttlMillis <= 0 {
+		return "", time.Time{}, fmt.Errorf("key expired or is within one millisecond of expiration during snapshot")
 	}
-	seconds, ok := result[2].(int64)
-	if !ok {
-		return "", time.Time{}, fmt.Errorf("unexpected Redis server time seconds type %T", result[2])
+	const maxDurationMillis = int64(1<<63-1) / int64(time.Millisecond)
+	if ttlMillis > maxDurationMillis {
+		return "", time.Time{}, fmt.Errorf("Redis TTL %dms exceeds Go duration range", ttlMillis)
 	}
-	microseconds, ok := result[3].(int64)
-	if !ok {
-		return "", time.Time{}, fmt.Errorf("unexpected Redis server time microseconds type %T", result[3])
+	// Subtract the full request round-trip conservatively. This can shorten a
+	// backup TTL slightly, but never extends it because of network latency or
+	// clock skew between the application host and Redis server.
+	remaining := time.Duration(ttlMillis)*time.Millisecond - elapsed
+	if remaining < time.Millisecond {
+		return "", time.Time{}, fmt.Errorf("key expired while receiving its backup snapshot")
 	}
-	serverTime := time.Unix(seconds, microseconds*int64(time.Microsecond))
-	return dump, serverTime.Add(time.Duration(ttlMillis) * time.Millisecond), nil
+	return dump, time.Now().Add(remaining), nil
 }
 
 const redisBackupSnapshotScript = `
@@ -193,8 +191,7 @@ local ttl = redis.call("PTTL", KEYS[1])
 if ttl == -2 then
   return redis.error_reply("key expired during backup snapshot")
 end
-local now = redis.call("TIME")
-return {dump, ttl, tonumber(now[1]), tonumber(now[2])}
+return {dump, ttl}
 `
 
 const redisPromoteRestoreScript = `
