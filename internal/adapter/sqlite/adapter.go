@@ -801,7 +801,8 @@ func validateSQLiteRestoreNames(backupName, originalName string) error {
 }
 // BackupTable 将表重命名为备份表名
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	backupName := fmt.Sprintf("_bak_%s_%s_%09d", tableName, time.Now().UTC().Format("20060102_150405"), time.Now().UTC().Nanosecond())
+	now := time.Now().UTC()
+	backupName := fmt.Sprintf("_bak_%s_%s_%09d", tableName, now.Format("20060102_150405"), now.Nanosecond())
 	_, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", escapeIdent(tableName), escapeIdent(backupName)))
 	if err != nil {
 		return "", fmt.Errorf("sqlite: 备份表失败 (%s→%s): %w", tableName, backupName, err)
