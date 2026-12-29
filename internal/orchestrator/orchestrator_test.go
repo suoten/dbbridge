@@ -63,3 +63,64 @@ func TestSplitSQL(t *testing.T) {
 		}
 	}
 }
+
+
+func TestEffectiveBatchSize(t *testing.T) {
+	tests := []struct {
+		name string
+		config types.MigrationConfig
+		schema types.TableSchema
+		want int
+		wantLOB bool
+	}{
+		{
+			name: "default batch size",
+			config: types.MigrationConfig{},
+			want: 5000,
+		},
+		{
+			name: "configured batch size",
+			config: types.MigrationConfig{BatchSize: 1200},
+			want: 1200,
+		},
+		{
+			name: "LOB uses safe default limit",
+			config: types.MigrationConfig{BatchSize: 5000},
+			schema: types.TableSchema{Columns: []types.ColumnMeta{{Name: "payload", BaseType: "TEXT"}}},
+			want: 200,
+			wantLOB: true,
+		},
+		{
+			name: "LOB custom limit",
+			config: types.MigrationConfig{BatchSize: 5000, LobBatchSize: 64},
+			schema: types.TableSchema{Columns: []types.ColumnMeta{{Name: "payload", BaseType: "BLOB"}}},
+			want: 64,
+			wantLOB: true,
+		},
+		{
+			name: "exact extension type is treated as LOB",
+			config: types.MigrationConfig{BatchSize: 800},
+			schema: types.TableSchema{Columns: []types.ColumnMeta{{Name: "geom", BaseType: "geometry", ExactType: true}}},
+			want: 200,
+			wantLOB: true,
+		},
+		{
+			name: "small LOB batch remains unchanged",
+			config: types.MigrationConfig{BatchSize: 50},
+			schema: types.TableSchema{Columns: []types.ColumnMeta{{Name: "payload", BaseType: "TEXT"}}},
+			want: 50,
+			wantLOB: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, gotLOB := effectiveBatchSize(tt.config, tt.schema)
+			if got != tt.want {
+				t.Fatalf("effectiveBatchSize() = %d, want %d", got, tt.want)
+			}
+			if gotLOB != tt.wantLOB {
+				t.Fatalf("hasLOB = %v, want %v", gotLOB, tt.wantLOB)
+			}
+		})
+	}
+}
