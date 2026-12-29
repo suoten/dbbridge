@@ -10,6 +10,7 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
+CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
@@ -48,12 +49,12 @@ main() {
     echo
 
     # 1. 输入域名
-    read -rp "$(echo -e ${YELLOW}请输入绑定域名（如 db.example.com）: ${NC})" DOMAIN_NAME
+    read -rp "$(echo -e "${YELLOW}请输入绑定域名（如 db.example.com）: ${NC}")" DOMAIN_NAME
     [[ -z "$DOMAIN_NAME" ]] && fatal "域名不能为空"
     [[ "$DOMAIN_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || fatal "域名格式无效，仅允许字母、数字、点和连字符"
 
     # 2. 确认端口
-    read -rp "$(echo -e ${YELLOW}DBBridge 服务端口（默认 ${DBBRIDGE_PORT}）: ${NC})" INPUT_PORT
+    read -rp "$(echo -e "${YELLOW}DBBridge 服务端口（默认 ${DBBRIDGE_PORT}）: ${NC}")" INPUT_PORT
     if [[ -n "$INPUT_PORT" ]]; then
         [[ "$INPUT_PORT" =~ ^[0-9]{1,5}$ ]] && (( INPUT_PORT >= 1 && INPUT_PORT <= 65535 )) || fatal "端口必须是 1-65535 之间的整数"
         DBBRIDGE_PORT="$INPUT_PORT"
@@ -65,7 +66,7 @@ main() {
     echo "  1) 通过宝塔 API 创建站点（推荐，自动化程度高）"
     echo "  2) 手动创建站点后，自动写入 Nginx 反向代理配置"
     echo "  3) 仅输出配置文件内容，手动粘贴"
-    read -rp "$(echo -e ${YELLOW}请选择 [1/2/3] (默认 2): ${NC})" MODE
+    read -rp "$(echo -e "${YELLOW}请选择 [1/2/3] (默认 2): ${NC}")" MODE
     MODE="${MODE:-2}"
 
     case "$MODE" in
@@ -81,11 +82,11 @@ setup_via_api() {
     info "通过宝塔 API 创建站点..."
 
     # 获取宝塔面板 API Token
-    read -rp "$(echo -e ${YELLOW}请输入宝塔面板 API Token（面板设置 → API接口）: ${NC})" BT_TOKEN
+    read -rp "$(echo -e "${YELLOW}请输入宝塔面板 API Token（面板设置 → API接口）: ${NC}")" BT_TOKEN
     [[ -z "$BT_TOKEN" ]] && fatal "Token 不能为空"
 
     # 获取面板地址
-    read -rp "$(echo -e ${YELLOW}宝塔面板地址（默认 https://127.0.0.1:8888）: ${NC})" BT_URL
+    read -rp "$(echo -e "${YELLOW}宝塔面板地址（默认 https://127.0.0.1:8888）: ${NC}")" BT_URL
     BT_URL="${BT_URL:-https://127.0.0.1:8888}"
 
     # 创建站点
@@ -116,7 +117,7 @@ setup_manual() {
     echo -e "  域名: ${BOLD}${DOMAIN_NAME}${NC}"
     echo -e "  类型: 纯静态即可"
     echo
-    read -rsp "$(echo -e ${YELLOW}站点创建完成后按回车继续...${NC})"
+    read -rsp "$(echo -e "${YELLOW}站点创建完成后按回车继续...${NC}")"
 
     write_nginx_conf
 
@@ -147,7 +148,7 @@ write_nginx_conf() {
     else
         htpasswd -cB "$auth_file" "$auth_user"
     fi
-    chmod 644 "$auth_file"
+    chmod 600 "$auth_file"
 
     info "写入 Nginx 配置: $conf_file"
 
