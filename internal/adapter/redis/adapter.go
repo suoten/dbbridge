@@ -408,8 +408,8 @@ func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName 
 		}
 		suffix := strings.TrimPrefix(backupKey, backupName+":")
 		entries = append(entries, redisBackupEntry{
-			backupKey: backupKey,
-			targetKey: targetName + ":" + suffix,
+			backupKey:     backupKey,
+			targetKey:     targetName + ":" + suffix,
 			dump:          dump,
 			ttl:           ttl,
 			expiresAt:     expiresAt,
