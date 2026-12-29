@@ -143,6 +143,10 @@ jobs:
         shell: bash
         run: go test $(go list ./... | grep -v adapter/pgcompat) -timeout 10m
 
+      - name: Test (PostgreSQL adapter unit tests)
+        # Run pure adapter tests on every platform; embedded database tests skip without the opt-in env.
+        run: go test ./internal/adapter/pgcompat/ -timeout 10m
+
       - name: Test concurrency-sensitive packages with race detector
         if: runner.os == 'Linux'
         run: go test -race ./internal/migrationlog ./internal/orchestrator -timeout 10m
