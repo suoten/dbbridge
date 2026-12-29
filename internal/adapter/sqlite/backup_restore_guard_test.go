@@ -235,8 +235,6 @@ func TestBackupTableUsesNanosecondTimestamp(t *testing.T) {
 	}
 }
 
-
-
 func TestRestoreRejectsViolationInWithoutRowIDChild(t *testing.T) {
 	ctx := context.Background()
 	a := newTestAdapter(t)
