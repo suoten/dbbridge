@@ -92,6 +92,62 @@ func TestRestoreFromBackupRollsBackOnForeignKeyViolation(t *testing.T) {
 	}
 }
 
+	// The adapter must restore connection-level foreign-key enforcement even
+	// when the restore transaction is rejected and rolled back.
+	if err := a.ExecContext(ctx, "INSERT INTO child(id, parent_id) VALUES (2, 999)"); err == nil {
+		t.Fatal("foreign-key enforcement remained disabled after failed restore")
+	}
+
+
+
+func TestRestoreFromBackupPreservesForeignKeyRelationships(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+
+	for _, stmt := range []string{
+		"CREATE TABLE parent (id INTEGER PRIMARY KEY)",
+		"CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent(id))",
+		"INSERT INTO parent(id) VALUES (1)",
+		"INSERT INTO child(id, parent_id) VALUES (1, 1)",
+	} {
+		if err := a.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	backupName, err := a.BackupTable(ctx, "parent")
+	if err != nil {
+		t.Fatalf("backup parent: %v", err)
+	}
+	if err := a.ExecContext(ctx, "CREATE TABLE parent (id INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatalf("recreate target parent: %v", err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO parent(id) VALUES (2)"); err != nil {
+		t.Fatalf("insert replacement parent: %v", err)
+	}
+
+	if err := a.RestoreFromBackup(ctx, backupName, "parent"); err != nil {
+		t.Fatalf("restore parent: %v", err)
+	}
+
+	var parentID, childParentID int
+	if err := a.db.QueryRowContext(ctx, "SELECT id FROM parent").Scan(&parentID); err != nil {
+		t.Fatalf("read restored parent: %v", err)
+	}
+	if err := a.db.QueryRowContext(ctx, "SELECT parent_id FROM child WHERE id=1").Scan(&childParentID); err != nil {
+		t.Fatalf("read child relationship: %v", err)
+	}
+	if parentID != 1 || childParentID != parentID {
+		t.Fatalf("restored relationship mismatch: parent=%d child.parent_id=%d", parentID, childParentID)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO child(id, parent_id) VALUES (2, 999)"); err == nil {
+		t.Fatal("foreign-key enforcement remained disabled after successful restore")
+	}
+	if _, err := a.db.ExecContext(ctx, "PRAGMA foreign_key_check"); err != nil {
+		t.Fatalf("foreign_key_check after successful restore: %v", err)
+	}
+}
+
 func TestBackupTableUsesNanosecondTimestamp(t *testing.T) {
 	ctx := context.Background()
 	a := newTestAdapter(t)
