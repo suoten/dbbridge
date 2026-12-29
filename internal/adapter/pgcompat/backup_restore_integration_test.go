@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	types "dbbridge/pkg"
 
@@ -184,6 +185,22 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	if longValue != "preserve-long-name" {
 		t.Fatalf("超长名称备份失败后原表数据改变: %q", longValue)
 	}
+	// A pre-existing generated backup name must be detected before the source
+	// table is renamed. Use a fixed clock to make the collision deterministic.
+	exec(`CREATE TABLE restore_collision (id INTEGER PRIMARY KEY, value TEXT)`)
+	exec(`INSERT INTO restore_collision VALUES (1, 'source-stays-live')`)
+	collisionToken := "20261229_101112_123456789"
+	exec(`CREATE TABLE "_bak_restore_collision_20261229_101112_123456789" (id INTEGER)`)
+	if _, err := pg.backupTableAt(ctx, "restore_collision", mustParseBackupTime(t, collisionToken)); err == nil {
+		t.Fatal("已占用的备份名应在修改源表前被拒绝")
+	}
+	var collisionValue string
+	if err := pg.db.QueryRowContext(ctx, `SELECT value FROM restore_collision WHERE id = 1`).Scan(&collisionValue); err != nil || collisionValue != "source-stays-live" {
+		t.Fatalf("备份名称冲突后源表应保持原状: value=%q err=%v", collisionValue, err)
+	}
+	exec(`DROP TABLE "_bak_restore_collision_20261229_101112_123456789"`)
+	exec(`DROP TABLE restore_collision`)
+
 	longPartition := strings.Repeat("p", 35)
 	exec(`CREATE TABLE restore_long_partition (id INTEGER, bucket INTEGER) PARTITION BY RANGE (bucket)`)
 	exec(`CREATE TABLE "` + longPartition + `" PARTITION OF restore_long_partition FOR VALUES FROM (0) TO (10)`)
@@ -201,4 +218,13 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	exec(`DROP TABLE restore_long_partition`)
 
 	t.Logf("普通表备份 %s、分区表备份 %s 和嵌套分区表备份 %s 均已成功恢复", backupName, partitionBackup, nestedBackup)
+}
+
+func mustParseBackupTime(t *testing.T, token string) time.Time {
+	t.Helper()
+	parsed, err := time.Parse("20060102_150405_000000000", token)
+	if err != nil {
+		t.Fatalf("解析测试备份时间失败: %v", err)
+	}
+	return parsed
 }
