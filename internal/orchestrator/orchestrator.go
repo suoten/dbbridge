@@ -800,8 +800,18 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		return report, fmt.Errorf("迁移已中止")
 	}
 	if ctx.Err() != nil {
-		report.Error = "迁移已取消"
-		return report, fmt.Errorf("迁移已取消")
+		cancelMessage := "迁移已取消"
+		var rollbackFailures []string
+		for _, detail := range report.TableDetails {
+			if detail.RollbackError != "" {
+				rollbackFailures = append(rollbackFailures, fmt.Sprintf("%s: %s", detail.TableName, detail.RollbackError))
+			}
+		}
+		if len(rollbackFailures) > 0 {
+			cancelMessage += "；自动回滚失败: " + strings.Join(rollbackFailures, "；")
+		}
+		report.Error = cancelMessage
+		return report, fmt.Errorf("%s", cancelMessage)
 	}
 
 	// 4.5 补建延后的外键约束（StructureOnly 模式也需要：建表时刻意未带外键）
