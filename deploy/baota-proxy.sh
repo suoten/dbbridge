@@ -140,7 +140,11 @@ write_nginx_conf() {
     read -rp "设置 DBBridge Web 登录用户名: " auth_user
     [[ "$auth_user" =~ ^[A-Za-z0-9._-]+$ ]] || fatal "用户名仅允许字母、数字、点、下划线和连字符"
     info "请设置 DBBridge Web 登录密码（输入时不会显示）"
-    htpasswd -B "$auth_file" "$auth_user"
+    if [[ -f "$auth_file" ]]; then
+        htpasswd -B "$auth_file" "$auth_user"
+    else
+        htpasswd -cB "$auth_file" "$auth_user"
+    fi
     chmod 644 "$auth_file"
 
     info "写入 Nginx 配置: $conf_file"
