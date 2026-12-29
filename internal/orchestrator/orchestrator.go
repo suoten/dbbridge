@@ -626,6 +626,7 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 					Rows:      rows, // 失败/取消时也保留已成功写入的行数
 					Duration:  time.Since(tStart).Round(time.Millisecond).String(),
 				}
+				failureErr := err
 				if err != nil {
 					// 用户主动取消与真实失败区分开
 					if runCtx.Err() != nil {
@@ -639,7 +640,12 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 
 						// 尝试回滚（备份记录按源表名查找，恢复发生在目标库的目标表上）
 						if o.config.BackupBefore && o.config.AutoRollback {
-							if o.tryRollback(runCtx, t.name, t.target) {
+							if rollbackErr := o.tryRollback(runCtx, t.name, t.target); rollbackErr != nil {
+								tReport.RollbackError = rollbackErr.Error()
+								tReport.Error = fmt.Sprintf("%s；自动回滚失败：%v", err, rollbackErr)
+								failureErr = fmt.Errorf("%w；自动回滚失败：%w", err, rollbackErr)
+								o.log("ERROR", t.name, fmt.Sprintf("自动回滚失败，备份保留待人工恢复: %v", rollbackErr))
+							} else {
 								tReport.RolledBack = true
 								tReport.Status = "rolled_back"
 								o.log("WARN", t.name, "已回滚到迁移前状态")
@@ -661,7 +667,7 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 					// fail-fast：记录首个错误，取消其余任务（解除派发阻塞，避免死锁）
 					o.mu.Lock()
 					if firstErr == nil {
-						firstErr = fmt.Errorf("迁移表 %s 失败: %w", t.name, err)
+						firstErr = fmt.Errorf("迁移表 %s 失败: %w", t.name, failureErr)
 					}
 					o.mu.Unlock()
 					runCancel()
@@ -1600,7 +1606,7 @@ func (o *Orchestrator) dropStalePartitionChildren(ctx context.Context, sourceTab
 	}
 }
 
-func (o *Orchestrator) tryRollback(ctx context.Context, sourceName, targetName string) bool {
+func (o *Orchestrator) tryRollback(ctx context.Context, sourceName, targetName string) error {
 	o.mu.Lock()
 	backupIndex := -1
 	backupTable := ""
@@ -1614,14 +1620,15 @@ func (o *Orchestrator) tryRollback(ctx context.Context, sourceName, targetName s
 	o.mu.Unlock()
 
 	if backupIndex < 0 {
-		// 没有备份记录，无法回滚
-		return false
+		return fmt.Errorf("未找到表 %s 可用的未恢复备份记录", sourceName)
+	}
+	if o.targetAdapter == nil {
+		return fmt.Errorf("恢复表 %s 失败：目标数据库适配器不可用", targetName)
 	}
 
-	err := o.targetAdapter.RestoreFromBackup(ctx, backupTable, targetName)
-	if err != nil {
+	if err := o.targetAdapter.RestoreFromBackup(ctx, backupTable, targetName); err != nil {
 		o.log("ERROR", sourceName, fmt.Sprintf("回滚失败: %v", err))
-		return false
+		return fmt.Errorf("从备份 %s 恢复目标表 %s 失败: %w", backupTable, targetName, err)
 	}
 	o.mu.Lock()
 	// 不跨锁持有 slice 元素指针：并发 append 可能触发底层数组扩容，
@@ -1630,9 +1637,12 @@ func (o *Orchestrator) tryRollback(ctx context.Context, sourceName, targetName s
 		o.backups[backupIndex].OriginalTable == sourceName &&
 		o.backups[backupIndex].BackupTable == backupTable {
 		o.backups[backupIndex].Restored = true
+	} else {
+		o.mu.Unlock()
+		return fmt.Errorf("表 %s 已从备份恢复，但备份记录在并发更新后无法匹配；请核对备份 %s", targetName, backupTable)
 	}
 	o.mu.Unlock()
-	return true
+	return nil
 }
 
 // countRollbacks 统计已回滚的表数

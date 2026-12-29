@@ -143,7 +143,7 @@ func TestTryRollbackMarksOriginalBackupAfterConcurrentAppend(t *testing.T) {
 	o.targetAdapter = adapter
 	o.backups = []types.BackupInfo{{OriginalTable: "orders", BackupTable: "orders_bak"}}
 
-	done := make(chan bool, 1)
+	done := make(chan error, 1)
 	go func() {
 		done <- o.tryRollback(context.Background(), "orders", "orders")
 	}()
@@ -159,8 +159,8 @@ func TestTryRollbackMarksOriginalBackupAfterConcurrentAppend(t *testing.T) {
 	o.mu.Unlock()
 	close(adapter.release)
 
-	if !<-done {
-		t.Fatal("tryRollback() = false, want true")
+	if err := <-done; err != nil {
+		t.Fatalf("tryRollback() error = %v, want nil", err)
 	}
 	o.mu.Lock()
 	restored := o.backups[0].Restored

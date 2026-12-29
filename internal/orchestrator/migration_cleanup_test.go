@@ -161,8 +161,8 @@ func TestMigrateTableCleansPartialTargetThenRestoresBackup(t *testing.T) {
 		t.Fatalf("after cleanup: tableExists=%v backupExists=%v dropCalls=%d, want absent target, retained backup, one cleanup",
 			target.tableExists, target.backupExists, target.dropCalls)
 	}
-	if !o.tryRollback(context.Background(), "source_table", "target_table") {
-		t.Fatal("tryRollback() = false, want backup restored")
+	if err := o.tryRollback(context.Background(), "source_table", "target_table"); err != nil {
+		t.Fatalf("tryRollback() error = %v, want nil", err)
 	}
 	if !target.tableExists || target.backupExists {
 		t.Fatalf("after rollback: tableExists=%v backupExists=%v, want restored target and consumed backup",
@@ -180,8 +180,8 @@ func TestMigrateTablePreservesBackupWhenRestoreFails(t *testing.T) {
 	if err == nil || !errors.Is(err, writeErr) {
 		t.Fatalf("migrateTable() error = %v, want wrapped write error", err)
 	}
-	if o.tryRollback(context.Background(), "source_table", "target_table") {
-		t.Fatal("tryRollback() = true, want restore failure")
+	if err := o.tryRollback(context.Background(), "source_table", "target_table"); !errors.Is(err, restoreErr) {
+		t.Fatalf("tryRollback() error = %v, want wrapped restore error", err)
 	}
 	if !target.backupExists || target.tableExists {
 		t.Fatalf("after failed rollback: tableExists=%v backupExists=%v, want backup retained and target absent",
