@@ -396,27 +396,51 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 
 // RestoreFromBackup 从备份表恢复
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	// DROP 被其他表外键引用的父表时会触发 FOREIGN KEY constraint failed
-	// （DROP 对父表行做隐式参照检查）。恢复是原子的改名操作，恢复后约束依然成立，
-	// 参照检查只会误伤中间状态，参照 SQLite 官方批量操作建议临时关闭，结束再恢复。
+	// SQLite 外键开关是连接级设置，必须在事务外修改。Connect 将连接池限制为
+	// 单连接，确保 PRAGMA、事务 DDL 和恢复外键检查都作用于同一连接。
 	if _, err := a.db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
 		return fmt.Errorf("sqlite: 关闭外键检查失败: %w", err)
 	}
+	foreignKeysEnabled := false
 	defer func() {
-		_, _ = a.db.ExecContext(context.Background(), "PRAGMA foreign_keys=ON")
+		if !foreignKeysEnabled {
+			_, _ = a.db.ExecContext(context.Background(), "PRAGMA foreign_keys=ON")
+		}
 	}()
 
-	exists, _ := a.TableExists(ctx, originalName)
-	if exists {
-		_, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", escapeIdent(originalName)))
-		if err != nil {
-			return fmt.Errorf("sqlite: 恢复备份时删除当前表失败: %w", err)
+	// SQLite 支持事务性 DDL。先开启事务，再检查目标表，保证 DROP 成功而
+	// 后续备份表重命名失败时，原目标表仍可由 rollback 完整恢复。
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlite: 开始恢复事务失败: %w", err)
+	}
+	rollback := func(cause error) error {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && rollbackErr != sql.ErrTxDone {
+			return fmt.Errorf("%w；回滚恢复事务失败: %v", cause, rollbackErr)
+		}
+		return cause
+	}
+
+	var count int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND lower(name)=lower(?)", originalName).Scan(&count); err != nil {
+		return rollback(fmt.Errorf("sqlite: 检查恢复目标是否存在失败: %w", err))
+	}
+	if count > 0 {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s", escapeIdent(originalName))); err != nil {
+			return rollback(fmt.Errorf("sqlite: 恢复备份时删除当前表失败: %w", err))
 		}
 	}
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", escapeIdent(backupName), escapeIdent(originalName)))
-	if err != nil {
-		return fmt.Errorf("sqlite: 恢复备份失败 (%s→%s): %w", backupName, originalName, err)
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", escapeIdent(backupName), escapeIdent(originalName))); err != nil {
+		return rollback(fmt.Errorf("sqlite: 恢复备份失败 (%s→%s): %w", backupName, originalName, err))
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlite: 提交恢复事务失败: %w", err)
+	}
+
+	if _, err := a.db.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
+		return fmt.Errorf("sqlite: 恢复完成但重新启用外键检查失败: %w", err)
+	}
+	foreignKeysEnabled = true
 	return nil
 }
 

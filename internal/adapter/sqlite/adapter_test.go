@@ -272,3 +272,38 @@ func TestSecondaryIndexesAndTemporalInference(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreFromBackupRollsBackWhenBackupIsMissing(t *testing.T) {
+	ctx := context.Background()
+	a := &Adapter{}
+	if err := a.Connect(ctx, types.ConnectionConfig{Database: filepath.Join(t.TempDir(), "restore-rollback.db")}); err != nil {
+		t.Fatalf("连接 SQLite 测试库失败: %v", err)
+	}
+	defer a.Close()
+
+	if err := a.ExecContext(ctx, "CREATE TABLE restore_target (id INTEGER PRIMARY KEY, value TEXT NOT NULL)"); err != nil {
+		t.Fatalf("创建目标表失败: %v", err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO restore_target VALUES (1, 'must-survive')"); err != nil {
+		t.Fatalf("写入目标表失败: %v", err)
+	}
+
+	if err := a.RestoreFromBackup(ctx, "_bak_missing_20261229_101112", "restore_target"); err == nil {
+		t.Fatal("备份不存在时恢复应失败")
+	}
+	var value string
+	if err := a.db.QueryRowContext(ctx, "SELECT value FROM restore_target WHERE id=1").Scan(&value); err != nil {
+		t.Fatalf("恢复失败后目标表不可读取: %v", err)
+	}
+	if value != "must-survive" {
+		t.Fatalf("恢复失败后目标表数据被破坏: %q", value)
+	}
+	var foreignKeys int
+	if err := a.db.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
+		t.Fatalf("读取外键开关失败: %v", err)
+	}
+	if foreignKeys != 1 {
+		t.Fatalf("恢复失败后外键检查未重新启用: %d", foreignKeys)
+	}
+}
+
