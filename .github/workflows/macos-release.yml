@@ -1,0 +1,60 @@
+name: macOS Desktop Build
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build macOS Universal App
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci --legacy-peer-deps
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
+
+      - name: Build universal macOS app
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'continuous' }}
+          BUILD_TIME: ${{ github.event.head_commit.timestamp || '' }}
+          GIT_COMMIT: ${{ github.sha }}
+        run: |
+          wails build -platform darwin/universal -clean -ldflags "-s -w -X main.Version=$VERSION -X main.BuildTime=$BUILD_TIME -X main.GitCommit=$GIT_COMMIT"
+          test -d build/bin/DBBridge.app
+          ditto -c -k --sequesterRsrc --keepParent build/bin/DBBridge.app DBBridge-macos-universal.zip
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DBBridge-macos-universal
+          path: DBBridge-macos-universal.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish tagged release asset
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: DBBridge-macos-universal.zip
+          fail_on_unmatched_files: true
