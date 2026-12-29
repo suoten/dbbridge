@@ -238,7 +238,7 @@ sudo bash install.sh
 ```
 
 安装完成后：
-- 🌐 Web 界面：`http://服务器IP:8989`
+- 🌐 本机 Web 界面：`http://127.0.0.1:8989`（后端默认仅监听回环地址，不直接暴露公网）
 - 📂 安装目录：`/opt/dbbridge`
 - 📋 日志文件：`/var/log/dbbridge/dbbridge.log`
 - 🔄 服务管理：`systemctl start/stop/restart dbbridge`
@@ -274,9 +274,21 @@ curl -fsSL <your-download-url>/install.sh | DBBRIDGE_PORT=9000 sudo bash
 
 </details>
 
+### Web 服务监听与认证（重要）
+
+`--web` 默认只绑定 `127.0.0.1`，适合与本机 Nginx 反向代理配合使用。若确需直接监听公网网卡，必须同时提供用户名和密码：
+
+```bash
+DBBRIDGE_WEB_USER=admin \\
+DBBRIDGE_WEB_PASSWORD='请替换为足够长的随机密码' \\
+./dbbridge --web --host 0.0.0.0 --port 8989
+```
+
+远程监听缺少任一认证变量时，DBBridge 会拒绝启动；只设置其中一个变量也会拒绝启动。Basic Auth 会保护 Web 页面和全部 API（包括健康检查）。生产环境请使用 HTTPS，不要通过明文 HTTP 传输数据库连接凭据。
+
 ### 方式四：宝塔面板部署 + 反向代理
 
-如果你使用**宝塔面板**管理服务器，DBBridge 提供了一键反向代理配置脚本：
+如果你使用**宝塔面板**管理服务器，DBBridge 提供了一键反向代理配置脚本。安装器会让后端只监听 `127.0.0.1`，请通过 Nginx 反向代理访问；不要直接把 8989 端口暴露到公网：
 
 ```bash
 # 1. 先安装 DBBridge（见方式三）
@@ -325,7 +337,8 @@ location / {
 
 3. **保存 → 重启 Nginx**
 
-4. **（可选）申请 SSL 证书**：站点设置 → SSL → Let's Encrypt → 申请
+4. **启用访问认证**：在 Nginx `server` 块内添加 `auth_basic "DBBridge";` 与 `auth_basic_user_file /etc/nginx/.htpasswd-dbbridge;`，并使用 `htpasswd -c /etc/nginx/.htpasswd-dbbridge <用户名>` 创建账号（需要 `apache2-utils`/`httpd-tools`）。
+5. **（建议）申请 SSL 证书**：站点设置 → SSL → Let's Encrypt → 申请
 
 </details>
 
