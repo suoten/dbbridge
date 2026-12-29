@@ -67,7 +67,9 @@ func (s *BackupService) GetBackupTables(ctx context.Context, config types.Connec
 
 	var backups []BackupTableItem
 	for _, t := range allTables {
-		if strings.HasPrefix(t.Name, "_bak_") {
+		// 只展示符合当前/历史备份命名规范的对象，避免把普通业务表
+		// 或不完整的 _bak_ 前缀对象误认为可恢复备份。
+		if isValidBackupName(t.Name) {
 			backups = append(backups, BackupTableItem{
 				BackupName:   t.Name,
 				OriginalName: ParseBackupName(t.Name),

@@ -8,6 +8,7 @@ package service
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -116,6 +117,41 @@ func TestRestoreAllTablesReportsFailureReason(t *testing.T) {
 
 // TestSQLiteBackupVisibleInTableList 备份表必须出现在 GetTables 结果中，
 // 否则备份管理页面列表为空（旧实现 NOT LIKE '\_%' 把下划线开头表全部过滤掉了）
+func TestGetBackupTablesIgnoresMalformedBackupLikeTables(t *testing.T) {
+	ctx := context.Background()
+	database := filepath.Join(t.TempDir(), "backup-list.db")
+	config := types.ConnectionConfig{Type: types.SQLite, Database: database}
+	a := &sqlite.Adapter{}
+	if err := a.Connect(ctx, config); err != nil {
+		t.Fatalf("连接 SQLite 测试库失败: %v", err)
+	}
+	for _, statement := range []string{
+		`CREATE TABLE users (id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE _bak_notes (id INTEGER)`,
+			`CREATE TABLE _bak_orders_20261229_101112_123456789 (id INTEGER)`,
+	} {
+		if err := a.ExecContext(ctx, statement); err != nil {
+			_ = a.Close()
+			t.Fatalf("创建测试表失败: %v", err)
+		}
+	}
+	if err := a.Close(); err != nil {
+		t.Fatalf("关闭 SQLite 测试库失败: %v", err)
+	}
+
+	backups, err := NewBackupService().GetBackupTables(ctx, config)
+	if err != nil {
+		t.Fatalf("获取备份列表失败: %v", err)
+	}
+	if len(backups) != 1 {
+		t.Fatalf("应只展示合法备份，got: %#v", backups)
+	}
+	if backups[0].BackupName != "_bak_orders_20261229_101112_123456789" ||
+		backups[0].OriginalName != "orders" {
+		t.Fatalf("合法备份信息解析错误: %#v", backups[0])
+	}
+}
+
 func TestSQLiteBackupVisibleInTableList(t *testing.T) {
 	a := newTestAdapter(t)
 	ctx := context.Background()
