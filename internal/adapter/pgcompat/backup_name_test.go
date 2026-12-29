@@ -89,18 +89,18 @@ func TestRestorePartitionNameMap(t *testing.T) {
 			children: []types.PartitionMeta{{Name: "_bak_orders_p0_" + timestamp, Parent: "_bak_missing_" + timestamp}},
 		},
 		{
-			name: "missing parent",
+			name:     "missing parent",
 			children: []types.PartitionMeta{{Name: "_bak_orders_p0_" + timestamp}},
 		},
 		{
-			name: "cycle",
+			name:     "cycle",
 			children: []types.PartitionMeta{
 				{Name: "_bak_orders_p0_" + timestamp, Parent: "_bak_orders_p1_" + timestamp},
 				{Name: "_bak_orders_p1_" + timestamp, Parent: "_bak_orders_p0_" + timestamp},
 			},
 		},
 		{
-			name: "duplicate original name",
+			name:     "duplicate original name",
 			children: []types.PartitionMeta{
 				{Name: "_bak_orders_p0_" + timestamp, Parent: root},
 				{Name: "_bak_orders_p0_" + timestamp, Parent: root},
