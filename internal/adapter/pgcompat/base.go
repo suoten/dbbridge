@@ -656,8 +656,16 @@ func (a *Base) PartitionChildren(ctx context.Context, tableName string) ([]types
 
 // partitionDescendants 递归查询分区表全部后代（含多级分区，深度升序、父先子后）。
 // Parent 字段按 oid→名字映射解析（根表名或先扫到的分区名）。
+type partitionQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
 func (a *Base) partitionDescendants(ctx context.Context, rootName string, rootOid int64) ([]types.PartitionMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	return a.partitionDescendantsWith(ctx, a.db, rootName, rootOid)
+}
+
+func (a *Base) partitionDescendantsWith(ctx context.Context, queryer partitionQueryer, rootName string, rootOid int64) ([]types.PartitionMeta, error) {
+	rows, err := queryer.QueryContext(ctx, `
 		WITH RECURSIVE parts AS (
 			SELECT i.inhrelid AS oid, i.inhparent AS parent_oid, 1 AS depth
 			FROM pg_inherits i
@@ -757,60 +765,88 @@ func (a *Base) BackupTable(ctx context.Context, tableName string) (string, error
 // 重命名后留在备份表所在 schema（与原表同 schema，语义正确）。
 // 分区层级：备份的后代分区按 _bak_ 前缀+时间戳逆改名回原名，恢复完整层级。
 func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	_, bakBare := types.SplitQualified(backupName)
-	// 备份名时间戳后缀（BackupTable 生成的 _bak_<table>_<20060102>_<150405>）
-	tsRe := regexp.MustCompile(`_(\d{8}_\d{6})$`)
-	ts := ""
-	if m := tsRe.FindStringSubmatch(bakBare); m != nil {
-		ts = m[1]
+	backupSchema, bakBare := types.SplitQualified(backupName)
+	originalSchema, originalBare := types.SplitQualified(originalName)
+	if backupSchema != originalSchema {
+		return fmt.Errorf("%s: 备份表 %s 与目标表 %s 不在同一 schema，拒绝恢复", a.brand(), backupName, originalName)
+	}
+	if strings.TrimSpace(bakBare) == "" || strings.TrimSpace(originalBare) == "" {
+		return fmt.Errorf("%s: 备份表名或目标表名为空", a.brand())
 	}
 
-	// 备份层级后代（改名前查询：pg_inherits 关系稳定，oid 不随 RENAME 变化）
-	schemaName, _ := types.SplitQualified(originalName)
-	var bakOid int64
+	// PostgreSQL DDL 支持事务：任一步失败都回滚，避免删除当前表后恢复失败。
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("%s: 开始备份恢复事务失败: %w", a.brand(), err)
+	}
+	defer tx.Rollback()
+
+	var backupOID int64
 	var relKind string
-	_ = a.db.QueryRowContext(ctx, `
+	if err := tx.QueryRowContext(ctx, `
 		SELECT c.oid, c.relkind::text
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
-	`, bakBare, schemaName).Scan(&bakOid, &relKind)
+		  AND c.relkind IN ('r', 'p')
+	`, bakBare, backupSchema).Scan(&backupOID, &relKind); err != nil {
+		return fmt.Errorf("%s: 备份表 %s 不存在或不是可恢复的普通/分区表: %w", a.brand(), backupName, err)
+	}
 
-	exists, _ := a.TableExists(ctx, originalName)
-	if exists {
-		// 不用 CASCADE：级联会静默删除依赖视图/外键，把"恢复备份"变成数据破坏。
-		// 有依赖时 DROP 报错，用户可显式处理依赖后再恢复。
-		_, err := a.db.ExecContext(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %s`, qualifyTable(originalName)))
+	var children []types.PartitionMeta
+	if relKind == "p" {
+		children, err = a.partitionDescendantsWith(ctx, tx, bakBare, backupOID)
 		if err != nil {
-			return fmt.Errorf("%s: 恢复备份时删除当前表失败（可能存在依赖视图/外键，请先处理依赖）: %w", a.brand(), err)
+			return fmt.Errorf("%s: 读取备份分区层级失败，未修改目标表: %w", a.brand(), err)
 		}
 	}
 
-	// 分区层级：先恢复子分区名（此时原分区名已被上面的 DROP 释放）
-	if relKind == "p" && ts != "" {
-		if children, cerr := a.partitionDescendants(ctx, bakBare, bakOid); cerr == nil {
-			for _, m := range children {
-				if !strings.HasSuffix(m.Name, "_"+ts) {
-					continue
-				}
-				origChild := strings.TrimSuffix(m.Name, "_"+ts)
-				childRef := qualifyTable(m.Name)
-				if schemaName != "" {
-					childRef = qualifyTable(schemaName + "." + m.Name)
-				}
-				if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
-					childRef, escapeIdent(origChild))); err != nil {
-					return fmt.Errorf("%s: 恢复分区 %s 失败: %w", a.brand(), m.Name, err)
-				}
+	var targetExists bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE c.relname = $1
+			  AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+			  AND c.relkind IN ('r', 'p')
+		)
+	`, originalBare, originalSchema).Scan(&targetExists); err != nil {
+		return fmt.Errorf("%s: 检查目标表 %s 是否存在失败: %w", a.brand(), originalName, err)
+	}
+	if targetExists {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(originalName))); err != nil {
+			return fmt.Errorf("%s: 恢复备份时删除当前表失败（可能存在依赖视图/外键）: %w", a.brand(), err)
+		}
+	}
+
+	// 子分区与父表在同一事务中恢复；任何一步失败都会回滚前面的 DROP/RENAME。
+	if relKind == "p" {
+		for _, child := range children {
+			if !strings.HasPrefix(child.Name, "_bak_") {
+				return fmt.Errorf("%s: 备份分区名 %q 不符合工具备份格式，拒绝恢复", a.brand(), child.Name)
+			}
+			origChild := strings.TrimPrefix(child.Name, "_bak_")
+			tsRe := regexp.MustCompile(`_(\d{8}_\d{6})$`)
+			if tsRe.MatchString(origChild) {
+				origChild = tsRe.ReplaceAllString(origChild, "")
+			}
+			childRef := qualifyTable(child.Name)
+			if backupSchema != "" {
+				childRef = qualifyTable(backupSchema + "." + child.Name)
+			}
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
+				childRef, escapeIdent(origChild))); err != nil {
+				return fmt.Errorf("%s: 恢复分区 %s 失败: %w", a.brand(), child.Name, err)
 			}
 		}
 	}
 
-	_, bare := types.SplitQualified(originalName)
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
-		qualifyTable(backupName), escapeIdent(bare)))
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
+		qualifyTable(backupName), escapeIdent(originalBare))); err != nil {
 		return fmt.Errorf("%s: 恢复备份失败 (%s→%s): %w", a.brand(), backupName, originalName, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%s: 提交备份恢复事务失败: %w", a.brand(), err)
 	}
 	return nil
 }

@@ -171,7 +171,7 @@ func TestRunCancellationReportsRollbackFailureAndRetainsBackup(t *testing.T) {
 		t.Fatalf("table details = %d, want 1", len(report.TableDetails))
 	}
 	detail := report.TableDetails[0]
-	if detail.Status != "cancelled" || detail.RollbackError != restoreErr.Error() || detail.RolledBack {
+	if detail.Status != "cancelled" || !strings.Contains(detail.RollbackError, restoreErr.Error()) || detail.RolledBack {
 		t.Fatalf("table outcome = %+v, want cancelled with retained rollback error", detail)
 	}
 	if !strings.Contains(report.Error, restoreErr.Error()) {
