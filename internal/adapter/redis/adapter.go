@@ -135,6 +135,44 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 	return count > 0, nil
 }
 
+const redisPromoteRestoreScript = `
+local pairCount = tonumber(ARGV[1])
+local staleCount = tonumber(ARGV[2])
+local backupCount = tonumber(ARGV[3])
+
+-- Validate all sources before touching any live target key.
+for i = 1, pairCount do
+  local stagingKey = KEYS[(i - 1) * 2 + 1]
+  if redis.call("EXISTS", stagingKey) == 0 then
+    return redis.error_reply("missing staging key " .. stagingKey)
+  end
+end
+
+local keyIndex = 1
+for i = 1, pairCount do
+  local stagingKey = KEYS[keyIndex]
+  local targetKey = KEYS[keyIndex + 1]
+  local ttlMillis = tonumber(ARGV[3 + i])
+  redis.call("RENAME", stagingKey, targetKey)
+  if ttlMillis > 0 then
+    redis.call("PEXPIRE", targetKey, ttlMillis)
+  end
+  keyIndex = keyIndex + 2
+end
+
+local staleStart = pairCount * 2 + 1
+for i = 0, staleCount - 1 do
+  redis.call("DEL", KEYS[staleStart + i])
+end
+
+local backupStart = staleStart + staleCount
+for i = 0, backupCount - 1 do
+  redis.call("DEL", KEYS[backupStart + i])
+end
+
+return pairCount
+`
+
 type redisBackupEntry struct {
 	backupKey string
 	targetKey string
@@ -268,37 +306,25 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return err
 	}
 
-	// Restore to temporary keys first. A failed RESTORE leaves the current
-	// keyspace untouched and the original backup available for another attempt.
+	// Prepare every staged key without an expiration. The original TTL is
+	// applied during promotion so a short-lived key cannot expire mid-restore.
 	stagingPrefix := fmt.Sprintf("_dbbridge_restore_%d", time.Now().UnixNano())
 	stagingKeys := make([]string, 0, len(entries))
 	for i := range entries {
 		entries[i].stagingKey = stagingPrefix + ":" + strings.TrimPrefix(entries[i].targetKey, originalName+":")
 		stagingKeys = append(stagingKeys, entries[i].stagingKey)
-		if err := a.client.RestoreReplace(ctx, entries[i].stagingKey, entries[i].ttl, entries[i].dump).Err(); err != nil {
+		if err := a.client.RestoreReplace(ctx, entries[i].stagingKey, 0, entries[i].dump).Err(); err != nil {
 			_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
 			return fmt.Errorf("Redis: stage restore key %q failed; live keys were not changed: %w", entries[i].targetKey, err)
 		}
 	}
 
-	// RENAME replaces an existing target key. Do not delete live keys before all
-	// staging writes have succeeded; retain backup keys until every rename works.
-	_, err = a.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		for _, entry := range entries {
-			pipe.Rename(ctx, entry.stagingKey, entry.targetKey)
-		}
-		return nil
-	})
-	if err != nil {
-		_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
-		return fmt.Errorf("Redis: promote staged restore %q to %q failed; backup keys were retained for retry: %w", backupName, originalName, err)
-	}
-
-	// Remove keys that belonged to the previous target but are absent from the
-	// backup. This happens only after all replacement keys have been promoted.
+	// Discover stale target keys before promotion. All reads and staging writes
+	// complete before the single Lua operation changes the live keyspace.
 	targetKeys, err := a.scanKeys(ctx, originalName+":*")
 	if err != nil {
-		return fmt.Errorf("Redis: restore succeeded but stale-key scan failed: %w", err)
+		_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
+		return fmt.Errorf("Redis: scan target keys before restore failed; live keys were not changed: %w", err)
 	}
 	wanted := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
@@ -310,18 +336,25 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 			stale = append(stale, key)
 		}
 	}
-	if len(stale) > 0 {
-		if err := a.client.Del(ctx, stale...).Err(); err != nil {
-			return fmt.Errorf("Redis: restore succeeded but stale target-key cleanup failed: %w", err)
-		}
-	}
-
 	backupKeys := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		backupKeys = append(backupKeys, entry.backupKey)
 	}
-	if err := a.client.Del(ctx, backupKeys...).Err(); err != nil {
-		return fmt.Errorf("Redis: restore succeeded but backup cleanup failed: %w", err)
+
+	// Redis transactions do not roll back commands that fail during EXEC.
+	// A Lua script gives the promotion one uninterrupted server-side operation;
+	// it preflights every staging key before performing only RENAME/PEXPIRE/DEL.
+	keys := make([]string, 0, len(entries)*2+len(stale)+len(backupKeys))
+	args := []any{len(entries), len(stale), len(backupKeys)}
+	for _, entry := range entries {
+		keys = append(keys, entry.stagingKey, entry.targetKey)
+		args = append(args, entry.ttl.Milliseconds())
+	}
+	keys = append(keys, stale...)
+	keys = append(keys, backupKeys...)
+	if err := a.client.Eval(ctx, redisPromoteRestoreScript, keys, args...).Err(); err != nil {
+		_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
+		return fmt.Errorf("Redis: promote staged restore %q to %q failed; backup keys were retained when promotion did not complete: %w", backupName, originalName, err)
 	}
 	return nil
 }
