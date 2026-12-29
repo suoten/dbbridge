@@ -138,6 +138,7 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 type redisBackupEntry struct {
 	backupKey string
 	targetKey string
+	stagingKey string
 	dump      string
 	ttl       time.Duration
 }
@@ -208,12 +209,24 @@ func (a *Adapter) cleanupBackup(ctx context.Context, backupName string) error {
 	return nil
 }
 
-func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405_000000000"))
+func (a *Adapter) BackupTable(ctx context.Context, tableName string) (backupName string, backupErr error) {
+	backupName = fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405_000000000"))
 	keys, err := a.scanKeys(ctx, tableName+":*")
 	if err != nil {
 		return "", err
 	}
+	if len(keys) == 0 {
+		return "", fmt.Errorf("Redis: no keys found for prefix %q; refusing to create an empty backup", tableName+":")
+	}
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		if cleanupErr := a.cleanupBackup(context.Background(), backupName); cleanupErr != nil {
+			backupErr = fmt.Errorf("%w; cleanup partial backup %q failed: %v", backupErr, backupName, cleanupErr)
+		}
+	}()
 	for _, oldKey := range keys {
 		newKey := backupName + ":" + strings.TrimPrefix(oldKey, tableName+":")
 		ttl, err := a.client.PTTL(ctx, oldKey).Result()
@@ -234,13 +247,10 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 			ttl = 0
 		}
 		if err := a.client.RestoreReplace(ctx, newKey, ttl, dump).Err(); err != nil {
-			cleanupErr := a.cleanupBackup(context.Background(), backupName)
-			if cleanupErr != nil {
-				return "", fmt.Errorf("Redis: backup key %q failed: %w; %v", newKey, err, cleanupErr)
-			}
 			return "", fmt.Errorf("Redis: backup key %q failed: %w", newKey, err)
 		}
 	}
+	completed = true
 	return backupName, nil
 }
 
@@ -250,29 +260,61 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if err != nil {
 		return err
 	}
-	keysToDelete, err := a.scanKeys(ctx, originalName+":*")
-	if err != nil {
-		return err
+
+	// Restore to temporary keys first. A failed RESTORE leaves the current
+	// keyspace untouched and the original backup available for another attempt.
+	stagingPrefix := fmt.Sprintf("_dbbridge_restore_%d", time.Now().UnixNano())
+	stagingKeys := make([]string, 0, len(entries))
+	for i := range entries {
+		entries[i].stagingKey = stagingPrefix + ":" + strings.TrimPrefix(entries[i].targetKey, originalName+":")
+		stagingKeys = append(stagingKeys, entries[i].stagingKey)
+		if err := a.client.RestoreReplace(ctx, entries[i].stagingKey, entries[i].ttl, entries[i].dump).Err(); err != nil {
+			_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
+			return fmt.Errorf("Redis: stage restore key %q failed; live keys were not changed: %w", entries[i].targetKey, err)
+		}
 	}
 
-	// Redis MULTI/EXEC ensures the target deletion, key restoration, and backup
-	// cleanup are committed together. Any command error is returned to caller.
+	// RENAME replaces an existing target key. Do not delete live keys before all
+	// staging writes have succeeded; retain backup keys until every rename works.
 	_, err = a.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		if len(keysToDelete) > 0 {
-			pipe.Del(ctx, keysToDelete...)
-		}
 		for _, entry := range entries {
-			pipe.RestoreReplace(ctx, entry.targetKey, entry.ttl, entry.dump)
+			pipe.Rename(ctx, entry.stagingKey, entry.targetKey)
 		}
-		backupKeys := make([]string, 0, len(entries))
-		for _, entry := range entries {
-			backupKeys = append(backupKeys, entry.backupKey)
-		}
-		pipe.Del(ctx, backupKeys...)
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("Redis: transactional restore %q to %q failed: %w", backupName, originalName, err)
+		_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
+		return fmt.Errorf("Redis: promote staged restore %q to %q failed; backup keys were retained for retry: %w", backupName, originalName, err)
+	}
+
+	// Remove keys that belonged to the previous target but are absent from the
+	// backup. This happens only after all replacement keys have been promoted.
+	targetKeys, err := a.scanKeys(ctx, originalName+":*")
+	if err != nil {
+		return fmt.Errorf("Redis: restore succeeded but stale-key scan failed: %w", err)
+	}
+	wanted := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		wanted[entry.targetKey] = struct{}{}
+	}
+	var stale []string
+	for _, key := range targetKeys {
+		if _, ok := wanted[key]; !ok {
+			stale = append(stale, key)
+		}
+	}
+	if len(stale) > 0 {
+		if err := a.client.Del(ctx, stale...).Err(); err != nil {
+			return fmt.Errorf("Redis: restore succeeded but stale target-key cleanup failed: %w", err)
+		}
+	}
+
+	backupKeys := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		backupKeys = append(backupKeys, entry.backupKey)
+	}
+	if err := a.client.Del(ctx, backupKeys...).Err(); err != nil {
+		return fmt.Errorf("Redis: restore succeeded but backup cleanup failed: %w", err)
 	}
 	return nil
 }
