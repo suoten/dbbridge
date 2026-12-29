@@ -45,15 +45,15 @@ func WithNoTableLocks() Option {
 
 // Base PostgreSQL 兼容协议适配器基座。
 type Base struct {
-	Brand      string // 品牌名，用于错误信息
-	db         *sql.DB
-	driver     string // "pgx"（postgres/CockroachDB/TimescaleDB）或 "postgres"（lib/pq：openGauss/KingbaseES），Connect 时确定
+	Brand              string // 品牌名，用于错误信息
+	db                 *sql.DB
+	driver             string // "pgx"（postgres/CockroachDB/TimescaleDB）或 "postgres"（lib/pq：openGauss/KingbaseES），Connect 时确定
 	noComments         bool
 	binaryType         string
 	supportsTableLocks bool
-	tablespace string // 目标表空间（可选，CREATE TABLE 时追加 TABLESPACE 子句）
-	runSuffix  string // 本次运行唯一后缀（索引命名去重，见 types.RunSuffixAware）
-	filters    map[string]string // 按表 WHERE 过滤（源端读取生效，见 SetTableFilters）
+	tablespace         string            // 目标表空间（可选，CREATE TABLE 时追加 TABLESPACE 子句）
+	runSuffix          string            // 本次运行唯一后缀（索引命名去重，见 types.RunSuffixAware）
+	filters            map[string]string // 按表 WHERE 过滤（源端读取生效，见 SetTableFilters）
 }
 
 // sqlDriver 按品牌选择底层驱动：
@@ -591,7 +591,7 @@ ORDER BY kcu.ordinal_position
 // GetRowCount 获取表的行数
 // GetEstimatedRowCount 返回表行数估算值（pg_class.reltuples，毫秒级）。
 // 依赖统计信息新鲜度：迁移后需 ANALYZE 更新；从未收集（-1）时归 0 返回
-//（调用方应回退精确 COUNT，避免用不可靠估算造成误判）。
+// （调用方应回退精确 COUNT，避免用不可靠估算造成误判）。
 func (a *Base) GetEstimatedRowCount(ctx context.Context, tableName string) (int64, error) {
 	schemaName, bare := types.SplitQualified(tableName)
 	var regclass string
@@ -713,7 +713,6 @@ func (a *Base) partitionDescendantsWith(ctx context.Context, queryer partitionQu
 	}
 	return out, nil
 }
-
 
 // restorePartitionNameMap validates that every backup partition belongs to the
 // same batch, has a unique reversible name, and remains connected to the
@@ -1023,7 +1022,9 @@ func (a *Base) DropBackup(ctx context.Context, backupName string) error {
 		return fmt.Errorf("%s: 非法的备份表名 %q，拒绝删除", a.brand(), backupName)
 	}
 	tx, err := a.db.BeginTx(ctx, nil)
-	if err != nil { return fmt.Errorf("%s: 开始删除备份事务失败: %w", a.brand(), err) }
+	if err != nil {
+		return fmt.Errorf("%s: 开始删除备份事务失败: %w", a.brand(), err)
+	}
 	defer tx.Rollback()
 	lookup := func() (int64, error) {
 		var oid int64
@@ -1031,18 +1032,30 @@ func (a *Base) DropBackup(ctx context.Context, backupName string) error {
 		return oid, err
 	}
 	originalOID, err := lookup()
-	if err == sql.ErrNoRows { return tx.Commit() }
-	if err != nil { return fmt.Errorf("%s: 检查备份表 %s 失败: %w", a.brand(), backupName, err) }
+	if err == sql.ErrNoRows {
+		return tx.Commit()
+	}
+	if err != nil {
+		return fmt.Errorf("%s: 检查备份表 %s 失败: %w", a.brand(), backupName, err)
+	}
 	if a.supportsTableLocks {
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(backupName))); err != nil {
 			return fmt.Errorf("%s: 锁定备份表 %s 失败: %w", a.brand(), backupName, err)
 		}
 	}
 	lockedOID, err := lookup()
-	if err != nil { return fmt.Errorf("%s: 锁定后重新检查备份表 %s 失败: %w", a.brand(), backupName, err) }
-	if lockedOID != originalOID { return fmt.Errorf("%s: 备份表 %s 在删除期间被替换，拒绝继续", a.brand(), backupName) }
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(backupName))); err != nil { return fmt.Errorf("%s: 删除备份表失败: %w", a.brand(), err) }
-	if err := tx.Commit(); err != nil { return fmt.Errorf("%s: 提交删除备份事务失败: %w", a.brand(), err) }
+	if err != nil {
+		return fmt.Errorf("%s: 锁定后重新检查备份表 %s 失败: %w", a.brand(), backupName, err)
+	}
+	if lockedOID != originalOID {
+		return fmt.Errorf("%s: 备份表 %s 在删除期间被替换，拒绝继续", a.brand(), backupName)
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(backupName))); err != nil {
+		return fmt.Errorf("%s: 删除备份表失败: %w", a.brand(), err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%s: 提交删除备份事务失败: %w", a.brand(), err)
+	}
 	return nil
 }
 
