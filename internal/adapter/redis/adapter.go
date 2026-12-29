@@ -135,6 +135,68 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 	return count > 0, nil
 }
 
+// snapshotRedisKey reads the serialized value and its expiration in one
+// server-side operation. Separate PTTL and DUMP calls can observe different
+// versions when a key is updated or expires during backup.
+func snapshotRedisKey(ctx context.Context, client *redis.Client, key string) (string, time.Time, error) {
+	result, err := client.Eval(ctx, redisBackupSnapshotScript, []string{key}).Slice()
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if len(result) != 4 {
+		return "", time.Time{}, fmt.Errorf("unexpected Redis snapshot response length %d", len(result))
+	}
+	dump, ok := result[0].(string)
+	if !ok {
+		if raw, rawOK := result[0].([]byte); rawOK {
+			dump = string(raw)
+			ok = true
+		}
+	}
+	if !ok || dump == "" {
+		return "", time.Time{}, fmt.Errorf("Redis returned an empty or invalid DUMP payload")
+	}
+	ttlMillis, ok := result[1].(int64)
+	if !ok {
+		return "", time.Time{}, fmt.Errorf("unexpected Redis snapshot TTL type %T", result[1])
+	}
+	if ttlMillis == -2 {
+		return "", time.Time{}, fmt.Errorf("key expired during snapshot")
+	}
+	if ttlMillis == 0 {
+		return "", time.Time{}, fmt.Errorf("key is within one millisecond of expiration")
+	}
+	if ttlMillis == -1 {
+		return dump, time.Time{}, nil
+	}
+	if ttlMillis < 0 {
+		return "", time.Time{}, fmt.Errorf("unexpected negative Redis TTL %dms", ttlMillis)
+	}
+	seconds, ok := result[2].(int64)
+	if !ok {
+		return "", time.Time{}, fmt.Errorf("unexpected Redis server time seconds type %T", result[2])
+	}
+	microseconds, ok := result[3].(int64)
+	if !ok {
+		return "", time.Time{}, fmt.Errorf("unexpected Redis server time microseconds type %T", result[3])
+	}
+	serverTime := time.Unix(seconds, microseconds*int64(time.Microsecond))
+	return dump, serverTime.Add(time.Duration(ttlMillis) * time.Millisecond), nil
+}
+
+const redisBackupSnapshotScript = `
+local dump = redis.call("DUMP", KEYS[1])
+if not dump then
+  return redis.error_reply("key disappeared during backup snapshot")
+end
+local ttl = redis.call("PTTL", KEYS[1])
+if ttl == -2 then
+  return redis.error_reply("key expired during backup snapshot")
+end
+local now = redis.call("TIME")
+return {dump, ttl, tonumber(now[1]), tonumber(now[2])}
+`
+
 const redisPromoteRestoreScript = `
 local pairCount = tonumber(ARGV[1])
 local staleCount = tonumber(ARGV[2])
@@ -286,29 +348,11 @@ func (a *Adapter) backupTableAt(ctx context.Context, tableName string, now time.
 	}()
 	for _, oldKey := range keys {
 		newKey := backupName + ":" + strings.TrimPrefix(oldKey, tableName+":")
-		ttl, err := a.client.PTTL(ctx, oldKey).Result()
+		dump, expiresAt, err := snapshotRedisKey(ctx, a.client, oldKey)
 		if err != nil {
-			return "", fmt.Errorf("Redis: read TTL for key %q failed: %w", oldKey, err)
+			return "", fmt.Errorf("Redis: snapshot key %q failed: %w", oldKey, err)
 		}
-		if ttl == -2*time.Nanosecond {
-			return "", fmt.Errorf("Redis: key %q expired during backup", oldKey)
-		}
-		if ttl == 0 {
-			return "", fmt.Errorf("Redis: key %q is within one millisecond of expiration; refusing to create a persistent backup", oldKey)
-		}
-		expiresAt := time.Time{}
-		if ttl > 0 {
-			expiresAt = time.Now().Add(ttl)
-		} else {
-			ttl = 0
-		}
-		dump, err := a.client.Dump(ctx, oldKey).Result()
-		if err != nil {
-			return "", fmt.Errorf("Redis: dump key %q failed: %w", oldKey, err)
-		}
-		if dump == "" {
-			return "", fmt.Errorf("Redis: key %q returned an empty DUMP payload", oldKey)
-		}
+		var ttl time.Duration
 		if !expiresAt.IsZero() {
 			ttl = time.Until(expiresAt)
 			if ttl < time.Millisecond {

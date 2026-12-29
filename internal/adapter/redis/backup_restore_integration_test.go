@@ -78,6 +78,49 @@ func TestRedisBackupRestoreIntegration(t *testing.T) {
 	}
 }
 
+func TestRedisBackupSnapshotCapturesValueAndTTL(t *testing.T) {
+	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.FlushDB(context.Background())
+
+	if err := client.Set(ctx, "snapshot:expiring", "snapshot-value", 45*time.Second).Err(); err != nil {
+		t.Fatal(err)
+	}
+	dump, expiresAt, err := snapshotRedisKey(ctx, client, "snapshot:expiring")
+	if err != nil {
+		t.Fatalf("snapshot expiring key: %v", err)
+	}
+	if dump == "" || expiresAt.IsZero() {
+		t.Fatalf("expiring snapshot must include payload and absolute expiration: dump=%t expiresAt=%v", dump != "", expiresAt)
+	}
+	if remaining := time.Until(expiresAt); remaining <= 0 || remaining > 45*time.Second {
+		t.Fatalf("snapshot expiration remaining = %s; want (0, 45s]", remaining)
+	}
+
+	if err := client.Set(ctx, "snapshot:persistent", "persistent-value", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	dump, expiresAt, err = snapshotRedisKey(ctx, client, "snapshot:persistent")
+	if err != nil {
+		t.Fatalf("snapshot persistent key: %v", err)
+	}
+	if dump == "" || !expiresAt.IsZero() {
+		t.Fatalf("persistent snapshot must have payload and no expiration: dump=%t expiresAt=%v", dump != "", expiresAt)
+	}
+}
+
 func TestRedisRestorePromotionPreflightDoesNotMutateTargets(t *testing.T) {
 	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
 	if addr == "" {
