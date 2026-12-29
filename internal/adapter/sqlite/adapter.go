@@ -425,25 +425,43 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 }
 
 // RestoreFromBackup 从备份表恢复
-func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) (retErr error) {
 	if err := validateSQLiteRestoreNames(backupName, originalName); err != nil {
 		return err
 	}
-	// SQLite 外键开关是连接级设置，必须在事务外修改。Connect 将连接池限制为
-	// 单连接，确保 PRAGMA、事务 DDL 和恢复外键检查都作用于同一连接。
-	if _, err := a.db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
-		return fmt.Errorf("sqlite: 关闭外键检查失败: %w", err)
+
+	// Pin one physical connection for the entire operation. PRAGMA
+	// foreign_keys is connection-scoped; issuing it through *sql.DB and then
+	// starting a transaction leaves a window where another goroutine can use
+	// the same pooled connection while enforcement is disabled.
+	conn, err := a.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("sqlite: 获取恢复专用连接失败: %w", err)
 	}
-	foreignKeysEnabled := false
 	defer func() {
-		if !foreignKeysEnabled {
-			_, _ = a.db.ExecContext(context.Background(), "PRAGMA foreign_keys=ON")
+		if _, restoreErr := conn.ExecContext(context.Background(), "PRAGMA foreign_keys=ON"); restoreErr != nil {
+			if retErr == nil {
+				retErr = fmt.Errorf("sqlite: 恢复后重新启用外键检查失败: %w", restoreErr)
+			} else {
+				retErr = fmt.Errorf("%w；重新启用外键检查失败: %v", retErr, restoreErr)
+			}
+		}
+		if closeErr := conn.Close(); closeErr != nil {
+			if retErr == nil {
+				retErr = fmt.Errorf("sqlite: 释放恢复专用连接失败: %w", closeErr)
+			} else {
+				retErr = fmt.Errorf("%w；释放恢复专用连接失败: %v", retErr, closeErr)
+			}
 		}
 	}()
 
-	// SQLite 支持事务性 DDL。先开启事务，再检查目标表，保证 DROP 成功而
-	// 后续备份表重命名失败时，原目标表仍可由 rollback 完整恢复。
-	tx, err := a.db.BeginTx(ctx, nil)
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+		return fmt.Errorf("sqlite: 关闭外键检查失败: %w", err)
+	}
+
+	// SQLite 支持事务性 DDL。事务也必须从已固定的连接创建，确保
+	// foreign_keys 的开关、DROP/RENAME、foreign_key_check 全部在同一连接。
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("sqlite: 开始恢复事务失败: %w", err)
 	}
@@ -466,8 +484,9 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", escapeIdent(backupName), escapeIdent(originalName))); err != nil {
 		return rollback(fmt.Errorf("sqlite: 恢复备份失败 (%s→%s): %w", backupName, originalName, err))
 	}
-	// Check every foreign key before committing. PRAGMA foreign_keys=ON does not
-	// retroactively validate rows written while enforcement was disabled.
+
+	// foreign_keys=ON 不会追溯检查关闭期间写入的数据；提交前显式检查
+	// 整个数据库，避免恢复父表时留下其他表的孤立外键引用。
 	fkRows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
 	if err != nil {
 		return rollback(fmt.Errorf("sqlite: 检查恢复后的外键约束失败: %w", err))
@@ -498,11 +517,6 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("sqlite: 提交恢复事务失败: %w", err)
 	}
-
-	if _, err := a.db.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
-		return fmt.Errorf("sqlite: 恢复完成但重新启用外键检查失败: %w", err)
-	}
-	foreignKeysEnabled = true
 	return nil
 }
 
