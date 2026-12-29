@@ -26,6 +26,7 @@ interface TableReport {
   rows: number
   status: string
   error?: string
+  rollbackError?: string
   duration: string
   backupTable?: string
   rolledBack?: boolean
@@ -45,6 +46,7 @@ interface MigrationReport {
   tablesTotal: number
   tablesSuccess: number
   tablesFailed: number
+  tablesCancelled?: number
   totalRows: number
   failedTables?: string[]
   tableDetails: TableReport[]
@@ -95,6 +97,7 @@ async function copyLogPath(path: string) {
 const statusConfig: Record<string, { label: string; icon: any; color: string; bg: string }> = {
   success: { label: '成功', icon: CheckCircle2, color: 'var(--color-success)', bg: 'var(--color-success-light)' },
   failed: { label: '失败', icon: XCircle, color: 'var(--color-danger)', bg: 'var(--color-danger-light)' },
+  cancelled: { label: '已取消', icon: AlertCircle, color: 'var(--color-text-secondary)', bg: 'var(--color-bg)' },
   rolled_back: { label: '已回滚', icon: RotateCcw, color: 'var(--color-warning)', bg: 'var(--color-warning-light)' },
   skipped: { label: '跳过', icon: AlertCircle, color: 'var(--color-text-secondary)', bg: 'var(--color-bg)' },
 }
@@ -121,6 +124,14 @@ function getStatus(s: string) {
         <div class="summary-body">
           <span class="summary-value">{{ report.tablesFailed }}</span>
           <span class="summary-label">失败表</span>
+        </div>
+      </div>
+
+      <div class="summary-card neutral-card" v-if="report.tablesCancelled && report.tablesCancelled > 0">
+        <div class="summary-icon"><AlertCircle :size="24" /></div>
+        <div class="summary-body">
+          <span class="summary-value">{{ report.tablesCancelled }}</span>
+          <span class="summary-label">已取消表</span>
         </div>
       </div>
 
@@ -209,9 +220,13 @@ function getStatus(s: string) {
               <Archive :size="12" />
               {{ t.backupTable }}
             </span>
-            <span class="meta-error" v-if="t.error && !t.rolledBack" :title="t.error">
+            <span class="meta-error" v-if="t.error && !t.rollbackError && !t.rolledBack" :title="t.error">
               <AlertCircle :size="12" />
               {{ t.error }}
+            </span>
+            <span class="meta-rollback-error" v-if="t.rollbackError" :title="t.rollbackError">
+              <ShieldCheck :size="12" />
+              回滚失败：{{ t.rollbackError }}
             </span>
           </div>
         </div>
@@ -491,17 +506,20 @@ color: var(--color-text);
   font-family: var(--font-mono);
 }
 
-.meta-error {
+.meta-error,
+.meta-rollback-error {
   display: flex;
   align-items: center;
   gap: 4px;
   font-size: 11px;
   color: var(--color-danger);
-  max-width: 200px;
+  max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.meta-rollback-error { color: var(--color-warning); }
 
 .meta-item.backup {
   color: var(--color-warning);
@@ -587,7 +605,8 @@ color: var(--color-text);
     gap: 8px;
   }
 
-  .meta-error {
+  .meta-error,
+  .meta-rollback-error {
     max-width: 100%;
     white-space: normal;
   }

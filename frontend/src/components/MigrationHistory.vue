@@ -30,7 +30,10 @@ interface TableReport {
   rows: number
   status: string
   error?: string
+  rollbackError?: string
   duration: string
+  backupTable?: string
+  rolledBack?: boolean
 }
 
 interface MigrationRecord {
@@ -230,7 +233,8 @@ onMounted(() => {
                   <th>行数</th>
                   <th>状态</th>
                   <th>耗时</th>
-                  <th>错误</th>
+                  <th>备份表</th>
+                  <th>错误 / 回滚结果</th>
                 </tr>
               </thead>
               <tbody>
@@ -241,7 +245,11 @@ onMounted(() => {
                     {{ detailStatus(d.status).label }}
                   </td>
                   <td class="mh-det-num">{{ d.duration }}</td>
-                  <td class="mh-det-err" :title="d.error">{{ d.error || '-' }}</td>
+                  <td class="mh-det-err" :title="d.backupTable">{{ d.backupTable || '-' }}</td>
+                  <td class="mh-det-err" :title="d.rollbackError || d.error">
+                    <span v-if="d.rollbackError" class="mh-rollback-error">回滚失败：{{ d.rollbackError }}</span>
+                    <span v-else>{{ d.error || '-' }}</span>
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -521,5 +529,9 @@ onMounted(() => {
 
 .animate-spin {
   animation: spin 1s linear infinite;
+}
+ .mh-rollback-error {
+  color: var(--color-warning);
+  font-weight: 600;
 }
 </style>
