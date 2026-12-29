@@ -25,13 +25,16 @@ func (s *segmentCancellationSource) SegmentBoundaries(context.Context, string, [
 	return [][]any{{int64(10)}, {int64(20)}}, nil
 }
 
-func (s *segmentCancellationSource) ReadDataSegment(ctx context.Context, _ string, _ []string, _ []any, endKeys []any, limit int) ([]types.Row, error) {
+func (s *segmentCancellationSource) ReadDataSegment(ctx context.Context, _ string, _ []string, lastKeys []any, endKeys []any, limit int) ([]types.Row, error) {
 	select {
 	case s.limit <- limit:
 	default:
 	}
 	if endKeys[0].(int64) == 10 {
-		return []types.Row{{"id": int64(1)}}, nil
+		if len(lastKeys) == 0 {
+			return []types.Row{{"id": int64(1)}}, nil
+		}
+		return nil, nil
 	}
 	s.waiting.Store(true)
 	<-ctx.Done()
