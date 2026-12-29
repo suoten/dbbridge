@@ -310,6 +310,10 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	if err := pg.DropBackup(ctx, dropBackup); err != nil {
 		t.Fatalf("删除分区备份失败: %v", err)
 	}
+	// Recreate a live business table with the same name after deleting its
+	// backup, then prove DropBackup refuses to treat that name as a backup.
+	exec(`CREATE TABLE restore_drop_backup (id INTEGER PRIMARY KEY, value TEXT)`)
+	exec(`INSERT INTO restore_drop_backup VALUES (1, 'business-data')`)
 	if err := pg.DropBackup(ctx, "restore_drop_backup"); err == nil {
 		t.Fatal("DropBackup 必须拒绝删除不带备份标识的业务表")
 	}
