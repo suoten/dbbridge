@@ -343,6 +343,41 @@ func TestRestorePreservesGeneratedColumnsIndexesAndTriggers(t *testing.T) {
 	}
 }
 
+
+func TestRestoreQuickCheckHandlesQuotedTableNames(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+	const tableName = "inventory \"quoted\""
+
+	if err := a.ExecContext(ctx, "CREATE TABLE "+escapeIdent(tableName)+" (id INTEGER PRIMARY KEY, value TEXT NOT NULL)"); err != nil {
+		t.Fatalf("create quoted table: %v", err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO "+escapeIdent(tableName)+" (id, value) VALUES (1, 'preserved')"); err != nil {
+		t.Fatalf("insert quoted table: %v", err)
+	}
+	backupName, err := a.BackupTable(ctx, tableName)
+	if err != nil {
+		t.Fatalf("backup quoted table: %v", err)
+	}
+	if err := a.ExecContext(ctx, "CREATE TABLE "+escapeIdent(tableName)+" (id INTEGER PRIMARY KEY, value TEXT NOT NULL)"); err != nil {
+		t.Fatalf("create replacement quoted table: %v", err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO "+escapeIdent(tableName)+" (id, value) VALUES (2, 'replacement')"); err != nil {
+		t.Fatalf("insert replacement quoted table: %v", err)
+	}
+
+	if err := a.RestoreFromBackup(ctx, backupName, tableName); err != nil {
+		t.Fatalf("restore quoted table with quick_check: %v", err)
+	}
+	var value string
+	if err := a.db.QueryRowContext(ctx, "SELECT value FROM "+escapeIdent(tableName)+" WHERE id=1").Scan(&value); err != nil {
+		t.Fatalf("read restored quoted table: %v", err)
+	}
+	if value != "preserved" {
+		t.Fatalf("restored quoted table value = %q, want preserved", value)
+	}
+}
+
 func TestRestorePreservesCompositeForeignKeyCascade(t *testing.T) {
 	ctx := context.Background()
 	a := newTestAdapter(t)
