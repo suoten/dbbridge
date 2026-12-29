@@ -359,7 +359,7 @@ func TestRedisRestorePromotionRejectsConcurrentTTLMutation(t *testing.T) {
 	if addr == "" {
 		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	client := redis.NewClient(&redis.Options{Addr: addr})
 	defer client.Close()
@@ -371,13 +371,34 @@ func TestRedisRestorePromotionRejectsConcurrentTTLMutation(t *testing.T) {
 	}
 	defer client.FlushDB(context.Background())
 
-	for _, scenario := range []string{"target", "backup"} {
-		t.Run(scenario, func(t *testing.T) {
-			_ = client.FlushDB(ctx).Err()
-			if err := client.Set(ctx, "orders:1", "target-value", 0).Err(); err != nil {
+	scenarios := []struct {
+		name       string
+		mutatedKey string
+		initialTTL time.Duration
+		mutation   string
+	}{
+		{name: "target gains expiration", mutatedKey: "target", mutation: "expire"},
+		{name: "target expiration changes", mutatedKey: "target", initialTTL: 90 * time.Second, mutation: "expire"},
+		{name: "target expiration removed", mutatedKey: "target", initialTTL: 90 * time.Second, mutation: "persist"},
+		{name: "backup gains expiration", mutatedKey: "backup", mutation: "expire"},
+		{name: "backup expiration changes", mutatedKey: "backup", initialTTL: 90 * time.Second, mutation: "expire"},
+		{name: "backup expiration removed", mutatedKey: "backup", initialTTL: 90 * time.Second, mutation: "persist"},
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario.name, func(t *testing.T) {
+			if err := client.FlushDB(ctx).Err(); err != nil {
 				t.Fatal(err)
 			}
-			if err := client.Set(ctx, "backup:1", "backup-value", 0).Err(); err != nil {
+			targetTTL, backupTTL := time.Duration(0), time.Duration(0)
+			if scenario.mutatedKey == "target" {
+				targetTTL = scenario.initialTTL
+			} else {
+				backupTTL = scenario.initialTTL
+			}
+			if err := client.Set(ctx, "orders:1", "target-value", targetTTL).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Set(ctx, "backup:1", "backup-value", backupTTL).Err(); err != nil {
 				t.Fatal(err)
 			}
 			if err := client.Set(ctx, "stage:1", "restored", 0).Err(); err != nil {
@@ -391,12 +412,16 @@ func TestRedisRestorePromotionRejectsConcurrentTTLMutation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if scenario == "target" {
-				if err := client.PExpire(ctx, "orders:1", 30*time.Second).Err(); err != nil {
-					t.Fatal(err)
+			key := "orders:1"
+			if scenario.mutatedKey == "backup" {
+				key = "backup:1"
+			}
+			if scenario.mutation == "persist" {
+				if persisted, persistErr := client.Persist(ctx, key).Result(); persistErr != nil || !persisted {
+					t.Fatalf("remove key expiration: persisted=%v err=%v", persisted, persistErr)
 				}
 			} else {
-				if err := client.PExpire(ctx, "backup:1", 30*time.Second).Err(); err != nil {
+				if err := client.PExpire(ctx, key, 30*time.Second).Err(); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -415,5 +440,59 @@ func TestRedisRestorePromotionRejectsConcurrentTTLMutation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRedisRestorePromotionAllowsUnchangedExpiringKeys(t *testing.T) {
+	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.FlushDB(context.Background())
+
+	if err := client.Set(ctx, "orders:1", "target-value", 45*time.Second).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Set(ctx, "backup:1", "backup-value", 60*time.Second).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Set(ctx, "stage:1", "restored-value", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	targetSnapshot, err := snapshotRedisKeyState(ctx, client, "orders:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupSnapshot, err := snapshotRedisKeyState(ctx, client, "backup:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := client.Eval(ctx, redisPromoteRestoreScript,
+		[]string{"stage:1", "orders:1", "backup:1"},
+		1, 0, 1, 30000,
+		targetSnapshot.dump, targetSnapshot.expiresAtUnix,
+		backupSnapshot.dump, backupSnapshot.expiresAtUnix,
+	).Err(); err != nil {
+		t.Fatalf("unchanged finite TTL snapshots should permit promotion: %v", err)
+	}
+	if got, err := client.Get(ctx, "orders:1").Result(); err != nil || got != "restored-value" {
+		t.Fatalf("promoted target = %q, err=%v; want restored-value", got, err)
+	}
+	if exists, err := client.Exists(ctx, "backup:1").Result(); err != nil || exists != 0 {
+		t.Fatalf("backup key should be removed after promotion: exists=%d err=%v", exists, err)
+	}
+	if ttl, err := client.PTTL(ctx, "orders:1").Result(); err != nil || ttl <= 0 || ttl > 30*time.Second {
+		t.Fatalf("promoted target TTL = %s, err=%v; want (0, 30s]", ttl, err)
 	}
 }
