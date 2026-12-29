@@ -7,6 +7,8 @@ package redis
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -431,8 +433,29 @@ func (a *Adapter) backupTableAt(ctx context.Context, tableName string, now time.
 	return backupName, nil
 }
 
+// newRedisRestoreStagingPrefix returns an unpredictable namespace for one restore attempt.
+func newRedisRestoreStagingPrefix() (string, error) {
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", fmt.Errorf("Redis: generate restore staging identifier failed: %w", err)
+	}
+	return "_dbbridge_restore_" + hex.EncodeToString(token[:]), nil
+}
+
+// cleanupRedisStagingKeys bounds best-effort cleanup independently of request cancellation.
+func (a *Adapter) cleanupRedisStagingKeys(keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return a.client.Del(cleanupCtx, keys...).Err()
+}
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	stagingPrefix := fmt.Sprintf("_dbbridge_restore_%d", time.Now().UnixNano())
+	stagingPrefix, err := newRedisRestoreStagingPrefix()
+	if err != nil {
+		return err
+	}
 	return a.restoreFromBackupWithPrefix(ctx, backupName, originalName, stagingPrefix)
 }
 
@@ -460,14 +483,14 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 			entries[i].ttl = time.Until(entries[i].expiresAt)
 			if entries[i].ttl < time.Millisecond {
 				if len(stagingKeys) > 0 {
-					_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
+					_ = a.cleanupRedisStagingKeys(stagingKeys)
 				}
 				return fmt.Errorf("Redis: backup key %q expired while staging restore", entries[i].backupKey)
 			}
 		}
 		if err := a.client.Restore(ctx, entries[i].stagingKey, 0, entries[i].dump).Err(); err != nil {
 			if len(stagingKeys) > 0 {
-				_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
+				_ = a.cleanupRedisStagingKeys(stagingKeys)
 			}
 			return fmt.Errorf("Redis: stage restore key %q failed; live keys were not changed: %w", entries[i].targetKey, err)
 		}
@@ -480,7 +503,7 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 	// complete before the single Lua operation changes the live keyspace.
 	targetKeys, err := a.scanKeys(ctx, originalName+":*")
 	if err != nil {
-		_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
+		_ = a.cleanupRedisStagingKeys(stagingKeys)
 		return fmt.Errorf("Redis: scan target keys before restore failed; live keys were not changed: %w", err)
 	}
 	wanted := make(map[string]struct{}, len(entries))
@@ -510,7 +533,7 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 	keys = append(keys, stale...)
 	keys = append(keys, backupKeys...)
 	if err := a.client.Eval(ctx, redisPromoteRestoreScript, keys, args...).Err(); err != nil {
-		_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
+		_ = a.cleanupRedisStagingKeys(stagingKeys)
 		return fmt.Errorf("Redis: promote staged restore %q to %q failed; backup keys were retained when promotion did not complete: %w", backupName, originalName, err)
 	}
 	return nil
