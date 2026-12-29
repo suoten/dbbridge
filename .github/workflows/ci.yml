@@ -68,12 +68,12 @@ jobs:
           "internal/webserver/security_test.go"
           do
             normalized="$(mktemp)"
-            tr -d '\\r' < "$file" > "$normalized"
+            tr -d '\r' < "$file" > "$normalized"
             diff="$(gofmt -d "$normalized")"
             rm -f "$normalized"
             if [[ -n "$diff" ]]; then
               echo "Unformatted Go file: $file"
-              printf '%s\\n' "$diff"
+              printf '%s\n' "$diff"
               exit 1
             fi
           done
@@ -87,12 +87,12 @@ jobs:
           "internal/orchestrator/parallel_cancel_test.go"
           do
             normalized="$(mktemp)"
-            tr -d '\\r' < "$file" > "$normalized"
+            tr -d '\r' < "$file" > "$normalized"
             diff="$(gofmt -d "$normalized")"
             rm -f "$normalized"
             if [[ -n "$diff" ]]; then
               echo "Unformatted Go file: $file"
-              printf '%s\\n' "$diff"
+              printf '%s\n' "$diff"
               exit 1
             fi
           done
@@ -110,12 +110,12 @@ jobs:
           "pkg/adapter_test.go"
           do
             normalized="$(mktemp)"
-            tr -d '\\r' < "$file" > "$normalized"
+            tr -d '\r' < "$file" > "$normalized"
             diff="$(gofmt -d "$normalized")"
             rm -f "$normalized"
             if [[ -n "$diff" ]]; then
               echo "Unformatted Go file: $file"
-              printf '%s\\n' "$diff"
+              printf '%s\n' "$diff"
               exit 1
             fi
           done
