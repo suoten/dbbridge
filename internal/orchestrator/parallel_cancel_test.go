@@ -118,9 +118,9 @@ func (s *partialSegmentSource) ReadDataSegment(ctx context.Context, _ string, _ 
 
 type partialSegmentTarget struct {
 	types.DatabaseAdapter
-	writes atomic.Int32
+	writes  atomic.Int32
 	written chan struct{}
-	err error
+	err     error
 }
 
 func (t *partialSegmentTarget) WriteData(context.Context, string, []string, []types.Row) error {
