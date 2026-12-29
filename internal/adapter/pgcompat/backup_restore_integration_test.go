@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -246,6 +247,42 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	if err := pg.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM restore_rollback`).Scan(&rows); err != nil || rows != 1 {
 		t.Fatalf("重试恢复后的分区数据异常: rows=%d err=%v", rows, err)
 	}
+
+	// Concurrent backup attempts against one source table must serialize. Exactly
+	// one may rename the source; the other must fail without creating a second
+	// partially named backup tree.
+	exec(`CREATE TABLE restore_concurrent_backup (id INTEGER PRIMARY KEY, value TEXT)`)
+	exec(`INSERT INTO restore_concurrent_backup VALUES (1, 'single-winner')`)
+	concurrentTime := mustParseBackupTime(t, "20261229_101112_123456780")
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := pg.backupTableAt(ctx, "restore_concurrent_backup", concurrentTime)
+			results <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	successes, failures := 0, 0
+	for err := range results {
+		if err == nil { successes++ } else { failures++ }
+	}
+	if successes != 1 || failures != 1 {
+		t.Fatalf("并发备份结果不符合串行化预期: success=%d failure=%d", successes, failures)
+	}
+	if exists, err := pg.TableExists(ctx, "restore_concurrent_backup"); err != nil || exists {
+		t.Fatalf("并发备份成功后源表应只被重命名一次: exists=%v err=%v", exists, err)
+	}
+	if exists, err := pg.TableExists(ctx, "_bak_restore_concurrent_backup_20261229_101112_123456780"); err != nil || !exists {
+		t.Fatalf("并发备份应只留下一个完整备份: exists=%v err=%v", exists, err)
+	}
+	exec(`DROP TABLE "_bak_restore_concurrent_backup_20261229_101112_123456780"`)
 
 	// DropBackup on a partitioned backup must remove the parent and all descendants.
 	exec(`CREATE TABLE restore_drop_backup (id INTEGER, bucket INTEGER) PARTITION BY RANGE (bucket)`)

@@ -821,6 +821,13 @@ func (a *Base) backupTableAt(ctx context.Context, tableName string, now time.Tim
 	}
 	defer tx.Rollback()
 
+	// Lock the root and its partition hierarchy before reading metadata. This
+	// prevents concurrent ATTACH/DETACH or another backup from invalidating the
+	// descendant list between discovery and the rename sequence.
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(tableName))); err != nil {
+		return "", fmt.Errorf("%s: 锁定待备份表 %s 失败: %w", a.brand(), tableName, err)
+	}
+
 	var parentOID int64
 	var relKind string
 	if err := tx.QueryRowContext(ctx, `
@@ -913,6 +920,11 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 	}
 	defer tx.Rollback()
 
+	// Serialize restore against backup cleanup and other restore/DDL operations.
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(backupName))); err != nil {
+		return fmt.Errorf("%s: 锁定备份表 %s 失败: %w", a.brand(), backupName, err)
+	}
+
 	var backupOID int64
 	var relKind string
 	if err := tx.QueryRowContext(ctx, `
@@ -955,6 +967,11 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 		return fmt.Errorf("%s: 检查目标表 %s 是否存在失败: %w", a.brand(), originalName, err)
 	}
 	if targetExists {
+		// Re-acquire the target under an exclusive lock after the existence
+		// check; if another session removed/replaced it, fail safely and roll back.
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(originalName))); err != nil {
+			return fmt.Errorf("%s: 锁定恢复目标 %s 失败，事务已回滚: %w", a.brand(), originalName, err)
+		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(originalName))); err != nil {
 			return fmt.Errorf("%s: 删除当前表失败（可能存在依赖视图/外键），事务已回滚: %w", a.brand(), err)
 		}
