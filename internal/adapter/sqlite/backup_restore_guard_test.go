@@ -90,15 +90,13 @@ func TestRestoreFromBackupRollsBackOnForeignKeyViolation(t *testing.T) {
 	if err != nil || !exists {
 		t.Fatalf("backup table must remain available after rollback: exists=%v err=%v", exists, err)
 	}
-}
 
 	// The adapter must restore connection-level foreign-key enforcement even
 	// when the restore transaction is rejected and rolled back.
 	if err := a.ExecContext(ctx, "INSERT INTO child(id, parent_id) VALUES (2, 999)"); err == nil {
 		t.Fatal("foreign-key enforcement remained disabled after failed restore")
 	}
-
-
+}
 
 func TestRestoreFromBackupPreservesForeignKeyRelationships(t *testing.T) {
 	ctx := context.Background()
