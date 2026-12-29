@@ -201,7 +201,7 @@ build_from_source() {
         rm -rf "$src_dir"
         git clone --depth 1 -b "$BRANCH" "$REPO_URL" "$src_dir" 2>/dev/null || \
             git clone --depth 1 "$REPO_URL" "$src_dir"
-    elif [[ -d "$(pwd)/go.mod" ]]; then
+    elif [[ -f "$(pwd)/go.mod" ]]; then
         info "使用当前目录源码"
         src_dir="$(pwd)"
     else
@@ -209,20 +209,19 @@ build_from_source() {
     fi
 
     cd "$src_dir"
-    info "安装前端依赖..."
-    cd frontend && npm install --legacy-peer-deps 2>/dev/null || npm install 2>/dev/null || true
-    cd "$src_dir"
-
+    info "安装前端依赖（严格使用 lockfile）..."
+    cd "$src_dir/frontend"
+    npm ci --legacy-peer-deps
     info "构建前端资源..."
-    cd frontend && npm run build 2>/dev/null || true
+    rm -rf dist
+    npm run build
+    [[ -s dist/index.html ]] || fatal "前端构建完成但 dist/index.html 不存在"
     cd "$src_dir"
 
     info "编译 Go 后端（headless 模式）..."
     export GOPROXY=https://goproxy.cn,direct
-    # 在 Linux 服务器上以 headless 模式编译（无 GUI 依赖）
-    CGO_ENABLED=1 wails build -tags webserver -ldflags "-s -w" 2>/dev/null || \
-        CGO_ENABLED=1 go build -tags webserver -ldflags "-s -w" -o "dbbridge" . 2>/dev/null || \
-        CGO_ENABLED=0 go build -ldflags "-s -w" -o "dbbridge" .
+    # Web 服务无需 Wails/GTK 桌面运行时，使用纯 Go 构建。
+    CGO_ENABLED=0 go build -ldflags "-s -w" -o "$src_dir/dbbridge" .
 
     if [[ ! -f "$src_dir/build/bin/DBBridge" && ! -f "$src_dir/dbbridge" ]]; then
         fatal "构建失败，请检查日志"
@@ -289,7 +288,7 @@ Type=simple
 User=${APP_USER}
 Group=${APP_USER}
 WorkingDirectory=${WORK_DIR}
-ExecStart=${APP_BIN} --web --port ${WEB_PORT}
+ExecStart=${APP_BIN} --web --host 127.0.0.1 --port ${WEB_PORT}
 ExecStop=/bin/kill -TERM \$MAINPID
 Restart=on-failure
 RestartSec=5
@@ -323,7 +322,7 @@ start_service() {
     info "启动 DBBridge 服务..."
     systemctl start dbbridge 2>/dev/null || {
         warn "systemd 启动失败，尝试直接运行..."
-        nohup "$APP_BIN" --web --port "$WEB_PORT" >> "$LOG_FILE" 2>&1 &
+        nohup "$APP_BIN" --web --host 127.0.0.1 --port "$WEB_PORT" >> "$LOG_FILE" 2>&1 &
         echo $! > "$PID_FILE"
     }
     sleep 2
@@ -360,7 +359,8 @@ print_result() {
     echo -e "${GREEN}  ${BOLD}✅ DBBridge 安装部署完成！${NC}"
     echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo
-    echo -e "  ${BOLD}访问地址:${NC}  http://${server_ip}:${WEB_PORT}"
+    echo -e "  ${BOLD}本机访问:${NC}  http://127.0.0.1:${WEB_PORT}"
+    echo -e "  ${YELLOW}安全提示:${NC} 服务仅监听本机回环地址，请通过 Nginx/宝塔反向代理访问。不要直接开放 ${WEB_PORT} 端口。"
     echo -e "  ${BOLD}安装目录:${NC}  ${APP_DIR}"
     echo -e "  ${BOLD}配置文件:${NC}  ${APP_DIR}/config.yaml"
     echo -e "  ${BOLD}日志文件:${NC}  ${LOG_FILE}"
@@ -389,27 +389,30 @@ main() {
     print_banner
     check_root
 
-    step 1 "环境检查与依赖安装"
-    install_dependencies
-    ensure_go
-    ensure_node
-    ensure_wails
-
-    step 2 "创建系统用户"
-    create_user
-
-    step 3 "编译构建 DBBridge"
+    step 1 "检查安装来源"
     if [[ -n "$DOWNLOAD_URL" ]]; then
         download_binary
+    elif [[ -f "$(pwd)/dbbridge" || -f "$(pwd)/DBBridge" ]]; then
+        local_binary="$(pwd)/dbbridge"
+        [[ -f "$local_binary" ]] || local_binary="$(pwd)/DBBridge"
+        info "检测到发布包中的预编译二进制: $local_binary"
+        mkdir -p "$APP_DIR"
+        install -m 0755 "$local_binary" "$APP_BIN"
     else
+        step 2 "环境检查与依赖安装"
+        install_dependencies
+        ensure_go
+        ensure_node
         build_from_source
     fi
+
+    step 3 "创建专用用户"
+    create_user
 
     step 4 "配置 systemd 服务"
     setup_systemd
 
-    step 5 "配置防火墙"
-    setup_firewall
+    # 不开放后端端口：Web 服务默认只绑定 127.0.0.1，由反向代理对外提供访问。
 
     step 6 "启动服务"
     start_service
@@ -435,14 +438,14 @@ case "${1:-}" in
         echo "DBBridge 一键安装部署脚本"
         echo ""
         echo "用法:"
-        echo "  sudo bash install.sh            # 从当前目录源码编译安装"
+        echo "  sudo bash install.sh            # 安装当前发布包二进制或从源码编译"
         echo "  sudo bash install.sh -u         # 卸载 DBBridge"
         echo ""
         echo "环境变量:"
         echo "  DOWNLOAD_URL=xxx  下载预编译二进制（跳过编译）"
         echo "  REPO_URL=xxx      从 Git 仓库克隆源码编译"
         echo "  BRANCH=xxx        指定 Git 分支（默认 master）"
-        echo "  DBBRIDGE_PORT=xxx 指定服务端口（默认 8989）"
+        echo "  DBBRIDGE_PORT=xxx 指定本机服务端口（默认 8989）"
         ;;
     *)
         main "$@"
