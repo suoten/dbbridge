@@ -26,6 +26,7 @@ type MigrationRecord struct {
 	TablesTotal   int             `json:"tablesTotal"`
 	TablesSuccess int             `json:"tablesSuccess"`
 	TablesFailed  int             `json:"tablesFailed"`
+	TablesCancelled int           `json:"tablesCancelled"`
 	TotalRows     int64           `json:"totalRows"`
 	Status        string          `json:"status"` // "success", "failed", "partial"
 	TableDetails  json.RawMessage `json:"tableDetails,omitempty"`
@@ -90,6 +91,7 @@ func initSchema(db *sql.DB) error {
 		tables_total INTEGER NOT NULL DEFAULT 0,
 		tables_success INTEGER NOT NULL DEFAULT 0,
 		tables_failed INTEGER NOT NULL DEFAULT 0,
+		tables_cancelled INTEGER NOT NULL DEFAULT 0,
 		total_rows INTEGER NOT NULL DEFAULT 0,
 		status TEXT NOT NULL DEFAULT 'unknown',
 		table_details TEXT,
@@ -98,8 +100,35 @@ func initSchema(db *sql.DB) error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_migration_created ON migration_records(created_at DESC);
 	`
-	_, err := db.Exec(schema)
-	return err
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	return ensureColumn(db, "tables_cancelled", "INTEGER NOT NULL DEFAULT 0")
+}
+
+func ensureColumn(db *sql.DB, column, definition string) error {
+	rows, err := db.Query("PRAGMA table_info(migration_records)")
+	if err != nil {
+		return fmt.Errorf("检查迁移历史表结构失败: %w", err)
+	}
+	found := false
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, columnType string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return fmt.Errorf("读取迁移历史表结构失败: %w", err)
+		}
+		if name == column { found = true }
+	}
+	if err := rows.Err(); err != nil { rows.Close(); return err }
+	if err := rows.Close(); err != nil { return err }
+	if found { return nil }
+	if _, err := db.Exec("ALTER TABLE migration_records ADD COLUMN " + column + " " + definition); err != nil {
+		return fmt.Errorf("升级迁移历史表结构失败（%s）: %w", column, err)
+	}
+	return nil
 }
 
 // SaveRecord 保存一条迁移记录
@@ -124,13 +153,13 @@ func (s *Store) SaveRecord(record MigrationRecord) error {
 		INSERT INTO migration_records
 		(start_time, end_time, duration, source_type, source_host, source_db,
 		 target_type, target_host, target_db, tables_total, tables_success,
-		 tables_failed, total_rows, status, table_details, backups, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 tables_failed, tables_cancelled, total_rows, status, table_details, backups, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		record.StartTime, record.EndTime, record.Duration,
 		record.SourceType, record.SourceHost, record.SourceDB,
 		record.TargetType, record.TargetHost, record.TargetDB,
-		record.TablesTotal, record.TablesSuccess, record.TablesFailed,
+		record.TablesTotal, record.TablesSuccess, record.TablesFailed, record.TablesCancelled,
 		record.TotalRows, record.Status, tdStr, bkStr, record.CreatedAt,
 	)
 	return err
@@ -141,7 +170,7 @@ func (s *Store) GetRecords() ([]MigrationRecord, error) {
 	rows, err := s.db.Query(`
 		SELECT id, start_time, end_time, duration, source_type, source_host, source_db,
 		       target_type, target_host, target_db, tables_total, tables_success,
-		       tables_failed, total_rows, status, table_details, backups, created_at
+		       tables_failed, tables_cancelled, total_rows, status, table_details, backups, created_at
 		FROM migration_records
 		ORDER BY created_at DESC
 	`)
@@ -158,7 +187,7 @@ func (s *Store) GetRecords() ([]MigrationRecord, error) {
 			&r.ID, &r.StartTime, &r.EndTime, &r.Duration,
 			&r.SourceType, &r.SourceHost, &r.SourceDB,
 			&r.TargetType, &r.TargetHost, &r.TargetDB,
-			&r.TablesTotal, &r.TablesSuccess, &r.TablesFailed,
+			&r.TablesTotal, &r.TablesSuccess, &r.TablesFailed, &r.TablesCancelled,
 			&r.TotalRows, &r.Status, &tableDetails, &backups, &r.CreatedAt,
 		)
 		if err != nil {
