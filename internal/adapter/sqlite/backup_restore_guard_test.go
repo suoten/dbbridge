@@ -236,6 +236,60 @@ func TestBackupTableUsesNanosecondTimestamp(t *testing.T) {
 }
 
 
+
+func TestRestoreRejectsViolationInWithoutRowIDChild(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+
+	for _, stmt := range []string{
+		"CREATE TABLE parent_key (tenant_id INTEGER NOT NULL, resource_id INTEGER NOT NULL, PRIMARY KEY (tenant_id, resource_id))",
+		"CREATE TABLE child_key (tenant_id INTEGER NOT NULL, resource_id INTEGER NOT NULL, label TEXT NOT NULL, PRIMARY KEY (tenant_id, resource_id), FOREIGN KEY (tenant_id, resource_id) REFERENCES parent_key(tenant_id, resource_id)) WITHOUT ROWID",
+		"INSERT INTO parent_key(tenant_id, resource_id) VALUES (1, 10)",
+		"INSERT INTO child_key(tenant_id, resource_id, label) VALUES (1, 10, 'dependent')",
+	} {
+		if err := a.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	backupName, err := a.BackupTable(ctx, "parent_key")
+	if err != nil {
+		t.Fatalf("backup parent: %v", err)
+	}
+	if err := a.ExecContext(ctx, "CREATE TABLE parent_key (tenant_id INTEGER NOT NULL, resource_id INTEGER NOT NULL, PRIMARY KEY (tenant_id, resource_id))"); err != nil {
+		t.Fatalf("recreate target parent: %v", err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO parent_key(tenant_id, resource_id) VALUES (2, 20)"); err != nil {
+		t.Fatalf("insert replacement parent: %v", err)
+	}
+
+	if _, err := a.db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+		t.Fatalf("disable foreign keys for corrupt fixture: %v", err)
+	}
+	if err := a.ExecContext(ctx, "DELETE FROM "+escapeIdent(backupName)+" WHERE tenant_id=1 AND resource_id=10"); err != nil {
+		t.Fatalf("corrupt backup fixture: %v", err)
+	}
+	if _, err := a.db.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
+		t.Fatalf("re-enable foreign keys: %v", err)
+	}
+
+	if err := a.RestoreFromBackup(ctx, backupName, "parent_key"); err == nil {
+		t.Fatal("restore must reject orphaned WITHOUT ROWID child references")
+	}
+	var tenantID, resourceID int
+	if err := a.db.QueryRowContext(ctx, "SELECT tenant_id, resource_id FROM parent_key").Scan(&tenantID, &resourceID); err != nil {
+		t.Fatalf("replacement parent was not restored after rejection: %v", err)
+	}
+	if tenantID != 2 || resourceID != 20 {
+		t.Fatalf("replacement parent changed after rejected restore: got (%d, %d), want (2, 20)", tenantID, resourceID)
+	}
+	exists, err := a.TableExists(ctx, backupName)
+	if err != nil || !exists {
+		t.Fatalf("backup must remain after rejected restore: exists=%v err=%v", exists, err)
+	}
+	assertSQLiteForeignKeysEnabled(t, a)
+}
+
 func TestRestorePreservesCompositeForeignKeyCascade(t *testing.T) {
 	ctx := context.Background()
 	a := newTestAdapter(t)
