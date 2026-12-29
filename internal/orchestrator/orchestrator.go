@@ -842,7 +842,7 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		if err := o.dropTargetTable(cleanupCtx, targetName); err != nil {
-			retErr = fmt.Errorf("%w；清理本次创建的目标表 %s 失败: %v", retErr, targetName, err)
+			retErr = fmt.Errorf("%w；清理本次创建的目标表 %s 失败: %w", retErr, targetName, err)
 			o.log("ERROR", tableName, fmt.Sprintf("部分目标表清理失败: %v", err))
 			return
 		}

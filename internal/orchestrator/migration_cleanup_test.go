@@ -125,7 +125,7 @@ func TestMigrateTableReportsCleanupFailureAlongsideWriteFailure(t *testing.T) {
 	o := newCleanupTestOrchestrator(types.MigrationConfig{}, target)
 
 	_, err := o.migrateTable(context.Background(), "source_table", "target_table")
-	if err == nil || !errors.Is(err, writeErr) || !strings.Contains(err.Error(), dropErr.Error()) {
+	if err == nil || !errors.Is(err, writeErr) || !errors.Is(err, dropErr) {
 		t.Fatalf("migrateTable() error = %v, want both write and cleanup errors", err)
 	}
 	if !target.tableExists {
