@@ -50,6 +50,27 @@ jobs:
       - name: Build
         run: go build ./...
 
+      - name: Verify Linux release binaries
+        if: runner.os == 'Linux'
+        env:
+          GOOS: linux
+          CGO_ENABLED: '0'
+        shell: bash
+        run: |
+          GOARCH=amd64 go build -o /tmp/dbbridge-linux-amd64 .
+          GOARCH=arm64 go build -o /tmp/dbbridge-linux-arm64 .
+
+      - name: Install Wails CLI (Windows)
+        if: runner.os == 'Windows'
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
+
+      - name: Build Windows desktop application
+        if: runner.os == 'Windows'
+        run: |
+          wails build -platform windows/amd64 -clean
+          if (!(Test-Path "build/bin/DBBridge.exe")) { throw "Wails desktop executable was not produced" }
+        shell: pwsh
+
       - name: Vet
         run: go vet ./...
 
