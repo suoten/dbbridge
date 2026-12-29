@@ -485,6 +485,39 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return rollback(fmt.Errorf("sqlite: 恢复备份失败 (%s→%s): %w", backupName, originalName, err))
 	}
 
+	// quick_check(table) 检查恢复表及其索引的底层结构；在事务提交前
+	// 执行，避免结构损坏的备份被当作成功恢复。
+	quickRows, err := tx.QueryContext(ctx, fmt.Sprintf("PRAGMA quick_check(%s)", escapeIdent(originalName)))
+	if err != nil {
+		return rollback(fmt.Errorf("sqlite: 检查恢复表结构完整性失败: %w", err))
+	}
+	quickCheckCount := 0
+	var quickCheckFailure string
+	for quickRows.Next() {
+		var result string
+		if err := quickRows.Scan(&result); err != nil {
+			_ = quickRows.Close()
+			return rollback(fmt.Errorf("sqlite: 读取恢复表完整性检查结果失败: %w", err))
+		}
+		quickCheckCount++
+		if result != "ok" && quickCheckFailure == "" {
+			quickCheckFailure = result
+		}
+	}
+	if err := quickRows.Err(); err != nil {
+		_ = quickRows.Close()
+		return rollback(fmt.Errorf("sqlite: 遍历恢复表完整性检查结果失败: %w", err))
+	}
+	if err := quickRows.Close(); err != nil {
+		return rollback(fmt.Errorf("sqlite: 关闭恢复表完整性检查结果失败: %w", err))
+	}
+	if quickCheckCount == 0 {
+		return rollback(fmt.Errorf("sqlite: 恢复表 %q 的完整性检查未返回结果", originalName))
+	}
+	if quickCheckFailure != "" {
+		return rollback(fmt.Errorf("sqlite: 恢复表结构完整性检查失败，已回滚: %s", quickCheckFailure))
+	}
+
 	// foreign_keys=ON 不会追溯检查关闭期间写入的数据；提交前显式检查
 	// 整个数据库，避免恢复父表时留下其他表的孤立外键引用。
 	fkRows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
