@@ -280,11 +280,14 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if err != nil {
 		return err
 	}
-	cleanupStaging := func(cause error) error {
+	dropStaging := func() error {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, cleanupErr := a.db.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(stagingName)))
-		if cleanupErr != nil {
+		_, err := a.db.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(stagingName)))
+		return err
+	}
+	cleanupStaging := func(cause error) error {
+		if cleanupErr := dropStaging(); cleanupErr != nil {
 			return fmt.Errorf("%w; staging table %q cleanup failed: %v", cause, stagingName, cleanupErr)
 		}
 		return cause
@@ -310,11 +313,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return cleanupStaging(fmt.Errorf("%w; target %q was not changed", err, originalName))
 	}
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(originalName))); err != nil {
-		_, cleanupErr := a.db.ExecContext(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(stagingName)))
-		if cleanupErr != nil {
-			return fmt.Errorf("TDengine: drop target %q failed: %w; staging table %q cleanup failed: %v", originalName, err, stagingName, cleanupErr)
-		}
-		return fmt.Errorf("TDengine: drop target %q failed: %w", originalName, err)
+		return cleanupStaging(fmt.Errorf("TDengine: drop target %q failed: %w", originalName, err))
 	}
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(originalName), escapeIdent(stagingName))); err != nil {
 		return fmt.Errorf("TDengine: recreate target %q failed: %w; staged recovery data remains in %q", originalName, err, stagingName)
@@ -326,7 +325,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if err := validateTDengineRestoredRowCount(stagedRows, restoredRows); err != nil {
 		return fmt.Errorf("%w; staged recovery data remains in %q", err, stagingName)
 	}
-	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(stagingName))); err != nil {
+	if err := dropStaging(); err != nil {
 		return fmt.Errorf("TDengine: restore completed but staging table %q cleanup failed: %w", stagingName, err)
 	}
 	return nil
