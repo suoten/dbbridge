@@ -342,11 +342,15 @@ func redisBackupSourceTable(backupName string) (string, bool) {
 			if len(timestamp) != len("20060102_150405_000000000") || timestamp[15] != '_' {
 				continue
 			}
+			validNanoseconds := true
 			for _, digit := range timestamp[16:] {
 				if digit < '0' || digit > '9' {
-					baseTimestamp = ""
+					validNanoseconds = false
 					break
 				}
+			}
+			if !validNanoseconds {
+				continue
 			}
 			baseTimestamp = timestamp[:15]
 		}
