@@ -8,11 +8,11 @@ package webserver
 
 import (
 	"context"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"crypto/subtle"
 	"log"
 	"net"
 	"net/http"
