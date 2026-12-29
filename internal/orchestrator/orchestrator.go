@@ -1986,7 +1986,7 @@ func (o *Orchestrator) dropTargetTable(ctx context.Context, tableName string) er
 		}
 		if table.Name == tableName {
 			// 不能把"仍存在的同名表"误判为已清理；这会让迁移失败后留下半成品。
-			return fmt.Errorf("删除目标表 %s 失败，表仍存在: %v", tableName, dropErr)
+			return fmt.Errorf("删除目标表 %s 失败，表仍存在: %w", tableName, dropErr)
 		}
 		actualDDL, genErr := o.targetAdapter.GenerateDropTableDDL(table.Name)
 		if genErr != nil {
