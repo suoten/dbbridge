@@ -121,6 +121,41 @@ func TestRedisBackupSnapshotCapturesValueAndTTL(t *testing.T) {
 	}
 }
 
+func TestRedisDropBackupRejectsBusinessPrefix(t *testing.T) {
+	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.FlushDB(context.Background())
+
+	if err := client.Set(ctx, "orders:1", "business-data", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	adapter := &Adapter{client: client}
+	if err := adapter.DropBackup(ctx, "orders"); err == nil {
+		t.Fatal("DropBackup must reject an ordinary business prefix")
+	}
+	if got, err := client.Get(ctx, "orders:1").Result(); err != nil || got != "business-data" {
+		t.Fatalf("business key changed after rejected backup deletion: value=%q err=%v", got, err)
+	}
+	if err := adapter.RestoreFromBackup(ctx, "orders", "orders"); err == nil {
+		t.Fatal("RestoreFromBackup must reject an ordinary prefix as a backup")
+	}
+	if got, err := client.Get(ctx, "orders:1").Result(); err != nil || got != "business-data" {
+		t.Fatalf("business key changed after rejected restore: value=%q err=%v", got, err)
+	}
+}
+
 func TestRedisRestorePromotionPreflightDoesNotMutateTargets(t *testing.T) {
 	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
 	if addr == "" {

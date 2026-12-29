@@ -316,6 +316,54 @@ func formatRedisBackupTimestamp(now time.Time) string {
 	return fmt.Sprintf("%s_%09d", utc.Format("20060102_150405"), utc.Nanosecond())
 }
 
+// redisBackupSourceTable validates DBBridge backup identifiers and returns
+// the original Redis prefix. Accept second-resolution identifiers from older
+// versions as well as current nanosecond identifiers.
+func redisBackupSourceTable(backupName string) (string, bool) {
+	if !strings.HasPrefix(backupName, "_bak_") {
+		return "", false
+	}
+	remainder := strings.TrimPrefix(backupName, "_bak_")
+	for _, layout := range []string{"20060102_150405_000000000", "20060102_150405"} {
+		suffixLength := len(layout)
+		if len(remainder) <= suffixLength+1 {
+			continue
+		}
+		separator := len(remainder) - suffixLength - 1
+		if remainder[separator] != '_' {
+			continue
+		}
+		source := remainder[:separator]
+		if source == "" {
+			continue
+		}
+		if _, err := time.Parse(layout, remainder[separator+1:]); err == nil {
+			return source, true
+		}
+	}
+	return "", false
+}
+
+func isValidRedisBackupName(backupName string) bool {
+	_, ok := redisBackupSourceTable(backupName)
+	return ok
+}
+
+func validateRedisRestoreNames(backupName, originalName string) error {
+	source, ok := redisBackupSourceTable(backupName)
+	if !ok {
+		return fmt.Errorf("Redis: invalid backup prefix %q", backupName)
+	}
+	if originalName == "" {
+		return fmt.Errorf("Redis: target prefix must not be empty")
+	}
+	if source != originalName {
+		return fmt.Errorf("Redis: backup %q belongs to prefix %q, not target %q", backupName, source, originalName)
+	}
+	return nil
+}
+
+
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
 	return a.backupTableAt(ctx, tableName, time.Now())
 }
@@ -373,8 +421,8 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 // restoreFromBackupWithPrefix exposes deterministic staging names to integration
 // tests while keeping the public restore path collision-resistant.
 func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, originalName, stagingPrefix string) error {
-	if backupName == "" || originalName == "" {
-		return fmt.Errorf("Redis: backup and target prefixes must not be empty")
+	if err := validateRedisRestoreNames(backupName, originalName); err != nil {
+		return err
 	}
 	if backupName == originalName || strings.HasPrefix(backupName, originalName+":") || strings.HasPrefix(originalName, backupName+":") {
 		return fmt.Errorf("Redis: backup prefix %q overlaps target prefix %q", backupName, originalName)
@@ -451,6 +499,9 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 }
 
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
+	if !isValidRedisBackupName(backupName) {
+		return fmt.Errorf("Redis: refusing to drop non-backup prefix %q", backupName)
+	}
 	keys, err := a.scanKeys(ctx, backupName+":*")
 	if err != nil {
 		return err
