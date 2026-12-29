@@ -1,3 +1,14 @@
+
+package pgcompat
+
+import (
+	"strings"
+	"time"
+	"testing"
+
+	types "dbbridge/pkg"
+)
+
 func TestFormatPGBackupTimestampPreservesNanoseconds(t *testing.T) {
 	instant := time.Date(2026, time.December, 29, 10, 11, 12, 123456789, time.FixedZone("UTC+8", 8*60*60))
 	got := formatPGBackupTimestamp(instant)
@@ -11,15 +22,6 @@ func TestFormatPGBackupTimestampPreservesNanoseconds(t *testing.T) {
 	}
 }
 
-package pgcompat
-
-import (
-	"strings"
-	"time"
-	"testing"
-
-	types "dbbridge/pkg"
-)
 
 func TestWithNoTableLocks(t *testing.T) {
 	withLocks := New("PostgreSQL")
