@@ -1646,7 +1646,7 @@ func (o *Orchestrator) countRollbacks(reports []types.TableReport) int {
 	return count
 }
 
- // isCreateTableStatement recognizes common dialect variants so failed migrations
+// isCreateTableStatement recognizes common dialect variants so failed migrations
  // still clean up a table created by CREATE TEMP, CREATE UNLOGGED, etc.
 func isCreateTableStatement(stmt string) bool {
 	remaining := strings.TrimSpace(stmt)
