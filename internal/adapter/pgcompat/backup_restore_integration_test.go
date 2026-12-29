@@ -295,6 +295,12 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	if err := pg.DropBackup(ctx, dropBackup); err != nil {
 		t.Fatalf("删除分区备份失败: %v", err)
 	}
+	if err := pg.DropBackup(ctx, "restore_drop_backup"); err == nil {
+		t.Fatal("DropBackup 必须拒绝删除不带备份标识的业务表")
+	}
+	if exists, err := pg.TableExists(ctx, "restore_drop_backup"); err != nil || !exists {
+		t.Fatalf("拒绝非法备份名后业务表应保留: exists=%v err=%v", exists, err)
+	}
 	if exists, err := pg.TableExists(ctx, dropBackup); err != nil || exists {
 		t.Fatalf("删除备份后父表仍存在: exists=%v err=%v", exists, err)
 	}

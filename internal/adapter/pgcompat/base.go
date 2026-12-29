@@ -1003,14 +1003,1067 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 	return nil
 }
 
-// DropBackup 删除备份表
+// DropBackup 删除由 DBBridge 生成的备份表。即使调用方绕过 BackupService，
+// 也不能把任意业务表名传入此方法触发 DROP。
 func (a *Base) DropBackup(ctx context.Context, backupName string) error {
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %s`, qualifyTable(backupName)))
+	schemaName, bareName := types.SplitQualified(backupName)
+	if !pgBackupNamePattern.MatchString(bareName) {
+		return fmt.Errorf("%s: 非法的备份表名 %q，拒绝删除", a.brand(), backupName)
+	}
+
+	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
+		return fmt.Errorf("%s: 开始删除备份事务失败: %w", a.brand(), err)
+	}
+	defer tx.Rollback()
+
+	lookup := func() (int64, string, error) {
+		var oid int64
+		var kind string
+		err := tx.QueryRowContext(ctx, `
+			SELECT c.oid, c.relkind::text
+			FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+			  AND c.relkind IN ('r', 'p')
+		`, bareName, schemaName).Scan(&oid, &kind)
+		return oid, kind, err
+	}
+
+	originalOID, _, err := lookup()
+	if err == sql.ErrNoRows {
+		return tx.Commit() // 保持原有 IF EXISTS 的幂等语义
+	}
+	if err != nil {
+		return fmt.Errorf("%s: 检查备份表 %s 失败: %w", a.brand(), backupName, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(backupName))); err != nil {
+		return fmt.Errorf("%s: 锁定备份表 %s 失败: %w", a.brand(), backupName, err)
+	}
+	lockedOID, _, err := lookup()
+	if err != nil {
+		return fmt.Errorf("%s: 锁定后重新检查备份表 %s 失败: %w", a.brand(), backupName, err)
+	}
+	if lockedOID != originalOID {
+		return fmt.Errorf("%s: 备份表 %s 在删除期间被替换，拒绝继续", a.brand(), backupName)
+	}
+
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(backupName))); err != nil {
 		return fmt.Errorf("%s: 删除备份表失败: %w", a.brand(), err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%s: 提交删除备份事务失败: %w", a.brand(), err)
 	}
 	return nil
 }
+
+var pgBackupNamePattern = regexp.MustCompile(`^_bak_.+_\\d{8}_\\d{6}(?:_\\d{9})?// Package pgcompat 提供基于 PostgreSQL 线协议的共享适配器基座。
+//
+// PostgreSQL、openGauss、KingbaseES、CockroachDB 共用本实现，
+// 通过 Option 表达差异（注释支持、二进制类型等）。
+package pgcompat
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"dbbridge/internal/typeconv"
+	types "dbbridge/pkg"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib" // pgx stdlib：注册 driver 并提供底层连接桥接
+	"github.com/lib/pq"              // openGauss/KingbaseES 等国产分支使用
+
+	"io"
+)
+
+// Option 基座行为选项
+type Option func(*Base)
+
+// WithNoComments 禁用注释读写与 COMMENT ON 生成（如 CockroachDB）
+func WithNoComments() Option {
+	return func(b *Base) { b.noComments = true }
+}
+
+// WithBinaryType 自定义二进制类型名（默认 BYTEA，CockroachDB 为 BYTES）
+func WithBinaryType(t string) Option {
+	return func(b *Base) { b.binaryType = t }
+}
+
+// Base PostgreSQL 兼容协议适配器基座。
+type Base struct {
+	Brand      string // 品牌名，用于错误信息
+	db         *sql.DB
+	driver     string // "pgx"（postgres/CockroachDB/TimescaleDB）或 "postgres"（lib/pq：openGauss/KingbaseES），Connect 时确定
+	noComments bool
+	binaryType string
+	tablespace string // 目标表空间（可选，CREATE TABLE 时追加 TABLESPACE 子句）
+	runSuffix  string // 本次运行唯一后缀（索引命名去重，见 types.RunSuffixAware）
+	filters    map[string]string // 按表 WHERE 过滤（源端读取生效，见 SetTableFilters）
+}
+
+// sqlDriver 按品牌选择底层驱动：
+//   - pgx v5（二进制协议，速度快；原生 COPY/取消支持）：postgres 主线、
+//     CockroachDB、TimescaleDB
+//   - lib/pq：openGauss / KingbaseES 等国产分支——pgx 对其协议扩展与
+//     认证方式的兼容性无法在本地验证，保守保留（行为与历史版本一致）
+func (a *Base) sqlDriver() string {
+	switch a.brand() {
+	case "postgres", "CockroachDB", "TimescaleDB":
+		return "pgx"
+	default:
+		return "postgres"
+	}
+}
+
+// SetRunSuffix 注入本次运行唯一后缀（PG 索引名 schema 级唯一，
+// 备份表会携带旧索引名存活，重跑迁移需去重）
+func (a *Base) SetRunSuffix(suffix string) {
+	a.runSuffix = suffix
+}
+
+// SetTableFilters 设置按表 WHERE 过滤条件（源端所有数据读取与行数统计生效）。
+// 键为源表名（支持裸名与 schema 限定名）；值为 SQL 条件表达式（由具备
+// 源库权限的操作者输入）。结构迁移不受过滤影响。
+func (a *Base) SetTableFilters(filters map[string]string) {
+	a.filters = filters
+}
+
+// whereFilterFor 返回表的过滤条件（裸名与限定名均匹配）
+func (a *Base) whereFilterFor(tableName string) (string, bool) {
+	if len(a.filters) == 0 {
+		return "", false
+	}
+	if f, ok := a.filters[tableName]; ok && strings.TrimSpace(f) != "" {
+		return f, true
+	}
+	_, bare := types.SplitQualified(tableName)
+	if f, ok := a.filters[bare]; ok && strings.TrimSpace(f) != "" {
+		return f, true
+	}
+	return "", false
+}
+
+// runIndexName 为索引名追加运行后缀（未注入后缀时原样返回）
+func (a *Base) runIndexName(name string) string {
+	if a.runSuffix == "" {
+		return name
+	}
+	return name + "_" + a.runSuffix
+}
+
+// New 创建基座实例
+func New(brand string, opts ...Option) *Base {
+	b := &Base{Brand: brand, binaryType: "BYTEA"}
+	for _, opt := range opts {
+		opt(b)
+	}
+	return b
+}
+
+// Connect 连接 PostgreSQL 数据库
+func (a *Base) Connect(ctx context.Context, config types.ConnectionConfig) error {
+	sslmode := config.SSLMode
+	if sslmode == "" {
+		sslmode = "prefer"
+	}
+	// 通过 URL 形式构造连接串，url.UserPassword 会自动编码密码中的特殊字符
+	query := url.Values{"sslmode": []string{sslmode}}
+	// 支持通过环境变量传递 SSL 证书路径（CockroachDB 安全模式等场景）
+	// lib/pq 也支持 PGSSLROOTCERT/PGSSLCERT/PGSSLKEY 环境变量，
+	// 但通过 URL 参数更可靠（不依赖进程级环境变量）
+	if cert := os.Getenv("PGSSLROOTCERT"); cert != "" {
+		query.Set("sslrootcert", cert)
+	}
+	if cert := os.Getenv("PGSSLCERT"); cert != "" {
+		query.Set("sslcert", cert)
+	}
+	if key := os.Getenv("PGSSLKEY"); key != "" {
+		query.Set("sslkey", key)
+	}
+	dsn := &url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(config.Username, config.Password),
+		Host:     fmt.Sprintf("%s:%d", config.Host, config.Port),
+		Path:     config.Database,
+		RawQuery: query.Encode(),
+	}
+	// 使用 sql.Open 而非 NewConnector：对 CockroachDB 等非标准 PG 后端的握手兼容性更好；
+	// driver 按 brand 选择（见 sqlDriver）：postgres 主线走 pgx v5 stdlib，
+	// openGauss/KingbaseES 等走 lib/pq
+	a.driver = a.sqlDriver()
+	db, err := sql.Open(a.driver, dsn.String())
+	if err != nil {
+		return fmt.Errorf("%s: 构造连接串失败: %w", a.brand(), err)
+	}
+	db.SetMaxOpenConns(10)
+	// sql.Open 不实际建连，用 Ping 立刻暴露认证/网络/数据库不存在等错误
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return fmt.Errorf("%s: 连接失败: %w", a.brand(), err)
+	}
+	a.db = db
+	return nil
+}
+
+// Close 关闭连接
+func (a *Base) Close() error {
+	if a.db != nil {
+		return a.db.Close()
+	}
+	return nil
+}
+
+func (a *Base) brand() string {
+	if a.Brand == "" {
+		return "postgres"
+	}
+	return a.Brand
+}
+
+// GetVersion 获取数据库版本
+func (a *Base) GetVersion(ctx context.Context) (string, error) {
+	var version string
+	err := a.db.QueryRowContext(ctx, "SELECT version()").Scan(&version)
+	if err != nil {
+		return "", fmt.Errorf("%s: 获取版本失败: %w", a.brand(), err)
+	}
+	return version, nil
+}
+
+// GetTables 获取所有表。
+// 注意排除声明式分区的子表（relispartition）：它们由分区父表统一代表
+// （SELECT 父表即覆盖全部分区数据），单独列出会导致父表+子分区各迁一遍
+// 造成数据翻倍，且目标库分区结构无法保持。
+func (a *Base) GetTables(ctx context.Context) ([]types.TableMeta, error) {
+	commentExpr := `COALESCE(obj_description(c.oid, 'pg_class'), '')`
+	if a.noComments {
+		commentExpr = `''`
+	}
+	rows, err := a.db.QueryContext(ctx, `
+		SELECT c.relname, `+commentExpr+`
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public'
+		AND c.relkind IN ('r', 'p')
+		AND NOT c.relispartition
+		ORDER BY c.relname
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("%s: 查询表列表失败: %w", a.brand(), err)
+	}
+	defer rows.Close()
+
+	var tables []types.TableMeta
+	for rows.Next() {
+		var name, comment string
+		if err := rows.Scan(&name, &comment); err != nil {
+			return nil, fmt.Errorf("%s: 读取表信息失败: %w", a.brand(), err)
+		}
+		tables = append(tables, types.TableMeta{
+			Name:    name,
+			Comment: comment,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: 遍历表列表失败: %w", a.brand(), err)
+	}
+	return tables, nil
+}
+
+// normalizePGDefault 规范化 information_schema.columns.column_default：
+// PG 会在默认值后附加 ::类型 转换（如 'pending'::character varying、NULL::text、'0'::numeric、
+// nextval('t_id_seq'::regclass)），原样迁移到 MySQL 等库会语法错误。
+// 注意：字面量本身也可能含 ::（如 'a::b'::text），所以从最后一个 :: 剥离，
+// 且只有剥离后是完整的引号字面量/NULL/函数调用才接受，否则保守保留原值。
+func normalizePGDefault(def string) string {
+	v := strings.TrimSpace(def)
+	// 找位于顶层（括号深度 0 且不在字符串字面量内）的最后一个 "::<类型>"。
+	// 不能简单 LastIndex：nextval('seq'::regclass) 的 :: 在括号内，
+	// 剥掉会把函数调用切碎，只能整体保留（该列会同时被标记为 AutoIncrement，
+	// DEFAULT 不会出现在生成的 DDL 中，所以保留是安全的）。
+	i := -1
+	depth := 0
+	inStr := false
+	for j := 0; j < len(v)-1; j++ {
+		c := v[j]
+		if inStr {
+			if c == '\'' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inStr = true
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ':':
+			if v[j+1] == ':' && depth == 0 {
+				i = j
+			}
+		}
+	}
+	if i < 0 {
+		return v
+	}
+	left := strings.TrimSpace(v[:i])
+	if strings.HasPrefix(left, "'") && strings.HasSuffix(left, "'") {
+		return left
+	}
+	if strings.EqualFold(left, "NULL") || pgNumericPattern.MatchString(left) {
+		return left
+	}
+	// 函数式默认值（如 now()::timestamp）剥掉尾部 cast 保留函数调用
+	if strings.HasSuffix(left, ")") && strings.Contains(left, "(") {
+		return left
+	}
+	// :: 语义不明（非常规形态），保守保留原值
+	return v
+}
+
+var pgNumericPattern = regexp.MustCompile(`^-?\d+(\.\d+)?$`)
+
+// GetTableSchema 获取表结构（支持 "schema.table" 限定名；未配置映射时查 public schema）
+func (a *Base) GetTableSchema(ctx context.Context, tableName string) (types.TableSchema, error) {
+	schema := types.TableSchema{
+		Name: tableName,
+	}
+	schemaName, table := types.SplitQualified(tableName)
+	schemaFilter := "table_schema = COALESCE(NULLIF($2, ''), 'public')"
+
+	// 获取表注释（限定名需逐段拼出 regclass 引用；未配置 schema 时走 search_path）
+	if !a.noComments {
+		var comment sql.NullString
+		ref := `"` + escapeIdent(table) + `"`
+		if schemaName != "" {
+			ref = `"` + escapeIdent(schemaName) + `".` + ref
+		}
+		err := a.db.QueryRowContext(ctx,
+			`SELECT obj_description(`+ref+`::regclass, 'pg_class')`).Scan(&comment)
+		if err == nil && comment.Valid {
+			schema.Comment = comment.String
+		}
+	}
+
+	// 获取分区信息：声明式分区父表（relkind='p'）捕获 PARTITION BY 与全部后代。
+	// 查询失败静默降级（老版本 PG 无分区语法时 pg_get_partkeydef 不存在也不影响主流程）
+	var relOid int64
+	var relKind, partKey string
+	err := a.db.QueryRowContext(ctx, `
+		SELECT c.oid, c.relkind::text, COALESCE(pg_get_partkeydef(c.oid), '')
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+		AND c.relkind IN ('r', 'p')
+	`, table, schemaName).Scan(&relOid, &relKind, &partKey)
+	if err == nil && relKind == "p" && partKey != "" {
+		schema.PartitionBy = partKey
+		if children, cerr := a.partitionDescendants(ctx, table, relOid); cerr == nil {
+			schema.Partitions = children
+		}
+	}
+
+	// 获取列信息
+	rows, err := a.db.QueryContext(ctx, `
+		SELECT column_name, data_type, character_maximum_length,
+		       numeric_precision, numeric_scale, is_nullable,
+		       column_default, ordinal_position, is_generated
+		FROM information_schema.columns
+		WHERE `+schemaFilter+` AND table_name = $1
+		ORDER BY ordinal_position
+	`, table, schemaName)
+	if err != nil {
+		return schema, fmt.Errorf("%s: 查询列信息失败: %w", a.brand(), err)
+	}
+	defer rows.Close()
+
+	var columns []types.ColumnMeta
+	for rows.Next() {
+		var name, dataType, nullable string
+		var defVal sql.NullString
+		var maxLen, numPrecision, numScale, ordinal sql.NullInt64
+		var isGenerated string
+
+		if err := rows.Scan(&name, &dataType, &maxLen, &numPrecision, &numScale, &nullable, &defVal, &ordinal, &isGenerated); err != nil {
+			return schema, fmt.Errorf("%s: 读取列信息失败: %w", a.brand(), err)
+		}
+
+		col := types.ColumnMeta{
+			Name:      name,
+			DataType:  dataType,
+			BaseType:  strings.ToUpper(dataType),
+			Nullable:  nullable == "YES",
+			Generated: isGenerated == "ALWAYS" || isGenerated == "YES",
+		}
+
+		if defVal.Valid && defVal.String != "" {
+			val := normalizePGDefault(defVal.String)
+			if val != "" {
+				col.DefaultValue = &val
+			}
+		}
+		if maxLen.Valid {
+			l := int(maxLen.Int64)
+			col.Length = &l
+		}
+		if numPrecision.Valid {
+			p := int(numPrecision.Int64)
+			col.Precision = &p
+		}
+		if numScale.Valid {
+			s := int(numScale.Int64)
+			col.Scale = &s
+		}
+
+		// 判断自增（SERIAL 或 nextval）
+		if defVal.Valid && strings.Contains(defVal.String, "nextval") {
+			col.AutoIncrement = true
+		}
+
+		columns = append(columns, col)
+	}
+	if err := rows.Err(); err != nil {
+		return schema, fmt.Errorf("%s: 遍历列信息失败: %w", a.brand(), err)
+	}
+	schema.Columns = columns
+
+	// 精确类型解析：information_schema 对不在 pg_catalog 的类型（PostGIS geometry/
+	// geography 等扩展类型、枚举、复合类型）一律报 USER-DEFINED，数组报 ARRAY，
+	// 原样写进建表 SQL 会语法错误，必须换成 pg_attribute + format_type 的精确类型名
+	if err := a.resolveExactTypes(ctx, table, schemaName, columns); err != nil {
+		return schema, err
+	}
+
+	// 获取主键
+	pkRows, err := a.db.QueryContext(ctx, `
+		SELECT kcu.column_name
+		FROM information_schema.table_constraints tc
+		JOIN information_schema.key_column_usage kcu
+			ON tc.constraint_name = kcu.constraint_name
+			AND tc.table_schema = kcu.table_schema
+WHERE tc.table_schema = COALESCE(NULLIF($2, ''), 'public')
+AND tc.table_name = $1
+AND tc.constraint_type = 'PRIMARY KEY'
+ORDER BY kcu.ordinal_position
+`, table, schemaName)
+	if err != nil {
+		return schema, fmt.Errorf("%s: 查询主键信息失败: %w", a.brand(), err)
+	}
+	var pkCols []string
+	for pkRows.Next() {
+		var colName string
+		if err := pkRows.Scan(&colName); err != nil {
+			pkRows.Close()
+			return schema, fmt.Errorf("%s: 读取主键信息失败: %w", a.brand(), err)
+		}
+		pkCols = append(pkCols, colName)
+	}
+	if err := pkRows.Err(); err != nil {
+		pkRows.Close()
+		return schema, fmt.Errorf("%s: 遍历主键信息失败: %w", a.brand(), err)
+	}
+	pkRows.Close()
+	if len(pkCols) > 0 {
+		schema.Indexes = append(schema.Indexes, types.IndexMeta{
+			Name:      "PRIMARY",
+			Columns:   pkCols,
+			IsUnique:  true,
+			IsPrimary: true,
+		})
+		// 标记列
+		for i := range schema.Columns {
+			for _, pk := range pkCols {
+				if schema.Columns[i].Name == pk {
+					schema.Columns[i].IsPrimaryKey = true
+				}
+			}
+		}
+	}
+
+	// 获取外键（此前 PG 源库外键被完全丢弃，MySQL→PG 有延后添加而 PG 源无数据可延后）
+	fkRows, err := a.db.QueryContext(ctx, `
+		SELECT tc.constraint_name,
+		       kcu.column_name,
+		       ccu.table_name,
+		       ccu.column_name,
+		       COALESCE(rc.delete_rule, ''),
+		       COALESCE(rc.update_rule, '')
+		FROM information_schema.table_constraints tc
+		JOIN information_schema.key_column_usage kcu
+			ON tc.constraint_name = kcu.constraint_name
+			AND tc.table_schema = kcu.table_schema
+		JOIN information_schema.constraint_column_usage ccu
+			ON ccu.constraint_name = tc.constraint_name
+			AND ccu.table_schema = tc.table_schema
+		LEFT JOIN information_schema.referential_constraints rc
+			ON rc.constraint_name = tc.constraint_name
+			AND rc.constraint_schema = tc.table_schema
+		WHERE tc.table_schema = COALESCE(NULLIF($2, ''), 'public')
+		AND tc.table_name = $1
+		AND tc.constraint_type = 'FOREIGN KEY'
+		ORDER BY tc.constraint_name, kcu.ordinal_position
+	`, table, schemaName)
+	if err != nil {
+		return schema, fmt.Errorf("%s: 查询外键信息失败: %w", a.brand(), err)
+	}
+	fkIndex := map[string]*types.ForeignKeyMeta{}
+	var fkOrder []string
+	for fkRows.Next() {
+		var cname, colName, refTable, refCol, onDel, onUpd string
+		if err := fkRows.Scan(&cname, &colName, &refTable, &refCol, &onDel, &onUpd); err != nil {
+			fkRows.Close()
+			return schema, fmt.Errorf("%s: 读取外键信息失败: %w", a.brand(), err)
+		}
+		fk, ok := fkIndex[cname]
+		if !ok {
+			fk = &types.ForeignKeyMeta{Name: cname, RefTable: refTable, OnDelete: onDel, OnUpdate: onUpd}
+			fkIndex[cname] = fk
+			fkOrder = append(fkOrder, cname)
+		}
+		fk.Columns = append(fk.Columns, colName)
+		fk.RefColumns = append(fk.RefColumns, refCol)
+	}
+	if err := fkRows.Err(); err != nil {
+		fkRows.Close()
+		return schema, fmt.Errorf("%s: 遍历外键信息失败: %w", a.brand(), err)
+	}
+	fkRows.Close()
+	for _, name := range fkOrder {
+		schema.ForeignKeys = append(schema.ForeignKeys, *fkIndex[name])
+	}
+
+	// 获取索引（schema 过滤与列/主键查询一致，支持限定名）
+	idxRows, err := a.db.QueryContext(ctx, `
+		SELECT i.relname as index_name,
+		       array_agg(a.attname ORDER BY x.n),
+		       ix.indisunique
+		FROM pg_index ix
+		JOIN pg_class t ON t.oid = ix.indrelid
+		JOIN pg_class i ON i.oid = ix.indexrelid
+		JOIN pg_namespace n ON n.oid = t.relnamespace
+		CROSS JOIN LATERAL (
+			SELECT unnest(ix.indkey) AS attnum, generate_subscripts(ix.indkey, 1) AS n
+		) x
+		JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.attnum
+		WHERE t.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+		AND NOT ix.indisprimary
+		GROUP BY i.relname, ix.indisunique
+	`, table, schemaName)
+	if err != nil {
+		return schema, fmt.Errorf("%s: 查询索引信息失败: %w", a.brand(), err)
+	}
+	defer idxRows.Close()
+	for idxRows.Next() {
+		var idxName string
+		var colArray []string
+		var isUnique bool
+		// lib/pq 不能直接 Scan text[] 到 []string，需 pq.Array 包装，否则索引静默丢失
+		if err := idxRows.Scan(&idxName, pq.Array(&colArray), &isUnique); err != nil {
+			return schema, fmt.Errorf("%s: 读取索引信息失败: %w", a.brand(), err)
+		}
+		schema.Indexes = append(schema.Indexes, types.IndexMeta{
+			Name:     idxName,
+			Columns:  colArray,
+			IsUnique: isUnique,
+		})
+	}
+	if err := idxRows.Err(); err != nil {
+		return schema, fmt.Errorf("%s: 遍历索引信息失败: %w", a.brand(), err)
+	}
+
+	// 补充索引完整定义与访问方法（pg_get_indexdef 含 USING 方法/表达式列/操作符类/部分索引谓词）。
+	// 仅供 PG 系重建保真索引用；查询失败（如 CockroachDB 无 pg_am/pg_get_indexdef）静默降级，
+	// 回退到按列名重建 btree 的旧行为。
+	defRows, err := a.db.QueryContext(ctx, `
+		SELECT i.relname, am.amname, pg_get_indexdef(i.oid)
+		FROM pg_index ix
+		JOIN pg_class i ON i.oid = ix.indexrelid
+		JOIN pg_class t ON t.oid = ix.indrelid
+		JOIN pg_namespace n ON n.oid = t.relnamespace
+		JOIN pg_am am ON am.oid = i.relam
+		WHERE t.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+		AND NOT ix.indisprimary
+	`, table, schemaName)
+	if err == nil {
+		defs := map[string][2]string{}
+		for defRows.Next() {
+			var name, method, def string
+			if err := defRows.Scan(&name, &method, &def); err == nil {
+				defs[name] = [2]string{method, def}
+			}
+		}
+		defRows.Close()
+		for i := range schema.Indexes {
+			if d, ok := defs[schema.Indexes[i].Name]; ok {
+				schema.Indexes[i].Type = strings.ToUpper(d[0])
+				schema.Indexes[i].Definition = d[1]
+			}
+		}
+	} else {
+		defRows.Close()
+	}
+
+	// CHECK 约束：pg_constraint.conbinode（二进制表达式）可用 pg_get_expr 还原为文本
+	// 使用限定名构造 regclass，避免 search_path 不含目标 schema 时转型失败
+	checkRef := `"` + escapeIdent(table) + `"`
+	if schemaName != "" {
+		checkRef = `"` + escapeIdent(schemaName) + `".` + checkRef
+	}
+	checkRows, err := a.db.QueryContext(ctx, `
+		SELECT conname, pg_get_expr(conbinode, conrelid)
+		FROM pg_constraint
+		WHERE contype = 'c' AND conrelid = `+checkRef+`::regclass
+		ORDER BY conname
+	`)
+	if err == nil {
+		for checkRows.Next() {
+			var name, def string
+			if err := checkRows.Scan(&name, &def); err == nil {
+				schema.Checks = append(schema.Checks, types.CheckMeta{
+					Name:       name,
+					Definition: def,
+				})
+			}
+		}
+		checkRows.Close()
+	}
+
+	return schema, nil
+}
+
+// GetRowCount 获取表的行数
+// GetEstimatedRowCount 返回表行数估算值（pg_class.reltuples，毫秒级）。
+// 依赖统计信息新鲜度：迁移后需 ANALYZE 更新；从未收集（-1）时归 0 返回
+//（调用方应回退精确 COUNT，避免用不可靠估算造成误判）。
+func (a *Base) GetEstimatedRowCount(ctx context.Context, tableName string) (int64, error) {
+	schemaName, bare := types.SplitQualified(tableName)
+	var regclass string
+	if schemaName != "" {
+		regclass = fmt.Sprintf(`"%s"."%s"`, escapeIdent(schemaName), escapeIdent(bare))
+	} else {
+		regclass = fmt.Sprintf(`"%s"`, escapeIdent(bare))
+	}
+	query := fmt.Sprintf(`SELECT GREATEST(reltuples, 0)::bigint FROM pg_class WHERE oid = to_regclass('%s')::oid`, regclass)
+	var est int64
+	err := a.db.QueryRowContext(ctx, query).Scan(&est)
+	if err != nil {
+		return 0, fmt.Errorf("%s: 获取估算行数失败: %w", a.brand(), err)
+	}
+	return est, nil
+}
+
+func (a *Base) GetRowCount(ctx context.Context, tableName string) (int64, error) {
+	var count int64
+	where, _ := a.whereFilterFor(tableName)
+	whereSQL := ""
+	if where != "" {
+		whereSQL = ` WHERE ` + where
+	}
+	err := a.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s%s`, qualifyTable(tableName), whereSQL)).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("%s: 获取行数失败: %w", a.brand(), err)
+	}
+	return count, nil
+}
+
+// TableExists 检查表是否存在（支持 "schema.table" 限定名；未配置时查 public）
+func (a *Base) TableExists(ctx context.Context, tableName string) (bool, error) {
+	var count int
+	schemaName, table := types.SplitQualified(tableName)
+	err := a.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM information_schema.tables
+		WHERE table_schema = COALESCE(NULLIF($1, ''), 'public') AND table_name = $2
+	`, schemaName, table).Scan(&count)
+	if err != nil {
+		return false, fmt.Errorf("%s: 检查表存在失败: %w", a.brand(), err)
+	}
+	return count > 0, nil
+}
+
+// PartitionChildren 实现 types.TableHierarchyAware：返回分区后代（深度升序父先子后）。
+// 非分区表或表不存在时返回空切片。
+func (a *Base) PartitionChildren(ctx context.Context, tableName string) ([]types.PartitionMeta, error) {
+	schemaName, table := types.SplitQualified(tableName)
+	var oid int64
+	var relKind string
+	err := a.db.QueryRowContext(ctx, `
+		SELECT c.oid, c.relkind::text
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+	`, table, schemaName).Scan(&oid, &relKind)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return []types.PartitionMeta{}, nil
+		}
+		return nil, fmt.Errorf("%s: 查询表失败: %w", a.brand(), err)
+	}
+	if relKind != "p" {
+		return []types.PartitionMeta{}, nil
+	}
+	return a.partitionDescendants(ctx, table, oid)
+}
+
+// partitionDescendants 递归查询分区表全部后代（含多级分区，深度升序、父先子后）。
+// Parent 字段按 oid→名字映射解析（根表名或先扫到的分区名）。
+type partitionQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func (a *Base) partitionDescendants(ctx context.Context, rootName string, rootOid int64) ([]types.PartitionMeta, error) {
+	return a.partitionDescendantsWith(ctx, a.db, rootName, rootOid)
+}
+
+func (a *Base) partitionDescendantsWith(ctx context.Context, queryer partitionQueryer, rootName string, rootOid int64) ([]types.PartitionMeta, error) {
+	rows, err := queryer.QueryContext(ctx, `
+		WITH RECURSIVE parts AS (
+			SELECT i.inhrelid AS oid, i.inhparent AS parent_oid, 1 AS depth
+			FROM pg_inherits i
+			WHERE i.inhparent = $1
+			UNION ALL
+			SELECT i.inhrelid, i.inhparent, parts.depth + 1
+			FROM pg_inherits i
+			JOIN parts ON i.inhparent = parts.oid
+		)
+		SELECT p.oid, p.parent_oid, p.depth, c.relname,
+		       COALESCE(pg_get_expr(c.relpartbound, c.oid), ''),
+		       c.relkind = 'p',
+		       COALESCE(pg_get_partkeydef(c.oid), '')
+		FROM parts p
+		JOIN pg_class c ON c.oid = p.oid
+		ORDER BY p.depth, c.relname
+	`, rootOid)
+	if err != nil {
+		return nil, fmt.Errorf("%s: 查询分区后代失败: %w", a.brand(), err)
+	}
+	defer rows.Close()
+
+	nameByOid := map[int64]string{rootOid: rootName}
+	var out []types.PartitionMeta
+	for rows.Next() {
+		var oid, parentOid, depth int64
+		var m types.PartitionMeta
+		if err := rows.Scan(&oid, &parentOid, &depth, &m.Name, &m.Bound, &m.IsPartitioned, &m.PartitionBy); err != nil {
+			return nil, fmt.Errorf("%s: 读取分区后代失败: %w", a.brand(), err)
+		}
+		_ = depth // 深度仅用于 SQL 层排序，保证父先子后
+		m.Parent = nameByOid[parentOid]
+		nameByOid[oid] = m.Name
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: 遍历分区后代失败: %w", a.brand(), err)
+	}
+	return out, nil
+}
+
+
+// restorePartitionNameMap validates that every backup partition belongs to the
+// same batch, has a unique reversible name, and remains connected to the
+// expected root through its recorded direct-parent chain.
+func restorePartitionNameMap(children []types.PartitionMeta, backupRoot, originalRoot, timestamp string) (map[string]string, error) {
+	if backupRoot == "" || originalRoot == "" || timestamp == "" {
+		return nil, fmt.Errorf("备份根表名、目标根表名或批次时间戳为空")
+	}
+	if !strings.HasPrefix(backupRoot, "_bak_") || !strings.HasSuffix(backupRoot, "_"+timestamp) {
+		return nil, fmt.Errorf("备份根表 %s 与批次时间戳不匹配", backupRoot)
+	}
+
+	originalByBackup := make(map[string]string, len(children))
+	backupByOriginal := make(map[string]string, len(children))
+	parentByBackup := make(map[string]string, len(children))
+	for _, child := range children {
+		if child.Name == "" || child.Name == backupRoot {
+			return nil, fmt.Errorf("分区备份名为空或与根表重名")
+		}
+		if !strings.HasPrefix(child.Name, "_bak_") || !strings.HasSuffix(child.Name, "_"+timestamp) {
+			return nil, fmt.Errorf("分区 %s 与父表备份批次不一致", child.Name)
+		}
+		original := strings.TrimSuffix(strings.TrimPrefix(child.Name, "_bak_"), "_"+timestamp)
+		if original == "" {
+			return nil, fmt.Errorf("无法解析备份分区名 %s", child.Name)
+		}
+		canonical, err := pgBackupIdentifier(original, timestamp)
+		if err != nil || canonical != child.Name {
+			return nil, fmt.Errorf("备份分区名 %s 不是可逆的规范名称", child.Name)
+		}
+		if previous, exists := backupByOriginal[original]; exists {
+			return nil, fmt.Errorf("分区 %s 与 %s 还原后名称冲突: %s", previous, child.Name, original)
+		}
+		if _, exists := originalByBackup[child.Name]; exists {
+			return nil, fmt.Errorf("备份分区名重复: %s", child.Name)
+		}
+		originalByBackup[child.Name] = original
+		backupByOriginal[original] = child.Name
+		parentByBackup[child.Name] = child.Parent
+	}
+
+	for _, child := range children {
+		parent := parentByBackup[child.Name]
+		if parent == "" {
+			return nil, fmt.Errorf("分区 %s 缺少父分区关系", child.Name)
+		}
+		if parent != backupRoot {
+			if _, ok := originalByBackup[parent]; !ok {
+				return nil, fmt.Errorf("分区 %s 的父分区 %s 不属于本次备份", child.Name, parent)
+			}
+		}
+		// Walk the recorded ancestry to ensure it reaches this backup root;
+		// a detached branch or a cycle must never be restored as a valid tree.
+		seen := map[string]bool{child.Name: true}
+		ancestor := parent
+		for ancestor != backupRoot {
+			if seen[ancestor] {
+				return nil, fmt.Errorf("分区层级存在循环: %s", child.Name)
+			}
+			seen[ancestor] = true
+			ancestorParent, ok := parentByBackup[ancestor]
+			if !ok || ancestorParent == "" {
+				return nil, fmt.Errorf("分区 %s 的层级无法追溯到备份根表", child.Name)
+			}
+			ancestor = ancestorParent
+		}
+	}
+	return originalByBackup, nil
+}
+
+// PostgreSQL 标识符默认最多 63 字节。备份名不能依赖服务端静默截断，
+// 否则恢复时无法可靠还原原始名称；遇到超长名称时必须在任何 DDL 前失败。
+const pgMaxIdentifierBytes = 63
+
+func pgBackupIdentifier(originalName, token string) (string, error) {
+	name := fmt.Sprintf("_bak_%s_%s", originalName, token)
+	if len([]byte(name)) > pgMaxIdentifierBytes {
+		return "", fmt.Errorf("备份标识符 %q 长度为 %d 字节，超过 PostgreSQL %d 字节限制", name, len([]byte(name)), pgMaxIdentifierBytes)
+	}
+	return name, nil
+}
+
+// BackupTable 将表重命名为备份表名（支持 "schema.table" 限定名，
+// ALTER TABLE ... RENAME TO 的目标不带 schema，重命名后留在原 Schema，
+// 返回限定名便于后续恢复/删除定位）。
+// 分区父表：附带后代一并改名为 _bak_<子表名>_<时间戳>——RENAME 父表不会
+// 改子分区名，若不处理，重跑迁移建同名分区必然冲突。
+func (a *Base) BackupTable(ctx context.Context, tableName string) (string, error) {
+	return a.backupTableAt(ctx, tableName, time.Now().UTC())
+}
+
+// backupTableAt keeps timestamp selection explicit so collision handling can
+// be exercised deterministically against a real PostgreSQL instance.
+func (a *Base) backupTableAt(ctx context.Context, tableName string, now time.Time) (string, error) {
+	schemaName, table := types.SplitQualified(tableName)
+	// 纳秒级 UTC 批次令同一秒内连续备份拥有不同名称；名称超限时明确拒绝，
+	// 不让 PostgreSQL 自动截断后造成备份覆盖或无法恢复。
+	ts := now.UTC().Format("20060102_150405_000000000")
+	backupName, err := pgBackupIdentifier(table, ts)
+	if err != nil {
+		return "", fmt.Errorf("%s: 生成备份表名失败: %w", a.brand(), err)
+	}
+	qualifiedBackup := backupName
+	if schemaName != "" {
+		qualifiedBackup = schemaName + "." + backupName
+	}
+
+	// 父表和所有后代分区在同一事务内改名，避免只备份父表却遗漏子分区。
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("%s: 开始备份事务失败: %w", a.brand(), err)
+	}
+	defer tx.Rollback()
+
+	// Lock the root and its partition hierarchy before reading metadata. This
+	// prevents concurrent ATTACH/DETACH or another backup from invalidating the
+	// descendant list between discovery and the rename sequence.
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(tableName))); err != nil {
+		return "", fmt.Errorf("%s: 锁定待备份表 %s 失败: %w", a.brand(), tableName, err)
+	}
+
+	var parentOID int64
+	var relKind string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT c.oid, c.relkind::text
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+		  AND c.relkind IN ('r', 'p')
+	`, table, schemaName).Scan(&parentOID, &relKind); err != nil {
+		return "", fmt.Errorf("%s: 备份表失败（定位 %s 失败）: %w", a.brand(), tableName, err)
+	}
+
+	var children []types.PartitionMeta
+	if relKind == "p" {
+		children, err = a.partitionDescendantsWith(ctx, tx, table, parentOID)
+		if err != nil {
+			return "", fmt.Errorf("%s: 读取表 %s 的分区层级失败，未执行备份: %w", a.brand(), tableName, err)
+		}
+	}
+
+	// 在执行任何 DDL 前，先为整棵分区树生成并校验所有备份名。
+	// 同时检查 schema 中是否已有同名对象，避免部分改名后才发现冲突。
+	backupChildren := make(map[string]string, len(children))
+	backupNames := make([]string, 0, len(children)+1)
+	backupNames = append(backupNames, backupName)
+	for _, child := range children {
+		backupChild, nameErr := pgBackupIdentifier(child.Name, ts)
+		if nameErr != nil {
+			return "", fmt.Errorf("%s: 生成分区 %s 的备份名失败，未执行备份: %w", a.brand(), child.Name, nameErr)
+		}
+		backupChildren[child.Name] = backupChild
+		backupNames = append(backupNames, backupChild)
+	}
+	for _, candidate := range backupNames {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_class c
+				JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+			)
+		`, candidate, schemaName).Scan(&exists); err != nil {
+			return "", fmt.Errorf("%s: 检查备份名称 %s 是否冲突失败: %w", a.brand(), candidate, err)
+		}
+		if exists {
+			return "", fmt.Errorf("%s: 备份名称 %s 已被 schema 占用，未修改原表", a.brand(), candidate)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
+		qualifyTable(tableName), escapeIdent(backupName))); err != nil {
+		return "", fmt.Errorf("%s: 备份表失败 (%s→%s): %w", a.brand(), tableName, qualifiedBackup, err)
+	}
+
+	for _, child := range children {
+		backupChild := backupChildren[child.Name]
+		childRef := qualifyTable(child.Name)
+		if schemaName != "" {
+			childRef = qualifyTable(schemaName + "." + child.Name)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
+			childRef, escapeIdent(backupChild))); err != nil {
+			return "", fmt.Errorf("%s: 备份分区 %s 失败，事务已回滚: %w", a.brand(), child.Name, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("%s: 提交备份事务失败: %w", a.brand(), err)
+	}
+	return qualifiedBackup, nil
+}
+
+// RestoreFromBackup 从备份表恢复（删除当前同名表，将备份表重命名回原表名）。
+// 注意：RENAME TO 目标侧不能带 schema（PG 语法限制），
+// 重命名后留在备份表所在 schema（与原表同 schema，语义正确）。
+// 分区层级：备份的后代分区按 _bak_ 前缀+时间戳逆改名回原名，恢复完整层级。
+func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+	backupSchema, backupBare := types.SplitQualified(backupName)
+	originalSchema, originalBare := types.SplitQualified(originalName)
+	if backupSchema != originalSchema {
+		return fmt.Errorf("%s: 备份表 %s 与目标表 %s 不在同一 schema，拒绝恢复", a.brand(), backupName, originalName)
+	}
+	if backupBare == "" || originalBare == "" {
+		return fmt.Errorf("%s: 备份表名或目标表名为空", a.brand())
+	}
+
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("%s: 开始备份恢复事务失败: %w", a.brand(), err)
+	}
+	defer tx.Rollback()
+
+	// Serialize restore against backup cleanup and other restore/DDL operations.
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(backupName))); err != nil {
+		return fmt.Errorf("%s: 锁定备份表 %s 失败: %w", a.brand(), backupName, err)
+	}
+
+	var backupOID int64
+	var relKind string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT c.oid, c.relkind::text
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+		  AND c.relkind IN ('r', 'p')
+	`, backupBare, backupSchema).Scan(&backupOID, &relKind); err != nil {
+		return fmt.Errorf("%s: 备份表 %s 不存在或不是可恢复的普通/分区表: %w", a.brand(), backupName, err)
+	}
+
+	var children []types.PartitionMeta
+	backupTimestamp := ""
+	if relKind == "p" {
+		tsRe := regexp.MustCompile(`_(\d{8}_\d{6}_\d{9})$`)
+		match := tsRe.FindStringSubmatch(backupBare)
+		if match == nil {
+			return fmt.Errorf("%s: 分区备份表 %s 缺少有效时间戳，拒绝恢复", a.brand(), backupName)
+		}
+		backupTimestamp = match[1]
+		children, err = a.partitionDescendantsWith(ctx, tx, backupBare, backupOID)
+		if err != nil {
+			return fmt.Errorf("%s: 读取备份分区层级失败，未修改目标表: %w", a.brand(), err)
+		}
+		if _, err := restorePartitionNameMap(children, backupBare, originalBare, backupTimestamp); err != nil {
+			return fmt.Errorf("%s: 备份分区树校验失败，未修改目标表: %w", a.brand(), err)
+		}
+	}
+
+	var targetExists bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+			  AND c.relkind IN ('r', 'p')
+		)
+	`, originalBare, originalSchema).Scan(&targetExists); err != nil {
+		return fmt.Errorf("%s: 检查目标表 %s 是否存在失败: %w", a.brand(), originalName, err)
+	}
+	if targetExists {
+		// Re-acquire the target under an exclusive lock after the existence
+		// check; if another session removed/replaced it, fail safely and roll back.
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(originalName))); err != nil {
+			return fmt.Errorf("%s: 锁定恢复目标 %s 失败，事务已回滚: %w", a.brand(), originalName, err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(originalName))); err != nil {
+			return fmt.Errorf("%s: 删除当前表失败（可能存在依赖视图/外键），事务已回滚: %w", a.brand(), err)
+		}
+	}
+
+	partitionNames, err := restorePartitionNameMap(children, backupBare, originalBare, backupTimestamp)
+	if err != nil {
+		return fmt.Errorf("%s: 备份分区树校验失败，事务已回滚: %w", a.brand(), err)
+	}
+	for _, child := range children {
+		originalChild := partitionNames[child.Name]
+		childRef := qualifyTable(child.Name)
+		if backupSchema != "" {
+			childRef = qualifyTable(backupSchema + "." + child.Name)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
+			childRef, escapeIdent(originalChild))); err != nil {
+			return fmt.Errorf("%s: 恢复分区 %s 失败，事务已回滚: %w", a.brand(), child.Name, err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO "%s"`,
+		qualifyTable(backupName), escapeIdent(originalBare))); err != nil {
+		return fmt.Errorf("%s: 恢复备份失败 (%s→%s)，事务已回滚: %w", a.brand(), backupName, originalName, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("%s: 提交备份恢复事务失败: %w", a.brand(), err)
+	}
+	return nil
+}
+
+)
 
 // resolveExactTypes 把 information_schema 报为 USER-DEFINED/ARRAY 的列替换为
 // format_type 的精确类型名（如 geometry(PointZ,4490)、mood、pair、text[]），
