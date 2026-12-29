@@ -21,7 +21,6 @@ func TestFormatPGBackupTimestampPreservesNanoseconds(t *testing.T) {
 	}
 }
 
-
 func TestWithNoTableLocks(t *testing.T) {
 	withLocks := New("PostgreSQL")
 	if !withLocks.supportsTableLocks {
