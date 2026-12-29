@@ -1270,7 +1270,7 @@ func effectiveBatchSize(config types.MigrationConfig, schema types.TableSchema) 
 const segmentParallelMinRows = 50000
 
 // migrateTableParallel 单表并行分段迁移：按主键字典序切 N 段
-//（NTILE 边界一次索引扫描），每段一个 worker 并行"游标读取 + 写入"。
+// （NTILE 边界一次索引扫描），每段一个 worker 并行"游标读取 + 写入"。
 // 段间行不相交（(prev, cur] 半开区间）可安全并发写入；
 // 任一段失败即整表失败，其余段跑完后返回首个错误。
 func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types.SegmentParallelReader,
