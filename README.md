@@ -279,7 +279,7 @@ curl -fsSL <your-download-url>/install.sh | DBBRIDGE_PORT=9000 sudo bash
 `--web` 默认只绑定 `127.0.0.1`，适合与本机 Nginx 反向代理配合使用。若确需直接监听公网网卡，必须同时提供用户名和密码：
 
 ```bash
-DBBRIDGE_WEB_USER=admin \\
+DBBRIDGE_WEB_USER=admin \
 DBBRIDGE_WEB_PASSWORD='请替换为足够长的随机密码' \\
 ./dbbridge --web --host 0.0.0.0 --port 8989
 ```
