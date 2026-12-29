@@ -1601,27 +1601,35 @@ func (o *Orchestrator) dropStalePartitionChildren(ctx context.Context, sourceTab
 
 func (o *Orchestrator) tryRollback(ctx context.Context, sourceName, targetName string) bool {
 	o.mu.Lock()
-	var backup *types.BackupInfo
+	backupIndex := -1
+	backupTable := ""
 	for i := range o.backups {
 		if o.backups[i].OriginalTable == sourceName && !o.backups[i].Restored {
-			backup = &o.backups[i]
+			backupIndex = i
+			backupTable = o.backups[i].BackupTable
 			break
 		}
 	}
 	o.mu.Unlock()
 
-	if backup == nil {
+	if backupIndex < 0 {
 		// 没有备份记录，无法回滚
 		return false
 	}
 
-	err := o.targetAdapter.RestoreFromBackup(ctx, backup.BackupTable, targetName)
+	err := o.targetAdapter.RestoreFromBackup(ctx, backupTable, targetName)
 	if err != nil {
 		o.log("ERROR", sourceName, fmt.Sprintf("回滚失败: %v", err))
 		return false
 	}
 	o.mu.Lock()
-	backup.Restored = true
+	// 不跨锁持有 slice 元素指针：并发 append 可能触发底层数组扩容，
+	// 旧指针将不再指向 o.backups 中的记录。
+	if backupIndex < len(o.backups) &&
+		o.backups[backupIndex].OriginalTable == sourceName &&
+		o.backups[backupIndex].BackupTable == backupTable {
+		o.backups[backupIndex].Restored = true
+	}
 	o.mu.Unlock()
 	return true
 }
