@@ -280,7 +280,7 @@ curl -fsSL <your-download-url>/install.sh | DBBRIDGE_PORT=9000 sudo bash
 
 ```bash
 DBBRIDGE_WEB_USER=admin \
-DBBRIDGE_WEB_PASSWORD='请替换为足够长的随机密码' \\
+DBBRIDGE_WEB_PASSWORD='请替换为足够长的随机密码' \
 ./dbbridge --web --host 0.0.0.0 --port 8989
 ```
 
