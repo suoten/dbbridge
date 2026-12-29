@@ -943,6 +943,13 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 	if backupBare == "" || originalBare == "" {
 		return fmt.Errorf("%s: 备份表名或目标表名为空", a.brand())
 	}
+	backupOriginal, backupTimestamp, err := parsePGBackupName(backupBare)
+	if err != nil {
+		return fmt.Errorf("%s: 非法的备份表名 %s: %w", a.brand(), backupName, err)
+	}
+	if backupOriginal != originalBare {
+		return fmt.Errorf("%s: 备份表 %s 对应原表 %s，与恢复目标 %s 不一致", a.brand(), backupName, backupOriginal, originalName)
+	}
 
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -970,12 +977,7 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 	}
 
 	var children []types.PartitionMeta
-	backupTimestamp := ""
 	if relKind == "p" {
-		backupTimestamp, err = backupTimestampFromName(backupBare)
-		if err != nil {
-			return fmt.Errorf("%s: 分区备份表 %s 缺少有效时间戳，拒绝恢复: %w", a.brand(), backupName, err)
-		}
 		children, err = a.partitionDescendantsWith(ctx, tx, backupBare, backupOID)
 		if err != nil {
 			return fmt.Errorf("%s: 读取备份分区层级失败，未修改目标表: %w", a.brand(), err)
@@ -1038,8 +1040,8 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 // DropBackup deletes only DBBridge-generated backup relations and serializes cleanup.
 func (a *Base) DropBackup(ctx context.Context, backupName string) error {
 	schemaName, bareName := types.SplitQualified(backupName)
-	if !pgBackupNamePattern.MatchString(bareName) {
-		return fmt.Errorf("%s: 非法的备份表名 %q，拒绝删除", a.brand(), backupName)
+	if _, _, err := parsePGBackupName(bareName); err != nil {
+		return fmt.Errorf("%s: 非法的备份表名 %q，拒绝删除: %w", a.brand(), backupName, err)
 	}
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1080,6 +1082,28 @@ func (a *Base) DropBackup(ctx context.Context, backupName string) error {
 }
 
 var pgBackupNamePattern = regexp.MustCompile(`^_bak_.+_\d{8}_\d{6}(?:_\d{9})?$`)
+
+// parsePGBackupName validates a DBBridge backup identifier and returns its
+// reversible original name and batch timestamp. It accepts both legacy and
+// nanosecond timestamps but rejects calendar-invalid names.
+func parsePGBackupName(name string) (original, timestamp string, err error) {
+	if !pgBackupNamePattern.MatchString(name) {
+		return "", "", fmt.Errorf("名称不符合 DBBridge 备份格式")
+	}
+	timestamp, err = backupTimestampFromName(name)
+	if err != nil {
+		return "", "", err
+	}
+	original = strings.TrimSuffix(strings.TrimPrefix(name, "_bak_"), "_"+timestamp)
+	if original == "" {
+		return "", "", fmt.Errorf("备份原表名为空")
+	}
+	canonical, err := pgBackupIdentifier(original, timestamp)
+	if err != nil || canonical != name {
+		return "", "", fmt.Errorf("备份名称不是可逆的规范标识符")
+	}
+	return original, timestamp, nil
+}
 
 // resolveExactTypes 把 information_schema 报为 USER-DEFINED/ARRAY 的列替换为
 // format_type 的精确类型名（如 geometry(PointZ,4490)、mood、pair、text[]），

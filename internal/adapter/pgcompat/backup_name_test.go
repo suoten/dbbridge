@@ -61,6 +61,29 @@ func TestPGBackupIdentifier(t *testing.T) {
 	}
 }
 
+func TestParsePGBackupName(t *testing.T) {
+	for _, tc := range []struct {
+		name, original, timestamp string
+	}{
+		{name: "_bak_orders_20261229_101112", original: "orders", timestamp: "20261229_101112"},
+		{name: "_bak_orders_archive_20261229_101112_123456789", original: "orders_archive", timestamp: "20261229_101112_123456789"},
+	} {
+		original, timestamp, err := parsePGBackupName(tc.name)
+		if err != nil || original != tc.original || timestamp != tc.timestamp {
+			t.Errorf("parsePGBackupName(%q) = %q, %q, %v", tc.name, original, timestamp, err)
+		}
+	}
+	for _, name := range []string{
+		"_bak_orders_20261340_251199",
+		"_bak__20261229_101112",
+		"users_20261229_101112",
+	} {
+		if _, _, err := parsePGBackupName(name); err == nil {
+			t.Errorf("parsePGBackupName(%q) should reject invalid name", name)
+		}
+	}
+}
+
 func TestBackupTimestampFromNameSupportsLegacyAndCurrentFormats(t *testing.T) {
 	for _, tc := range []struct {
 		name string
