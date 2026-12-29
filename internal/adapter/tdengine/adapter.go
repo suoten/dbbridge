@@ -273,25 +273,25 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if err := validateTDengineRestoreNames(backupName, originalName); err != nil {
 		return err
 	}
-	// Stage a complete copy first. If the backup is missing or cannot be read,
-	// the live table remains untouched. Keep the staging table if final creation
-	// fails so the data remains available for a retry/manual recovery.
+	// Stage the backup before touching the live table. Keep the staged copy
+	// available if replacement or compensation fails.
 	stagingName, err := newTDengineRestoreStagingName()
 	if err != nil {
 		return err
 	}
-	dropStaging := func() error {
+	dropTable := func(name string) error {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, err := a.db.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(stagingName)))
+		_, err := a.db.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(name)))
 		return err
 	}
 	cleanupStaging := func(cause error) error {
-		if cleanupErr := dropStaging(); cleanupErr != nil {
+		if cleanupErr := dropTable(stagingName); cleanupErr != nil {
 			return fmt.Errorf("%w; staging table %q cleanup failed: %v", cause, stagingName, cleanupErr)
 		}
 		return cause
 	}
+
 	backupRowsBefore, err := a.GetRowCount(ctx, backupName)
 	if err != nil {
 		return fmt.Errorf("TDengine: count backup %q before staging failed; target %q was not changed: %w", backupName, originalName, err)
@@ -312,21 +312,87 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if err := validateTDengineStagedRestoreCounts(backupRowsBefore, backupRowsAfter, stagedRows); err != nil {
 		return cleanupStaging(fmt.Errorf("%w; target %q was not changed", err, originalName))
 	}
+
+	// A successful CREATE TABLE AS SELECT is not guaranteed after DROP TABLE.
+	// Preserve the current target independently so a failed replacement can be
+	// compensated instead of leaving the production table missing.
+	targetExists, err := a.TableExists(ctx, originalName)
+	if err != nil {
+		return cleanupStaging(fmt.Errorf("TDengine: check target %q before replacement failed; target was not changed: %w", originalName, err))
+	}
+	var rollbackName string
+	var targetRows int64
+	if targetExists {
+		rollbackName, err = newTDengineRestoreStagingName()
+		if err != nil {
+			return cleanupStaging(fmt.Errorf("TDengine: generate target rollback staging name failed; target %q was not changed: %w", originalName, err))
+		}
+		targetRows, err = a.GetRowCount(ctx, originalName)
+		if err != nil {
+			return cleanupStaging(fmt.Errorf("TDengine: count target %q before replacement failed; target was not changed: %w", originalName, err))
+		}
+		if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(rollbackName), escapeIdent(originalName))); err != nil {
+			return cleanupStaging(fmt.Errorf("TDengine: preserve target %q before replacement failed; target was not changed: %w", originalName, err))
+		}
+		rollbackRows, countErr := a.GetRowCount(ctx, rollbackName)
+		if countErr != nil {
+			return fmt.Errorf("TDengine: verify rollback snapshot %q failed; target %q was not changed; snapshot retained: %w", rollbackName, originalName, countErr)
+		}
+		if err := validateTDengineRestoredRowCount(targetRows, rollbackRows); err != nil {
+			return fmt.Errorf("%w; target %q was not changed; rollback snapshot retained in %q", err, originalName, rollbackName)
+		}
+	}
+
+	restoreOriginal := func(cause error) error {
+		if !targetExists {
+			return fmt.Errorf("%w; target %q did not previously exist; staged recovery data remains in %q", cause, originalName, stagingName)
+		}
+		if err := dropTable(originalName); err != nil {
+			return fmt.Errorf("%w; restoring previous target %q failed while removing partial replacement: %v; rollback snapshot retained in %q", cause, originalName, err, rollbackName)
+		}
+		rollbackCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := a.db.ExecContext(rollbackCtx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(originalName), escapeIdent(rollbackName))); err != nil {
+			return fmt.Errorf("%w; restoring previous target %q failed: %v; rollback snapshot retained in %q", cause, originalName, err, rollbackName)
+		}
+		restoredCount, err := a.GetRowCount(rollbackCtx, originalName)
+		if err != nil {
+			return fmt.Errorf("%w; previous target %q was recreated but could not be verified: %v; rollback snapshot retained in %q", cause, originalName, err, rollbackName)
+		}
+		if err := validateTDengineRestoredRowCount(targetRows, restoredCount); err != nil {
+			return fmt.Errorf("%w; previous target %q was recreated but verification failed: %v; rollback snapshot retained in %q", cause, originalName, err, rollbackName)
+		}
+		if err := dropTable(rollbackName); err != nil {
+			return fmt.Errorf("%w; previous target %q restored, but rollback snapshot cleanup failed: %v", cause, originalName, err)
+		}
+		return cleanupStaging(cause)
+	}
+
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(originalName))); err != nil {
+		if targetExists {
+			if err := dropTable(rollbackName); err != nil {
+				return fmt.Errorf("TDengine: drop target %q failed: %v; rollback snapshot %q cleanup failed: %w", originalName, err, rollbackName, err)
+			}
+		}
 		return cleanupStaging(fmt.Errorf("TDengine: drop target %q failed: %w", originalName, err))
 	}
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(originalName), escapeIdent(stagingName))); err != nil {
-		return fmt.Errorf("TDengine: recreate target %q failed: %w; staged recovery data remains in %q", originalName, err, stagingName)
+		return restoreOriginal(fmt.Errorf("TDengine: recreate target %q failed: %w", originalName, err))
 	}
 	restoredRows, err := a.GetRowCount(ctx, originalName)
 	if err != nil {
-		return fmt.Errorf("TDengine: count recreated target %q failed: %w; staged recovery data remains in %q", originalName, err, stagingName)
+		return restoreOriginal(fmt.Errorf("TDengine: count recreated target %q failed: %w", originalName, err))
 	}
 	if err := validateTDengineRestoredRowCount(stagedRows, restoredRows); err != nil {
-		return fmt.Errorf("%w; staged recovery data remains in %q", err, stagingName)
+		return restoreOriginal(err)
 	}
-	if err := dropStaging(); err != nil {
+	if err := dropTable(stagingName); err != nil {
 		return fmt.Errorf("TDengine: restore completed but staging table %q cleanup failed: %w", stagingName, err)
+	}
+	if targetExists {
+		if err := dropTable(rollbackName); err != nil {
+			return fmt.Errorf("TDengine: restore completed but previous-target snapshot %q cleanup failed: %w", rollbackName, err)
+		}
 	}
 	return nil
 }
