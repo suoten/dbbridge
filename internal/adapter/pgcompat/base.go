@@ -1058,7 +1058,7 @@ func (a *Base) DropBackup(ctx context.Context, backupName string) error {
 	return nil
 }
 
-var pgBackupNamePattern = regexp.MustCompile(`^_bak_.+_\\d{8}_\\d{6}(?:_\\d{9})?// Package pgcompat 提供基于 PostgreSQL 线协议的共享适配器基座。
+var pgBackupNamePattern = regexp.MustCompile(`^_bak_.+_\d{8}_\d{6}(?:_\d{9})?// Package pgcompat 提供基于 PostgreSQL 线协议的共享适配器基座。
 //
 // PostgreSQL、openGauss、KingbaseES、CockroachDB 共用本实现，
 // 通过 Option 表达差异（注释支持、二进制类型等）。
