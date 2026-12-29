@@ -12,7 +12,14 @@ func TestNewStoreRestrictsLocalHistoryPermissions(t *testing.T) {
 		t.Skip("Windows uses ACLs rather than POSIX permission bits")
 	}
 	configDir := t.TempDir()
+	t.Setenv("HOME", configDir)
 	t.Setenv("XDG_CONFIG_HOME", configDir)
+
+	dataDir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatalf("resolve user config directory: %v", err)
+	}
+	appDir := filepath.Join(dataDir, "DBBridge")
 
 	store, err := NewStore()
 	if err != nil {
@@ -20,7 +27,6 @@ func TestNewStoreRestrictsLocalHistoryPermissions(t *testing.T) {
 	}
 	defer store.Close()
 
-	appDir := filepath.Join(configDir, "DBBridge")
 	dirInfo, err := os.Stat(appDir)
 	if err != nil {
 		t.Fatalf("stat history directory: %v", err)

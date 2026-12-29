@@ -2,7 +2,6 @@ package pgcompat
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,5 +115,4 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 		}
 	}
 	t.Logf("普通表备份 %s 和分区表备份 %s 已成功恢复", backupName, partitionBackup)
-	_ = fmt.Sprintf("%s", backupName)
 }
