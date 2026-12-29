@@ -1,8 +1,8 @@
 package redis
 
 import (
-	"testing"
 	"regexp"
+	"testing"
 	"time"
 )
 
