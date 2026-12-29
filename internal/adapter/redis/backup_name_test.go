@@ -2,6 +2,7 @@ package redis
 
 import (
 	"testing"
+	"regexp"
 	"time"
 )
 
@@ -59,5 +60,23 @@ func TestFormatRedisBackupTimestampPreservesNanoseconds(t *testing.T) {
 	second := formatRedisBackupTimestamp(time.Date(2026, 12, 29, 2, 11, 12, 2, time.UTC))
 	if first == second {
 		t.Fatalf("distinct nanoseconds generated the same backup token %q", first)
+	}
+}
+
+func TestNewRedisRestoreStagingPrefix(t *testing.T) {
+	pattern := regexp.MustCompile(`^_dbbridge_restore_[0-9a-f]{32}$`)
+	first, err := newRedisRestoreStagingPrefix()
+	if err != nil {
+		t.Fatalf("generate first staging prefix: %v", err)
+	}
+	second, err := newRedisRestoreStagingPrefix()
+	if err != nil {
+		t.Fatalf("generate second staging prefix: %v", err)
+	}
+	if !pattern.MatchString(first) || !pattern.MatchString(second) {
+		t.Fatalf("unexpected staging prefixes: %q, %q", first, second)
+	}
+	if first == second {
+		t.Fatalf("staging prefix collision: %q", first)
 	}
 }
