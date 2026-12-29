@@ -62,11 +62,7 @@ jobs:
         shell: bash
         run: |
           # Windows checkout may use CRLF; normalize line endings before comparing gofmt output.
-          for file in
-          "main.go"
-          "internal/webserver/webserver.go"
-          "internal/webserver/security_test.go"
-          do
+          for file in "main.go" "internal/webserver/webserver.go" "internal/webserver/security_test.go"; do
             normalized="$(mktemp)"
             tr -d '\r' < "$file" > "$normalized"
             diff="$(gofmt -d "$normalized")"
@@ -82,10 +78,7 @@ jobs:
         shell: bash
         run: |
           # Windows checkout may use CRLF; normalize line endings before comparing gofmt output.
-          for file in
-          "internal/orchestrator/orchestrator_test.go"
-          "internal/orchestrator/parallel_cancel_test.go"
-          do
+          for file in "internal/orchestrator/orchestrator.go" "internal/orchestrator/orchestrator_test.go" "internal/orchestrator/parallel_cancel_test.go" "internal/orchestrator/drop_target_table_test.go"; do
             normalized="$(mktemp)"
             tr -d '\r' < "$file" > "$normalized"
             diff="$(gofmt -d "$normalized")"
@@ -101,14 +94,7 @@ jobs:
         shell: bash
         run: |
           # Windows checkout may use CRLF; normalize line endings before comparing gofmt output.
-          for file in
-          "internal/migrationlog/writer.go"
-          "internal/migrationlog/writer_test.go"
-          "internal/history/store.go"
-          "internal/history/store_security_test.go"
-          "pkg/adapter.go"
-          "pkg/adapter_test.go"
-          do
+          for file in "internal/migrationlog/writer.go" "internal/migrationlog/writer_test.go" "internal/history/store.go" "internal/history/store_security_test.go" "pkg/adapter.go" "pkg/adapter_test.go"; do
             normalized="$(mktemp)"
             tr -d '\r' < "$file" > "$normalized"
             diff="$(gofmt -d "$normalized")"
