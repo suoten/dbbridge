@@ -7,6 +7,17 @@ import (
 	types "dbbridge/pkg"
 )
 
+func TestWithNoTableLocks(t *testing.T) {
+	withLocks := New("PostgreSQL")
+	if !withLocks.supportsTableLocks {
+		t.Fatal("PostgreSQL should use explicit table locks")
+	}
+	withoutLocks := New("CockroachDB", WithNoTableLocks())
+	if withoutLocks.supportsTableLocks {
+		t.Fatal("CockroachDB compatibility option should disable LOCK TABLE")
+	}
+}
+
 func TestPGBackupIdentifier(t *testing.T) {
 	token := "20261229_101112_123456789"
 	name, err := pgBackupIdentifier("orders", token)

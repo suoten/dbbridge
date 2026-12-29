@@ -12,6 +12,7 @@ func init() {
 		return pgcompat.New("CockroachDB",
 			pgcompat.WithNoComments(),
 			pgcompat.WithBinaryType("BYTES"),
+			pgcompat.WithNoTableLocks(),
 		)
 	})
 }

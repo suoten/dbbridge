@@ -37,13 +37,20 @@ func WithBinaryType(t string) Option {
 	return func(b *Base) { b.binaryType = t }
 }
 
+// WithNoTableLocks disables PostgreSQL-specific LOCK TABLE statements for
+// compatible engines that rely on serializable transactions for DDL isolation.
+func WithNoTableLocks() Option {
+	return func(b *Base) { b.supportsTableLocks = false }
+}
+
 // Base PostgreSQL 兼容协议适配器基座。
 type Base struct {
 	Brand      string // 品牌名，用于错误信息
 	db         *sql.DB
 	driver     string // "pgx"（postgres/CockroachDB/TimescaleDB）或 "postgres"（lib/pq：openGauss/KingbaseES），Connect 时确定
-	noComments bool
-	binaryType string
+	noComments         bool
+	binaryType         string
+	supportsTableLocks bool
 	tablespace string // 目标表空间（可选，CREATE TABLE 时追加 TABLESPACE 子句）
 	runSuffix  string // 本次运行唯一后缀（索引命名去重，见 types.RunSuffixAware）
 	filters    map[string]string // 按表 WHERE 过滤（源端读取生效，见 SetTableFilters）
@@ -101,7 +108,7 @@ func (a *Base) runIndexName(name string) string {
 
 // New 创建基座实例
 func New(brand string, opts ...Option) *Base {
-	b := &Base{Brand: brand, binaryType: "BYTEA"}
+	b := &Base{Brand: brand, binaryType: "BYTEA", supportsTableLocks: true}
 	for _, opt := range opts {
 		opt(b)
 	}
@@ -824,8 +831,10 @@ func (a *Base) backupTableAt(ctx context.Context, tableName string, now time.Tim
 	// Lock the root and its partition hierarchy before reading metadata. This
 	// prevents concurrent ATTACH/DETACH or another backup from invalidating the
 	// descendant list between discovery and the rename sequence.
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(tableName))); err != nil {
-		return "", fmt.Errorf("%s: 锁定待备份表 %s 失败: %w", a.brand(), tableName, err)
+	if a.supportsTableLocks {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(tableName))); err != nil {
+			return "", fmt.Errorf("%s: 锁定待备份表 %s 失败: %w", a.brand(), tableName, err)
+		}
 	}
 
 	var parentOID int64
@@ -921,8 +930,10 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 	defer tx.Rollback()
 
 	// Serialize restore against backup cleanup and other restore/DDL operations.
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(backupName))); err != nil {
-		return fmt.Errorf("%s: 锁定备份表 %s 失败: %w", a.brand(), backupName, err)
+	if a.supportsTableLocks {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(backupName))); err != nil {
+			return fmt.Errorf("%s: 锁定备份表 %s 失败: %w", a.brand(), backupName, err)
+		}
 	}
 
 	var backupOID int64
@@ -969,8 +980,10 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 	if targetExists {
 		// Re-acquire the target under an exclusive lock after the existence
 		// check; if another session removed/replaced it, fail safely and roll back.
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(originalName))); err != nil {
-			return fmt.Errorf("%s: 锁定恢复目标 %s 失败，事务已回滚: %w", a.brand(), originalName, err)
+		if a.supportsTableLocks {
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(originalName))); err != nil {
+				return fmt.Errorf("%s: 锁定恢复目标 %s 失败，事务已回滚: %w", a.brand(), originalName, err)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(originalName))); err != nil {
 			return fmt.Errorf("%s: 删除当前表失败（可能存在依赖视图/外键），事务已回滚: %w", a.brand(), err)
@@ -1020,7 +1033,11 @@ func (a *Base) DropBackup(ctx context.Context, backupName string) error {
 	originalOID, err := lookup()
 	if err == sql.ErrNoRows { return tx.Commit() }
 	if err != nil { return fmt.Errorf("%s: 检查备份表 %s 失败: %w", a.brand(), backupName, err) }
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(backupName))); err != nil { return fmt.Errorf("%s: 锁定备份表 %s 失败: %w", a.brand(), backupName, err) }
+	if a.supportsTableLocks {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`LOCK TABLE %s IN ACCESS EXCLUSIVE MODE`, qualifyTable(backupName))); err != nil {
+			return fmt.Errorf("%s: 锁定备份表 %s 失败: %w", a.brand(), backupName, err)
+		}
+	}
 	lockedOID, err := lookup()
 	if err != nil { return fmt.Errorf("%s: 锁定后重新检查备份表 %s 失败: %w", a.brand(), backupName, err) }
 	if lockedOID != originalOID { return fmt.Errorf("%s: 备份表 %s 在删除期间被替换，拒绝继续", a.brand(), backupName) }
