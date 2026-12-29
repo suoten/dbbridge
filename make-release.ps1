@@ -30,30 +30,23 @@ Write-Host ""
 Write-Host "[1/4] Building frontend..." -ForegroundColor Green
 Push-Location frontend
 
-# 安装依赖（如果 node_modules 不存在）
-if (-not (Test-Path "node_modules")) {
-    Write-Host "  Installing npm dependencies..." -ForegroundColor DarkGray
-    $npmInstall = Start-Process -FilePath "cmd.exe" -ArgumentList "/c npm install --legacy-peer-deps" -NoNewWindow -Wait -PassThru
-    if ($npmInstall.ExitCode -ne 0) {
-        # 重试不带 legacy-peer-deps，且必须检查退出码，
-        # 否则依赖装不上后面 vite build 必然报隐晦错误
-        Write-Host "  Retrying npm install without legacy-peer-deps..." -ForegroundColor DarkGray
-        $npmInstall = Start-Process -FilePath "cmd.exe" -ArgumentList "/c npm install" -NoNewWindow -Wait -PassThru
-        if ($npmInstall.ExitCode -ne 0) {
-            Write-Host "ERROR: npm install failed (exit $($npmInstall.ExitCode))" -ForegroundColor Red
-            exit 1
-        }
-    }
+# 严格按 lockfile 安装，避免发布构建时悄悄漂移依赖版本。
+Write-Host "  Installing locked npm dependencies..." -ForegroundColor DarkGray
+$npmInstall = Start-Process -FilePath "cmd.exe" -ArgumentList "/c npm ci --legacy-peer-deps" -NoNewWindow -Wait -PassThru
+if ($npmInstall.ExitCode -ne 0) {
+    Write-Host "ERROR: npm ci failed (exit $($npmInstall.ExitCode))" -ForegroundColor Red
+    Pop-Location
+    exit 1
 }
 
 # 构建前端（必须检查退出码，否则失败后继续编译会打进旧 dist）
 Write-Host "  Building Vue3 frontend..." -ForegroundColor DarkGray
-$viteBuild = Start-Process -FilePath "cmd.exe" -ArgumentList "/c npx vite build" -NoNewWindow -Wait -PassThru
+$viteBuild = Start-Process -FilePath "cmd.exe" -ArgumentList "/c npm run build" -NoNewWindow -Wait -PassThru
 if ($viteBuild.ExitCode -ne 0 -or -not (Test-Path "dist/index.html")) {
     # vite build 可能只输出了到 dist（相对于 frontend 目录），也可能是 vue-tsc 报错
     Write-Host "  First vite build failed (exit $($viteBuild.ExitCode)), retrying..." -ForegroundColor DarkGray
     Start-Sleep -Seconds 1
-    $viteBuild = Start-Process -FilePath "cmd.exe" -ArgumentList "/c npx vite build" -NoNewWindow -Wait -PassThru
+    $viteBuild = Start-Process -FilePath "cmd.exe" -ArgumentList "/c npm run build" -NoNewWindow -Wait -PassThru
 }
 
 if (-not (Test-Path "dist/index.html")) {
@@ -129,28 +122,13 @@ $prevEAP = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
 $buildExit = $LASTEXITCODE; $ErrorActionPreference = $prevEAP
 $wailsExe = "build/bin/DBBridge.exe"
 if ($buildExit -ne 0 -or -not (Test-Path $wailsExe)) {
-    # wails build 失败，回退到 go build
-    # 注意：go build 的 exe 可以用 --web 模式（headless）正常运行，
-    # 但 Wails 桌面 GUI 模式可能缺少运行时初始化
-    Write-Host "  wails build failed, falling back to go build..." -ForegroundColor Yellow
-    Write-Host "  WARNING: go build exe may not work as Wails desktop GUI." -ForegroundColor Yellow
-    Write-Host "           Please install wails CLI: go install github.com/wailsapp/wails/v2/cmd/wails@latest" -ForegroundColor Yellow
-    $env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
-    $out = "$distDir/dbbridge-windows-amd64.exe"
-    # 删除旧产物，确保不残留
-    if (Test-Path $out) { Remove-Item $out -Force }
-    $prevEAP = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    & go build -a -ldflags="$ldflags" -o $out . 2>&1 | Out-Null
-    $buildExit = $LASTEXITCODE; $ErrorActionPreference = $prevEAP
-    $env:GOOS = ""; $env:GOARCH = ""; $env:CGO_ENABLED = ""
-    if ($buildExit -ne 0 -or -not (Test-Path $out)) { Write-Host "ERROR: Build failed for windows-amd64 (exit $buildExit)" -ForegroundColor Red; exit 1 }
-    $binaries["dbbridge-windows-amd64.exe"] = $out
-} else {
-    # 复制到 dist 目录
-    $out = "$distDir/dbbridge-windows-amd64.exe"
-    Copy-Item $wailsExe $out -Force
-    $binaries["dbbridge-windows-amd64.exe"] = $out
+    Write-Host "ERROR: Wails desktop build failed; refusing to package a non-GUI Go binary as the Windows app." -ForegroundColor Red
+    Write-Host "  Install the Wails CLI and required Windows build tools, then retry." -ForegroundColor Yellow
+    exit 1
 }
+$out = "$distDir/dbbridge-windows-amd64.exe"
+Copy-Item $wailsExe $out -Force
+$binaries["dbbridge-windows-amd64.exe"] = $out
 Write-Host "    -> dbbridge-windows-amd64.exe ($([math]::Round((Get-Item $out).Length / 1MB, 1)) MB)" -ForegroundColor Yellow
 Write-Host "  All binaries built OK" -ForegroundColor DarkGray
 
