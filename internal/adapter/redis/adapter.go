@@ -325,6 +325,19 @@ func (a *Adapter) backupTableAt(ctx context.Context, tableName string, now time.
 }
 
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+	stagingPrefix := fmt.Sprintf("_dbbridge_restore_%d", time.Now().UnixNano())
+	return a.restoreFromBackupWithPrefix(ctx, backupName, originalName, stagingPrefix)
+}
+
+// restoreFromBackupWithPrefix exposes deterministic staging names to integration
+// tests while keeping the public restore path collision-resistant.
+func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, originalName, stagingPrefix string) error {
+	if backupName == "" || originalName == "" {
+		return fmt.Errorf("Redis: backup and target prefixes must not be empty")
+	}
+	if backupName == originalName || strings.HasPrefix(backupName, originalName+":") || strings.HasPrefix(originalName, backupName+":") {
+		return fmt.Errorf("Redis: backup prefix %q overlaps target prefix %q", backupName, originalName)
+	}
 	// Read and validate every backup payload before touching the live keyspace.
 	entries, err := a.readBackupEntries(ctx, backupName, originalName)
 	if err != nil {
@@ -333,22 +346,27 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 
 	// Prepare every staged key without an expiration. The original TTL is
 	// applied during promotion so a short-lived key cannot expire mid-restore.
-	stagingPrefix := fmt.Sprintf("_dbbridge_restore_%d", time.Now().UnixNano())
 	stagingKeys := make([]string, 0, len(entries))
 	for i := range entries {
 		entries[i].stagingKey = stagingPrefix + ":" + strings.TrimPrefix(entries[i].targetKey, originalName+":")
-		stagingKeys = append(stagingKeys, entries[i].stagingKey)
 		if !entries[i].expiresAt.IsZero() {
 			entries[i].ttl = time.Until(entries[i].expiresAt)
 			if entries[i].ttl < time.Millisecond {
-				_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
+				if len(stagingKeys) > 0 {
+					_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
+				}
 				return fmt.Errorf("Redis: backup key %q expired while staging restore", entries[i].backupKey)
 			}
 		}
 		if err := a.client.Restore(ctx, entries[i].stagingKey, 0, entries[i].dump).Err(); err != nil {
-			_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
+			if len(stagingKeys) > 0 {
+				_, _ = a.client.Del(context.Background(), stagingKeys...).Result()
+			}
 			return fmt.Errorf("Redis: stage restore key %q failed; live keys were not changed: %w", entries[i].targetKey, err)
 		}
+		// Track only keys this attempt successfully created. If RESTORE failed
+		// because a staging name already existed, cleanup must not delete it.
+		stagingKeys = append(stagingKeys, entries[i].stagingKey)
 	}
 
 	// Discover stale target keys before promotion. All reads and staging writes

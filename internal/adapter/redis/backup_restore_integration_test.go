@@ -152,3 +152,49 @@ func TestRedisBackupCollisionPreservesExistingBackup(t *testing.T) {
 		t.Fatalf("source key changed after backup collision: value=%q err=%v", got, err)
 	}
 }
+
+func TestRedisRestoreStagingCollisionPreservesExistingKey(t *testing.T) {
+	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.FlushDB(context.Background())
+
+	if err := client.Set(ctx, "orders:1", "backup-value", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	adapter := &Adapter{client: client}
+	backupName, err := adapter.BackupTable(ctx, "orders")
+	if err != nil {
+		t.Fatalf("create backup: %v", err)
+	}
+	if err := client.Set(ctx, "orders:1", "live-value", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	stagingKey := "_dbbridge_restore_collision:1"
+	if err := client.Set(ctx, stagingKey, "pre-existing-staging-value", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.restoreFromBackupWithPrefix(ctx, backupName, "orders", "_dbbridge_restore_collision"); err == nil {
+		t.Fatal("staging key collision should reject restore")
+	}
+	if got, err := client.Get(ctx, stagingKey).Result(); err != nil || got != "pre-existing-staging-value" {
+		t.Fatalf("pre-existing staging key was modified or removed: value=%q err=%v", got, err)
+	}
+	if got, err := client.Get(ctx, "orders:1").Result(); err != nil || got != "live-value" {
+		t.Fatalf("live target changed after staging collision: value=%q err=%v", got, err)
+	}
+	if exists, err := client.Exists(ctx, backupName+":1").Result(); err != nil || exists != 1 {
+		t.Fatalf("backup should remain available after staging collision: exists=%d err=%v", exists, err)
+	}
+}
