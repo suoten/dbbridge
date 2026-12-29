@@ -1,10 +1,9 @@
-
 package pgcompat
 
 import (
 	"strings"
-	"time"
 	"testing"
+	"time"
 
 	types "dbbridge/pkg"
 )
