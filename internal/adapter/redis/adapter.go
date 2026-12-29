@@ -196,16 +196,93 @@ end
 return {dump, ttl}
 `
 
+// redisKeyStateSnapshot atomically captures a key's serialized value and absolute
+// expiration time using Redis server time. Expiration is -1 for persistent keys
+// and -2 for missing keys.
+type redisKeyStateSnapshot struct {
+	dump          string
+	expiresAtUnix int64
+	ttlMillis     int64
+}
+
+const redisKeyStateSnapshotScript = `
+local now = redis.call("TIME")
+local nowMillis = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+local dump = redis.call("DUMP", KEYS[1])
+if not dump then
+  return {false, -2, -2, nowMillis}
+end
+local ttl = redis.call("PTTL", KEYS[1])
+if ttl == -2 then
+  return {false, -2, -2, nowMillis}
+end
+if ttl == -1 then
+  return {dump, -1, -1, nowMillis}
+end
+if ttl <= 0 then
+  return {false, -2, -2, nowMillis}
+end
+return {dump, nowMillis + ttl, ttl, nowMillis}
+`
+
+func snapshotRedisKeyState(ctx context.Context, client *redis.Client, key string) (redisKeyStateSnapshot, error) {
+	result, err := client.Eval(ctx, redisKeyStateSnapshotScript, []string{key}).Slice()
+	if err != nil {
+		return redisKeyStateSnapshot{}, err
+	}
+	if len(result) != 4 {
+		return redisKeyStateSnapshot{}, fmt.Errorf("unexpected Redis key snapshot response length %d", len(result))
+	}
+	var snapshot redisKeyStateSnapshot
+	if result[0] == nil {
+		snapshot.expiresAtUnix = -2
+		snapshot.ttlMillis = -2
+		return snapshot, nil
+	}
+	switch value := result[0].(type) {
+	case string:
+		snapshot.dump = value
+	case []byte:
+		snapshot.dump = string(value)
+	default:
+		return redisKeyStateSnapshot{}, fmt.Errorf("unexpected Redis DUMP payload type %T", result[0])
+	}
+	var ok bool
+	if snapshot.expiresAtUnix, ok = result[1].(int64); !ok {
+		return redisKeyStateSnapshot{}, fmt.Errorf("unexpected Redis expiration type %T", result[1])
+	}
+	if snapshot.ttlMillis, ok = result[2].(int64); !ok {
+		return redisKeyStateSnapshot{}, fmt.Errorf("unexpected Redis TTL type %T", result[2])
+	}
+	if snapshot.dump == "" || snapshot.expiresAtUnix <= 0 && snapshot.expiresAtUnix != -1 {
+		return redisKeyStateSnapshot{}, fmt.Errorf("Redis returned an invalid key snapshot")
+	}
+	return snapshot, nil
+}
+
 const redisPromoteRestoreScript = `
 local pairCount = tonumber(ARGV[1])
 local staleCount = tonumber(ARGV[2])
 local backupCount = tonumber(ARGV[3])
-local function snapshotMatches(key, expected)
+local function snapshotMatches(key, expectedDump, expectedExpiration)
   local actual = redis.call("DUMP", key)
-  if expected == "" then
+  if expectedExpiration == -2 then
     return actual == false
   end
-  return actual == expected
+  if actual == false or actual ~= expectedDump then
+    return false
+  end
+  local ttl = redis.call("PTTL", key)
+  if expectedExpiration == -1 then
+    return ttl == -1
+  end
+  if ttl <= 0 then
+    return false
+  end
+  local now = redis.call("TIME)
+  local nowMillis = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+  local actualExpiration = nowMillis + ttl
+  return math.abs(actualExpiration - expectedExpiration) <= 3
 end
 
 -- Validate all sources and optimistic snapshots before touching live keys.
@@ -219,26 +296,32 @@ end
 local targetSnapshotStart = 4 + pairCount
 for i = 1, pairCount do
   local targetKey = KEYS[(i - 1) * 2 + 2]
-  if not snapshotMatches(targetKey, ARGV[targetSnapshotStart + i - 1]) then
-    return redis.error_reply("target key changed during restore: " .. targetKey)
+  local dump = ARGV[targetSnapshotStart + (i - 1) * 2]
+  local expiration = tonumber(ARGV[targetSnapshotStart + (i - 1) * 2 + 1])
+  if not snapshotMatches(targetKey, dump, expiration) then
+    return redis.error_reply("target key or TTL changed during restore: " .. targetKey)
   end
 end
 
 local staleStart = pairCount * 2 + 1
-local staleSnapshotStart = targetSnapshotStart + pairCount
+local staleSnapshotStart = targetSnapshotStart + pairCount * 2
 for i = 1, staleCount do
   local staleKey = KEYS[staleStart + i - 1]
-  if not snapshotMatches(staleKey, ARGV[staleSnapshotStart + i - 1]) then
-    return redis.error_reply("stale target key changed during restore: " .. staleKey)
+  local dump = ARGV[staleSnapshotStart + (i - 1) * 2]
+  local expiration = tonumber(ARGV[staleSnapshotStart + (i - 1) * 2 + 1])
+  if not snapshotMatches(staleKey, dump, expiration) then
+    return redis.error_reply("stale target key or TTL changed during restore: " .. staleKey)
   end
 end
 
 local backupStart = staleStart + staleCount
-local backupSnapshotStart = staleSnapshotStart + staleCount
+local backupSnapshotStart = staleSnapshotStart + staleCount * 2
 for i = 1, backupCount do
   local backupKey = KEYS[backupStart + i - 1]
-  if not snapshotMatches(backupKey, ARGV[backupSnapshotStart + i - 1]) then
-    return redis.error_reply("backup key changed during restore: " .. backupKey)
+  local dump = ARGV[backupSnapshotStart + (i - 1) * 2]
+  local expiration = tonumber(ARGV[backupSnapshotStart + (i - 1) * 2 + 1])
+  if not snapshotMatches(backupKey, dump, expiration) then
+    return redis.error_reply("backup key or TTL changed during restore: " .. backupKey)
   end
 end
 
@@ -271,6 +354,7 @@ type redisBackupEntry struct {
 	dump       string
 	ttl        time.Duration
 	expiresAt  time.Time
+	expiresAtUnix int64
 }
 
 func (a *Adapter) scanKeys(ctx context.Context, pattern string) ([]string, error) {
@@ -302,40 +386,31 @@ func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName 
 	}
 	entries := make([]redisBackupEntry, 0, len(keys))
 	for _, backupKey := range keys {
-		ttl, err := a.client.PTTL(ctx, backupKey).Result()
-		if err != nil {
-			return nil, fmt.Errorf("Redis: read TTL for backup key %q failed: %w", backupKey, err)
+		snapshot, snapshotErr := snapshotRedisKeyState(ctx, a.client, backupKey)
+		if snapshotErr != nil {
+			return nil, fmt.Errorf("Redis: snapshot backup key %q failed: %w", backupKey, snapshotErr)
 		}
-		if ttl == -2*time.Nanosecond {
+		if snapshot.expiresAtUnix == -2 {
 			return nil, fmt.Errorf("Redis: backup key %q expired during restore preparation", backupKey)
 		}
-		if ttl == 0 {
-			return nil, fmt.Errorf("Redis: backup key %q is within one millisecond of expiration; refusing to restore it as persistent", backupKey)
-		}
+		dump := snapshot.dump
+		ttl := time.Duration(0)
 		expiresAt := time.Time{}
-		if ttl > 0 {
-			expiresAt = time.Now().Add(ttl)
-		} else {
-			// PTTL -1 means the key is persistent; RESTORE TTL 0 preserves that.
-			ttl = 0
-		}
-		dump, err := a.client.Dump(ctx, backupKey).Result()
-		if err != nil {
-			return nil, fmt.Errorf("Redis: dump backup key %q failed: %w", backupKey, err)
-		}
-		if dump == "" {
-			return nil, fmt.Errorf("Redis: backup key %q returned an empty DUMP payload", backupKey)
-		}
-		if !expiresAt.IsZero() && time.Until(expiresAt) < time.Millisecond {
-			return nil, fmt.Errorf("Redis: backup key %q expired while preparing restore", backupKey)
+		if snapshot.expiresAtUnix > 0 {
+			expiresAt = time.UnixMilli(snapshot.expiresAtUnix)
+			ttl = time.Until(expiresAt)
+			if ttl < time.Millisecond {
+				return nil, fmt.Errorf("Redis: backup key %q expired while preparing restore", backupKey)
+			}
 		}
 		suffix := strings.TrimPrefix(backupKey, backupName+":")
 		entries = append(entries, redisBackupEntry{
 			backupKey: backupKey,
 			targetKey: targetName + ":" + suffix,
-			dump:      dump,
-			ttl:       ttl,
-			expiresAt: expiresAt,
+			dump:          dump,
+			ttl:           ttl,
+			expiresAt:     expiresAt,
+			expiresAtUnix: snapshot.expiresAtUnix,
 		})
 	}
 	return entries, nil
@@ -538,19 +613,19 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 		}
 		return fmt.Errorf("Redis: scan target keys before restore failed; live keys were not changed: %w", err)
 	}
-	targetSnapshots := make(map[string]string, len(targetKeys))
+	targetSnapshots := make(map[string]redisKeyStateSnapshot, len(targetKeys))
 	for _, key := range targetKeys {
-		dump, dumpErr := a.client.Dump(ctx, key).Result()
-		if dumpErr == redis.Nil {
-			continue // The key expired between SCAN and DUMP.
-		}
-		if dumpErr != nil {
+		snapshot, snapshotErr := snapshotRedisKeyState(ctx, a.client, key)
+		if snapshotErr != nil {
 			if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
-				return fmt.Errorf("Redis: snapshot target key %q before restore failed: %w (staging cleanup failed: %v)", key, dumpErr, cleanupErr)
+				return fmt.Errorf("Redis: snapshot target key %q before restore failed: %w (staging cleanup failed: %v)", key, snapshotErr, cleanupErr)
 			}
-			return fmt.Errorf("Redis: snapshot target key %q before restore failed: %w", key, dumpErr)
+			return fmt.Errorf("Redis: snapshot target key %q before restore failed: %w", key, snapshotErr)
 		}
-		targetSnapshots[key] = dump
+		if snapshot.expiresAtUnix == -2 {
+			continue // The key expired between SCAN and its atomic snapshot.
+		}
+		targetSnapshots[key] = snapshot
 	}
 	wanted := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
@@ -574,16 +649,22 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 		args = append(args, entry.ttl.Milliseconds())
 	}
 	for _, entry := range entries {
-		args = append(args, targetSnapshots[entry.targetKey])
+		snapshot, exists := targetSnapshots[entry.targetKey]
+		if !exists {
+			args = append(args, "", int64(-2))
+		} else {
+			args = append(args, snapshot.dump, snapshot.expiresAtUnix)
+		}
 		backupKeys = append(backupKeys, entry.backupKey)
 	}
 	for _, key := range stale {
-		args = append(args, targetSnapshots[key])
+		snapshot := targetSnapshots[key]
+		args = append(args, snapshot.dump, snapshot.expiresAtUnix)
 	}
 	for _, entry := range entries {
-		// readBackupEntries captured this DUMP payload. Lua rejects a backup
-		// changed after that snapshot instead of deleting the newer value.
-		args = append(args, entry.dump)
+		// readBackupEntries captured DUMP and absolute expiration atomically.
+		// Lua rejects a backup changed or had its TTL altered after snapshot.
+		args = append(args, entry.dump, entry.expiresAtUnix)
 	}
 	keys = append(keys, stale...)
 	keys = append(keys, backupKeys...)

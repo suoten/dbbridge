@@ -351,3 +351,67 @@ func TestRedisRestorePromotionRejectsConcurrentTargetMutation(t *testing.T) {
 		})
 	}
 }
+
+func TestRedisRestorePromotionRejectsConcurrentTTLMutation(t *testing.T) {
+	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.FlushDB(context.Background())
+
+	for _, scenario := range []string{"target", "backup"} {
+		t.Run(scenario, func(t *testing.T) {
+			_ = client.FlushDB(ctx).Err()
+			if err := client.Set(ctx, "orders:1", "target-value", 0).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Set(ctx, "backup:1", "backup-value", 0).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Set(ctx, "stage:1", "restored", 0).Err(); err != nil {
+				t.Fatal(err)
+			}
+			targetSnapshot, err := snapshotRedisKeyState(ctx, client, "orders:1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			backupSnapshot, err := snapshotRedisKeyState(ctx, client, "backup:1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "target" {
+				if err := client.PExpire(ctx, "orders:1", 30*time.Second).Err(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := client.PExpire(ctx, "backup:1", 30*time.Second).Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = client.Eval(ctx, redisPromoteRestoreScript,
+				[]string{"stage:1", "orders:1", "backup:1"},
+				1, 0, 1, 0,
+				targetSnapshot.dump, targetSnapshot.expiresAtUnix,
+				backupSnapshot.dump, backupSnapshot.expiresAtUnix,
+			).Err()
+			if err == nil {
+				t.Fatal("promotion must reject a changed target or backup TTL")
+			}
+			for _, key := range []string{"orders:1", "backup:1", "stage:1"} {
+				if exists, existsErr := client.Exists(ctx, key).Result(); existsErr != nil || exists != 1 {
+					t.Fatalf("key %q should remain after rejected promotion: exists=%d err=%v", key, exists, existsErr)
+				}
+			}
+		})
+	}
+}
