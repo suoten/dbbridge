@@ -276,3 +276,74 @@ func TestRedisRestoreStagingCollisionPreservesExistingKey(t *testing.T) {
 		t.Fatalf("backup should remain available after staging collision: exists=%d err=%v", exists, err)
 	}
 }
+
+func TestRedisRestorePromotionRejectsConcurrentTargetMutation(t *testing.T) {
+	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.FlushDB(context.Background())
+
+	for _, scenario := range []string{"target", "backup"} {
+		t.Run(scenario, func(t *testing.T) {
+			_ = client.FlushDB(ctx).Err()
+			if err := client.Set(ctx, "orders:1", "before", 0).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Set(ctx, "backup:1", "backup-before", 0).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Set(ctx, "stage:1", "restored", 0).Err(); err != nil {
+				t.Fatal(err)
+			}
+			targetDump, err := client.Dump(ctx, "orders:1").Result()
+			if err != nil {
+				t.Fatal(err)
+			}
+			backupDump, err := client.Dump(ctx, "backup:1").Result()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "target" {
+				if err := client.Set(ctx, "orders:1", "concurrent-write", 0).Err(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := client.Set(ctx, "backup:1", "concurrent-backup-change", 0).Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err = client.Eval(ctx, redisPromoteRestoreScript,
+				[]string{"stage:1", "orders:1", "backup:1"},
+				1, 0, 1, 0, targetDump, backupDump,
+			).Err()
+			if err == nil {
+				t.Fatal("promotion must reject a changed target or backup snapshot")
+			}
+			if got, getErr := client.Get(ctx, "orders:1").Result(); getErr != nil || got != "concurrent-write" && scenario == "target" {
+				if scenario == "target" {
+					t.Fatalf("concurrent target write was overwritten: value=%q err=%v", got, getErr)
+				}
+			}
+			if scenario == "backup" {
+				if got, getErr := client.Get(ctx, "backup:1").Result(); getErr != nil || got != "concurrent-backup-change" {
+					t.Fatalf("concurrent backup change was deleted: value=%q err=%v", got, getErr)
+				}
+			}
+			if got, getErr := client.Get(ctx, "stage:1").Result(); getErr != nil || got != "restored" {
+				t.Fatalf("staging key should remain after rejected promotion: value=%q err=%v", got, getErr)
+			}
+		})
+	}
+}

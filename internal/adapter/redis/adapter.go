@@ -200,12 +200,45 @@ const redisPromoteRestoreScript = `
 local pairCount = tonumber(ARGV[1])
 local staleCount = tonumber(ARGV[2])
 local backupCount = tonumber(ARGV[3])
+local function snapshotMatches(key, expected)
+  local actual = redis.call("DUMP", key)
+  if expected == "" then
+    return actual == false
+  end
+  return actual == expected
+end
 
--- Validate all sources before touching any live target key.
+-- Validate all sources and optimistic snapshots before touching live keys.
 for i = 1, pairCount do
   local stagingKey = KEYS[(i - 1) * 2 + 1]
   if redis.call("EXISTS", stagingKey) == 0 then
     return redis.error_reply("missing staging key " .. stagingKey)
+  end
+end
+
+local targetSnapshotStart = 4 + pairCount
+for i = 1, pairCount do
+  local targetKey = KEYS[(i - 1) * 2 + 2]
+  if not snapshotMatches(targetKey, ARGV[targetSnapshotStart + i - 1]) then
+    return redis.error_reply("target key changed during restore: " .. targetKey)
+  end
+end
+
+local staleStart = pairCount * 2 + 1
+local staleSnapshotStart = targetSnapshotStart + pairCount
+for i = 1, staleCount do
+  local staleKey = KEYS[staleStart + i - 1]
+  if not snapshotMatches(staleKey, ARGV[staleSnapshotStart + i - 1]) then
+    return redis.error_reply("stale target key changed during restore: " .. staleKey)
+  end
+end
+
+local backupStart = staleStart + staleCount
+local backupSnapshotStart = staleSnapshotStart + staleCount
+for i = 1, backupCount do
+  local backupKey = KEYS[backupStart + i - 1]
+  if not snapshotMatches(backupKey, ARGV[backupSnapshotStart + i - 1]) then
+    return redis.error_reply("backup key changed during restore: " .. backupKey)
   end
 end
 
@@ -221,12 +254,9 @@ for i = 1, pairCount do
   keyIndex = keyIndex + 2
 end
 
-local staleStart = pairCount * 2 + 1
 for i = 0, staleCount - 1 do
   redis.call("DEL", KEYS[staleStart + i])
 end
-
-local backupStart = staleStart + staleCount
 for i = 0, backupCount - 1 do
   redis.call("DEL", KEYS[backupStart + i])
 end
@@ -499,8 +529,8 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 		stagingKeys = append(stagingKeys, entries[i].stagingKey)
 	}
 
-	// Discover stale target keys before promotion. All reads and staging writes
-	// complete before the single Lua operation changes the live keyspace.
+	// Snapshot the current target keys. Lua rechecks these exact payloads before
+	// promotion, preventing concurrent writers from being silently overwritten.
 	targetKeys, err := a.scanKeys(ctx, originalName+":*")
 	if err != nil {
 		if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
@@ -508,29 +538,50 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 		}
 		return fmt.Errorf("Redis: scan target keys before restore failed; live keys were not changed: %w", err)
 	}
+	targetSnapshots := make(map[string]string, len(targetKeys))
+	for _, key := range targetKeys {
+		dump, dumpErr := a.client.Dump(ctx, key).Result()
+		if dumpErr == redis.Nil {
+			continue // The key expired between SCAN and DUMP.
+		}
+		if dumpErr != nil {
+			_ = a.cleanupRedisStagingKeys(stagingKeys)
+			return fmt.Errorf("Redis: snapshot target key %q before restore failed: %w", key, dumpErr)
+		}
+		targetSnapshots[key] = dump
+	}
 	wanted := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
 		wanted[entry.targetKey] = struct{}{}
 	}
 	var stale []string
-	for _, key := range targetKeys {
+	for key := range targetSnapshots {
 		if _, ok := wanted[key]; !ok {
 			stale = append(stale, key)
 		}
 	}
-	backupKeys := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		backupKeys = append(backupKeys, entry.backupKey)
-	}
+	sort.Strings(stale)
 
-	// Redis transactions do not roll back commands that fail during EXEC.
-	// A Lua script gives the promotion one uninterrupted server-side operation;
-	// it preflights every staging key before performing only RENAME/PEXPIRE/DEL.
-	keys := make([]string, 0, len(entries)*2+len(stale)+len(backupKeys))
-	args := []any{len(entries), len(stale), len(backupKeys)}
+	// Every desired target is checked too, including keys absent during SCAN:
+	// if another client creates one before promotion, the restore is rejected.
+	backupKeys := make([]string, 0, len(entries))
+	keys := make([]string, 0, len(entries)*2+len(stale)+len(entries))
+	args := []any{len(entries), len(stale), len(entries)}
 	for _, entry := range entries {
 		keys = append(keys, entry.stagingKey, entry.targetKey)
 		args = append(args, entry.ttl.Milliseconds())
+	}
+	for _, entry := range entries {
+		args = append(args, targetSnapshots[entry.targetKey])
+		backupKeys = append(backupKeys, entry.backupKey)
+	}
+	for _, key := range stale {
+		args = append(args, targetSnapshots[key])
+	}
+	for _, entry := range entries {
+		// readBackupEntries captured this DUMP payload. Lua rejects a backup
+		// changed after that snapshot instead of deleting the newer value.
+		args = append(args, entry.dump)
 	}
 	keys = append(keys, stale...)
 	keys = append(keys, backupKeys...)
