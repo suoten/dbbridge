@@ -50,10 +50,23 @@ jobs:
       - name: Build
         run: go build ./...
 
-      - name: Validate Go formatting
+      - name: Validate Go formatting (web server)
         shell: bash
         run: |
-          test -z "$(gofmt -l main.go internal/webserver/webserver.go internal/webserver/security_test.go internal/orchestrator/orchestrator.go internal/orchestrator/orchestrator_test.go internal/orchestrator/parallel_cancel_test.go)"
+          files="$(gofmt -l main.go internal/webserver/webserver.go internal/webserver/security_test.go)"
+          if [[ -n "$files" ]]; then echo "Unformatted files: $files"; exit 1; fi
+
+      - name: Validate Go formatting (migration engine)
+        shell: bash
+        run: |
+          files="$(gofmt -l internal/orchestrator/orchestrator.go internal/orchestrator/orchestrator_test.go internal/orchestrator/parallel_cancel_test.go)"
+          if [[ -n "$files" ]]; then echo "Unformatted files: $files"; exit 1; fi
+
+      - name: Validate Go formatting (storage and adapters)
+        shell: bash
+        run: |
+          files="$(gofmt -l internal/migrationlog/writer.go internal/migrationlog/writer_test.go internal/history/store.go internal/history/store_security_test.go pkg/adapter.go pkg/adapter_test.go)"
+          if [[ -n "$files" ]]; then echo "Unformatted files: $files"; exit 1; fi
 
       - name: Validate Linux deployment script syntax
         if: runner.os == 'Linux'
