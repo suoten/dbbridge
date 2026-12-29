@@ -13,25 +13,25 @@ import (
 
 // MigrationRecord 迁移历史记录
 type MigrationRecord struct {
-	ID            int64           `json:"id"`
-	StartTime     string          `json:"startTime"`
-	EndTime       string          `json:"endTime"`
-	Duration      string          `json:"duration"`
-	SourceType    string          `json:"sourceType"`
-	SourceHost    string          `json:"sourceHost"`
-	SourceDB      string          `json:"sourceDB"`
-	TargetType    string          `json:"targetType"`
-	TargetHost    string          `json:"targetHost"`
-	TargetDB      string          `json:"targetDB"`
-	TablesTotal   int             `json:"tablesTotal"`
-	TablesSuccess int             `json:"tablesSuccess"`
-	TablesFailed  int             `json:"tablesFailed"`
-	TablesCancelled int           `json:"tablesCancelled"`
-	TotalRows     int64           `json:"totalRows"`
-	Status        string          `json:"status"` // "success", "failed", "partial"
-	TableDetails  json.RawMessage `json:"tableDetails,omitempty"`
-	Backups       json.RawMessage `json:"backups,omitempty"`
-	CreatedAt     string          `json:"createdAt"`
+	ID              int64           `json:"id"`
+	StartTime       string          `json:"startTime"`
+	EndTime         string          `json:"endTime"`
+	Duration        string          `json:"duration"`
+	SourceType      string          `json:"sourceType"`
+	SourceHost      string          `json:"sourceHost"`
+	SourceDB        string          `json:"sourceDB"`
+	TargetType      string          `json:"targetType"`
+	TargetHost      string          `json:"targetHost"`
+	TargetDB        string          `json:"targetDB"`
+	TablesTotal     int             `json:"tablesTotal"`
+	TablesSuccess   int             `json:"tablesSuccess"`
+	TablesFailed    int             `json:"tablesFailed"`
+	TablesCancelled int             `json:"tablesCancelled"`
+	TotalRows       int64           `json:"totalRows"`
+	Status          string          `json:"status"` // "success", "failed", "partial"
+	TableDetails    json.RawMessage `json:"tableDetails,omitempty"`
+	Backups         json.RawMessage `json:"backups,omitempty"`
+	CreatedAt       string          `json:"createdAt"`
 }
 
 // Store 迁移历史存储
@@ -120,11 +120,20 @@ func ensureColumn(db *sql.DB, column, definition string) error {
 			rows.Close()
 			return fmt.Errorf("读取迁移历史表结构失败: %w", err)
 		}
-		if name == column { found = true }
+		if name == column {
+			found = true
+		}
 	}
-	if err := rows.Err(); err != nil { rows.Close(); return err }
-	if err := rows.Close(); err != nil { return err }
-	if found { return nil }
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if found {
+		return nil
+	}
 	if _, err := db.Exec("ALTER TABLE migration_records ADD COLUMN " + column + " " + definition); err != nil {
 		return fmt.Errorf("升级迁移历史表结构失败（%s）: %w", column, err)
 	}
