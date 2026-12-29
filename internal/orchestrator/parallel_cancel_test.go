@@ -107,7 +107,7 @@ func (s *partialSegmentSource) ReadDataSegment(ctx context.Context, _ string, _ 
 	}
 	select {
 	case <-s.written:
-		if len(lastKeys) == 0 {
+		if len(lastKeys) == 1 && lastKeys[0].(int64) == 10 {
 			return []types.Row{{"id": int64(2)}}, nil
 		}
 		return nil, nil
