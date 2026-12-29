@@ -288,6 +288,62 @@ func TestRestoreRejectsViolationInWithoutRowIDChild(t *testing.T) {
 	assertSQLiteForeignKeysEnabled(t, a)
 }
 
+
+func TestRestorePreservesGeneratedColumnsIndexesAndTriggers(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+
+	for _, stmt := range []string{
+		"CREATE TABLE inventory (id INTEGER PRIMARY KEY, sku TEXT NOT NULL, quantity INTEGER NOT NULL, total INTEGER GENERATED ALWAYS AS (quantity * 2) STORED)",
+		"CREATE UNIQUE INDEX inventory_sku_active_uq ON inventory(sku) WHERE quantity > 0",
+		"CREATE TABLE inventory_audit (inventory_id INTEGER NOT NULL, new_quantity INTEGER NOT NULL)",
+		"CREATE TRIGGER inventory_quantity_audit AFTER UPDATE OF quantity ON inventory BEGIN INSERT INTO inventory_audit(inventory_id, new_quantity) VALUES (NEW.id, NEW.quantity); END",
+		"INSERT INTO inventory(id, sku, quantity) VALUES (1, 'sku-original', 4)",
+	} {
+		if err := a.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	backupName, err := a.BackupTable(ctx, "inventory")
+	if err != nil {
+		t.Fatalf("backup inventory: %v", err)
+	}
+	if err := a.ExecContext(ctx, "CREATE TABLE inventory (id INTEGER PRIMARY KEY, replacement TEXT NOT NULL)"); err != nil {
+		t.Fatalf("create replacement inventory: %v", err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO inventory(id, replacement) VALUES (2, 'replacement')"); err != nil {
+		t.Fatalf("insert replacement inventory: %v", err)
+	}
+
+	if err := a.RestoreFromBackup(ctx, backupName, "inventory"); err != nil {
+		t.Fatalf("restore inventory: %v", err)
+	}
+
+	var total int
+	if err := a.db.QueryRowContext(ctx, "SELECT total FROM inventory WHERE id=1").Scan(&total); err != nil || total != 8 {
+		t.Fatalf("stored generated column after restore = %d, err=%v; want 8", total, err)
+	}
+	var indexCount int
+	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_index_list('inventory') WHERE name='inventory_sku_active_uq' AND partial=1 AND "unique"=1").Scan(&indexCount); err != nil || indexCount != 1 {
+		t.Fatalf("partial unique index was not preserved: count=%d err=%v", indexCount, err)
+	}
+	var triggerCount int
+	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='inventory_quantity_audit' AND tbl_name='inventory'").Scan(&triggerCount); err != nil || triggerCount != 1 {
+		t.Fatalf("inventory trigger was not restored: count=%d err=%v", triggerCount, err)
+	}
+	if err := a.ExecContext(ctx, "UPDATE inventory SET quantity=5 WHERE id=1"); err != nil {
+		t.Fatalf("execute restored trigger: %v", err)
+	}
+	var audited int
+	if err := a.db.QueryRowContext(ctx, "SELECT new_quantity FROM inventory_audit WHERE inventory_id=1").Scan(&audited); err != nil || audited != 5 {
+		t.Fatalf("restored trigger did not write audit row: quantity=%d err=%v", audited, err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO inventory(id, sku, quantity) VALUES (3, 'sku-original', 1)"); err == nil {
+		t.Fatal("restored partial unique index did not reject duplicate active SKU")
+	}
+}
+
 func TestRestorePreservesCompositeForeignKeyCascade(t *testing.T) {
 	ctx := context.Background()
 	a := newTestAdapter(t)
