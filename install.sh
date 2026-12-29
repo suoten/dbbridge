@@ -27,6 +27,10 @@ LOG_FILE="${LOG_DIR}/dbbridge.log"
 WORK_DIR="/opt/dbbridge"
 DEFAULT_PORT=8989
 WEB_PORT="${DBBRIDGE_PORT:-$DEFAULT_PORT}"
+if ! [[ "$WEB_PORT" =~ ^[0-9]{1,5}$ ]] || (( WEB_PORT < 1 || WEB_PORT > 65535 )); then
+    echo "DBBRIDGE_PORT 必须是 1-65535 之间的整数" >&2
+    exit 1
+fi
 REPO_URL="${REPO_URL:-}"
 BRANCH="${BRANCH:-master}"
 
