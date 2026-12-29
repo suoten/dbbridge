@@ -306,11 +306,11 @@ func TestRedisRestorePromotionRejectsConcurrentTargetMutation(t *testing.T) {
 			if err := client.Set(ctx, "stage:1", "restored", 0).Err(); err != nil {
 				t.Fatal(err)
 			}
-			targetDump, err := client.Dump(ctx, "orders:1").Result()
+			targetSnapshot, err := snapshotRedisKeyState(ctx, client, "orders:1")
 			if err != nil {
 				t.Fatal(err)
 			}
-			backupDump, err := client.Dump(ctx, "backup:1").Result()
+			backupSnapshot, err := snapshotRedisKeyState(ctx, client, "backup:1")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -326,7 +326,9 @@ func TestRedisRestorePromotionRejectsConcurrentTargetMutation(t *testing.T) {
 
 			err = client.Eval(ctx, redisPromoteRestoreScript,
 				[]string{"stage:1", "orders:1", "backup:1"},
-				1, 0, 1, 0, targetDump, backupDump,
+				1, 0, 1, 0,
+				targetSnapshot.dump, targetSnapshot.expiresAtUnix,
+				backupSnapshot.dump, backupSnapshot.expiresAtUnix,
 			).Err()
 			if err == nil {
 				t.Fatal("promotion must reject a changed target or backup snapshot")

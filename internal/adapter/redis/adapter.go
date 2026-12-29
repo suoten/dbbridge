@@ -279,7 +279,7 @@ local function snapshotMatches(key, expectedDump, expectedExpiration)
   if ttl <= 0 then
     return false
   end
-  local now = redis.call("TIME)
+  local now = redis.call("TIME")
   local nowMillis = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
   local actualExpiration = nowMillis + ttl
   return math.abs(actualExpiration - expectedExpiration) <= 3
