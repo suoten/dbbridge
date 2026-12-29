@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -121,5 +122,50 @@ func TestEffectiveBatchSize(t *testing.T) {
 				t.Fatalf("hasLOB = %v, want %v", gotLOB, tt.wantLOB)
 			}
 		})
+	}
+}
+
+type blockingRestoreAdapter struct {
+	types.DatabaseAdapter
+	started chan struct{}
+	release chan struct{}
+}
+
+func (a *blockingRestoreAdapter) RestoreFromBackup(context.Context, string, string) error {
+	close(a.started)
+	<-a.release
+	return nil
+}
+
+func TestTryRollbackMarksOriginalBackupAfterConcurrentAppend(t *testing.T) {
+	adapter := &blockingRestoreAdapter{started: make(chan struct{}), release: make(chan struct{})}
+	o := NewOrchestrator(types.MigrationConfig{}, nil, nil)
+	o.targetAdapter = adapter
+	o.backups = []types.BackupInfo{{OriginalTable: "orders", BackupTable: "orders_bak"}}
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- o.tryRollback(context.Background(), "orders", "orders")
+	}()
+
+	<-adapter.started
+	o.mu.Lock()
+	for i := 0; i < 32; i++ {
+		o.backups = append(o.backups, types.BackupInfo{
+			OriginalTable: fmt.Sprintf("other_%d", i),
+			BackupTable:   fmt.Sprintf("other_%d_bak", i),
+		})
+	}
+	o.mu.Unlock()
+	close(adapter.release)
+
+	if !<-done {
+		t.Fatal("tryRollback() = false, want true")
+	}
+	o.mu.Lock()
+	restored := o.backups[0].Restored
+	o.mu.Unlock()
+	if !restored {
+		t.Fatal("original backup record was not marked restored after concurrent append")
 	}
 }
