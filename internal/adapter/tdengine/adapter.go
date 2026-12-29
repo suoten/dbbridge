@@ -7,6 +7,8 @@ package tdengine
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"database/sql"
 	"fmt"
 	"regexp"
@@ -256,6 +258,17 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	return backupName, nil
 }
 
+// newTDengineRestoreStagingName creates an unpredictable, collision-resistant
+// temporary identifier. A random token avoids relying on wall-clock precision
+// when multiple application instances restore the same table concurrently.
+func newTDengineRestoreStagingName() (string, error) {
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", fmt.Errorf("TDengine: generate restore staging identifier failed: %w", err)
+	}
+	return "_dbbridge_restore_" + hex.EncodeToString(token[:]), nil
+}
+
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
 	if err := validateTDengineRestoreNames(backupName, originalName); err != nil {
 		return err
@@ -263,9 +276,14 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	// Stage a complete copy first. If the backup is missing or cannot be read,
 	// the live table remains untouched. Keep the staging table if final creation
 	// fails so the data remains available for a retry/manual recovery.
-	stagingName := fmt.Sprintf("_dbbridge_restore_%d", time.Now().UnixNano())
+	stagingName, err := newTDengineRestoreStagingName()
+	if err != nil {
+		return err
+	}
 	cleanupStaging := func(cause error) error {
-		_, cleanupErr := a.db.ExecContext(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(stagingName)))
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, cleanupErr := a.db.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(stagingName)))
 		if cleanupErr != nil {
 			return fmt.Errorf("%w; staging table %q cleanup failed: %v", cause, stagingName, cleanupErr)
 		}

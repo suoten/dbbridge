@@ -1,6 +1,9 @@
 package tdengine
 
-import "testing"
+import (
+	"regexp"
+	"testing"
+)
 
 func TestIsValidTDengineBackupName(t *testing.T) {
 	tests := []struct {
@@ -83,5 +86,23 @@ func TestValidateTDengineRestoreNames(t *testing.T) {
 		if err := validateTDengineRestoreNames(tt.backup, tt.target); err == nil {
 			t.Errorf("validateTDengineRestoreNames(%q, %q) unexpectedly succeeded", tt.backup, tt.target)
 		}
+	}
+}
+
+func TestNewTDengineRestoreStagingName(t *testing.T) {
+	pattern := regexp.MustCompile(`^_dbbridge_restore_[0-9a-f]{32}$`)
+	first, err := newTDengineRestoreStagingName()
+	if err != nil {
+		t.Fatalf("generate first staging name: %v", err)
+	}
+	second, err := newTDengineRestoreStagingName()
+	if err != nil {
+		t.Fatalf("generate second staging name: %v", err)
+	}
+	if !pattern.MatchString(first) || !pattern.MatchString(second) {
+		t.Fatalf("unexpected staging identifiers: %q, %q", first, second)
+	}
+	if first == second {
+		t.Fatalf("staging identifier collision: %q", first)
 	}
 }
