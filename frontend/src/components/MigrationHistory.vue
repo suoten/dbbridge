@@ -251,9 +251,9 @@ onMounted(() => {
                   </td>
                   <td class="mh-det-num">{{ d.duration }}</td>
                   <td class="mh-det-err" :title="d.backupTable">{{ d.backupTable || '-' }}</td>
-                  <td class="mh-det-err" :title="d.rollbackError || d.error">
-                    <span v-if="d.rollbackError" class="mh-rollback-error">回滚失败：{{ d.rollbackError }}</span>
-                    <span v-else>{{ d.error || '-' }}</span>
+                  <td class="mh-det-err" :title="[d.error, d.rollbackError].filter(Boolean).join(' / ')">
+                    <div>{{ d.error || '-' }}</div>
+                    <div v-if="d.rollbackError" class="mh-rollback-error">回滚失败：{{ d.rollbackError }}</div>
                   </td>
                 </tr>
               </tbody>
