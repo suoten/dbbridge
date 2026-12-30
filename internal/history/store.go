@@ -239,7 +239,6 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-
 // BackupAuditRecord records a backup restore or deletion without storing credentials.
 type BackupAuditRecord struct {
 	ID           int64  `json:"id"`
