@@ -7,6 +7,7 @@ package mongodb
 
 import (
 	"context"
+	"errors"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -237,7 +238,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 }
 
 // copyCollection 以有界批次复制文档，并在数据完整写入后重建源集合索引。
-func (a *Adapter) copyCollection(ctx context.Context, sourceName, destinationName string) error {
+func (a *Adapter) copyCollection(ctx context.Context, sourceName, destinationName string) (resultErr error) {
 	source := a.db.Collection(sourceName)
 	destination := a.db.Collection(destinationName)
 	if err := a.db.CreateCollection(ctx, destinationName); err != nil {
@@ -247,7 +248,11 @@ func (a *Adapter) copyCollection(ctx context.Context, sourceName, destinationNam
 	if err != nil {
 		return fmt.Errorf("读取源集合失败: %w", err)
 	}
-	defer closeMongoCursor(cursor)
+	defer func() {
+		if closeErr := closeMongoCursor(cursor); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("关闭源集合游标失败: %w", closeErr))
+		}
+	}()
 
 	batch := make([]any, 0, mongoCopyBatchSize)
 	copied := 0
@@ -284,11 +289,11 @@ func (a *Adapter) copyCollection(ctx context.Context, sourceName, destinationNam
 
 // closeMongoCursor closes server cursors even when the request context has
 // already been cancelled, preventing early failures from leaking cursor resources.
-func closeMongoCursor(cursor *mongo.Cursor) {
-	if cursor == nil { return }
+func closeMongoCursor(cursor *mongo.Cursor) error {
+	if cursor == nil { return nil }
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = cursor.Close(ctx)
+	return cursor.Close(ctx)
 }
 
 // dropMongoCollectionForCleanup removes partial output even if the request context
@@ -298,12 +303,16 @@ func dropMongoCollectionForCleanup(collection *mongo.Collection) error {
 	defer cancel()
 	return collection.Drop(ctx)
 }
-func copyCollectionIndexes(ctx context.Context, source, destination *mongo.Collection) error {
+func copyCollectionIndexes(ctx context.Context, source, destination *mongo.Collection) (resultErr error) {
 	cursor, err := source.Indexes().List(ctx)
 	if err != nil {
 		return err
 	}
-	defer closeMongoCursor(cursor)
+	defer func() {
+		if closeErr := closeMongoCursor(cursor); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("关闭索引游标失败: %w", closeErr))
+		}
+	}()
 	models := make([]mongo.IndexModel, 0)
 	for cursor.Next(ctx) {
 		// bson.D preserves compound-index key order. Decoding through bson.M
