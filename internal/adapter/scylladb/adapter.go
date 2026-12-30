@@ -101,7 +101,7 @@ func (a *Adapter) Close() error {
 
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 	var version string
-	if err := a.session.Query("SELECT release_version FROM system.local").Consistency(gocql.One).Scan(&version); err != nil {
+	if err := a.session.Query("SELECT release_version FROM system.local").WithContext(ctx).Consistency(gocql.One).Scan(&version); err != nil {
 		return "", fmt.Errorf("ScyllaDB: 获取版本失败: %w", err)
 	}
 	return "ScyllaDB " + version, nil
@@ -110,13 +110,18 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	iter := a.session.Query(`
 		SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?
-	`, a.keyspace).Iter()
-	defer iter.Close()
+	`, a.keyspace).WithContext(ctx).Iter()
 
 	var tables []types.TableMeta
 	var name string
 	for iter.Scan(&name) {
 		tables = append(tables, types.TableMeta{Name: name})
+	}
+	if err := iter.Close(); err != nil {
+		return nil, fmt.Errorf("ScyllaDB: 获取表列表失败: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return tables, nil
 }
@@ -251,7 +256,7 @@ func (a *Adapter) resolveTableName(ctx context.Context, tableName string) string
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	actualName := a.resolveTableName(ctx, tableName)
 	var count int64
-	if err := a.session.Query(fmt.Sprintf(`SELECT COUNT(*) FROM "%s"`, escapeIdent(actualName))).Scan(&count); err != nil {
+	if err := a.session.Query(fmt.Sprintf(`SELECT COUNT(*) FROM "%s"`, escapeIdent(actualName))).WithContext(ctx).Scan(&count); err != nil {
 		return 0, fmt.Errorf("ScyllaDB: 获取行数失败: %w", err)
 	}
 	return count, nil
@@ -262,7 +267,7 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 	var count int
 	if err := a.session.Query(`
 		SELECT COUNT(*) FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?
-	`, a.keyspace, actual).Scan(&count); err != nil {
+	`, a.keyspace, actual).WithContext(ctx).Scan(&count); err != nil {
 		return false, fmt.Errorf("ScyllaDB: 检查表存在失败: %w", err)
 	}
 	return count > 0, nil
