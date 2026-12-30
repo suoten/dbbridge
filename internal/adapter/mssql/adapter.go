@@ -585,35 +585,40 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if backupName == originalName {
 		return fmt.Errorf("MSSQL: backup table and restore target must be different: %q", originalName)
 	}
-	backupExists, err := a.TableExists(ctx, backupName)
+	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("MSSQL: 检查备份表是否存在失败: %w", err)
+		return fmt.Errorf("MSSQL: begin restore transaction failed: %w", err)
 	}
-	if !backupExists {
-		return fmt.Errorf("MSSQL: 备份表 %s 不存在，拒绝删除恢复目标 %s", backupName, originalName)
+	defer tx.Rollback()
+	backupSchema, backupBare := types.SplitQualified(backupName)
+	backupSchema = strings.TrimSpace(backupSchema)
+	var backupCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = COALESCE(NULLIF(@p1, ''), 'dbo') AND TABLE_NAME = @p2`, backupSchema, backupBare).Scan(&backupCount); err != nil {
+		return fmt.Errorf("MSSQL: check backup table %s failed: %w", backupName, err)
 	}
-
-	exists, err := a.TableExists(ctx, originalName)
-	if err != nil {
-		return fmt.Errorf("MSSQL: 检查恢复目标是否存在失败: %w", err)
+	if backupCount == 0 {
+		return fmt.Errorf("MSSQL: backup table %s does not exist; restore target %s was not changed", backupName, originalName)
 	}
-	if exists {
-		_, err := a.db.ExecContext(ctx,
-			fmt.Sprintf("DROP TABLE %s", qualifyTable(originalName)))
-		if err != nil {
-			return fmt.Errorf("MSSQL: 恢复备份时删除当前表失败: %w", err)
+	targetSchema, targetBare := types.SplitQualified(originalName)
+	targetSchema = strings.TrimSpace(targetSchema)
+	var targetCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = COALESCE(NULLIF(@p1, ''), 'dbo') AND TABLE_NAME = @p2`, targetSchema, targetBare).Scan(&targetCount); err != nil {
+		return fmt.Errorf("MSSQL: check restore target %s failed: %w", originalName, err)
+	}
+	if targetCount > 0 {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s", qualifyTable(originalName))); err != nil {
+			return fmt.Errorf("MSSQL: drop restore target %s failed; transaction will roll back: %w", originalName, err)
 		}
 	}
-	// @newname 必须裸名（不能带方括号/schema），重命名后留在原 schema
-	_, err := a.db.ExecContext(ctx,
-		fmt.Sprintf("EXEC sp_rename '%s', '%s'",
-			bracketQualified(backupName), strings.ReplaceAll(qualifyBare(originalName), "'", "''")))
-	if err != nil {
-		return fmt.Errorf("MSSQL: 恢复备份失败 (%s→%s): %w", backupName, originalName, err)
+	// sp_rename participates in the surrounding SQL Server transaction.
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("EXEC sp_rename '%s', '%s'", bracketQualified(backupName), strings.ReplaceAll(qualifyBare(originalName), "'", "''"))); err != nil {
+		return fmt.Errorf("MSSQL: rename backup %s to %s failed; transaction will roll back: %w", backupName, originalName, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("MSSQL: commit restore transaction failed; inspect target %s and backup %s before retrying: %w", originalName, backupName, err)
 	}
 	return nil
 }
-
 // DropBackup 删除备份表（qualifyTable 逐段限定，兼容带 Schema 的备份表名）
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	_, err := a.db.ExecContext(ctx,
