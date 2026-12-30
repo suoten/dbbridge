@@ -7,6 +7,7 @@ package pgcompat
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -282,8 +283,8 @@ func normalizePGDefault(def string) string {
 var pgNumericPattern = regexp.MustCompile(`^-?\d+(\.\d+)?$`)
 
 // GetTableSchema 获取表结构（支持 "schema.table" 限定名；未配置映射时查 public schema）
-func (a *Base) GetTableSchema(ctx context.Context, tableName string) (types.TableSchema, error) {
-	schema := types.TableSchema{
+func (a *Base) GetTableSchema(ctx context.Context, tableName string) (schema types.TableSchema, retErr error) {
+	schema = types.TableSchema{
 		Name: tableName,
 	}
 	schemaName, table := types.SplitQualified(tableName)
@@ -333,7 +334,7 @@ func (a *Base) GetTableSchema(ctx context.Context, tableName string) (types.Tabl
 	if err != nil {
 		return schema, fmt.Errorf("%s: 查询列信息失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, rows.Close()) }()
 
 	var columns []types.ColumnMeta
 	for rows.Next() {
@@ -407,20 +408,18 @@ ORDER BY kcu.ordinal_position
 	if err != nil {
 		return schema, fmt.Errorf("%s: 查询主键信息失败: %w", a.brand(), err)
 	}
+	defer func() { retErr = errors.Join(retErr, pkRows.Close()) }()
 	var pkCols []string
 	for pkRows.Next() {
 		var colName string
 		if err := pkRows.Scan(&colName); err != nil {
-			pkRows.Close()
 			return schema, fmt.Errorf("%s: 读取主键信息失败: %w", a.brand(), err)
 		}
 		pkCols = append(pkCols, colName)
 	}
 	if err := pkRows.Err(); err != nil {
-		pkRows.Close()
 		return schema, fmt.Errorf("%s: 遍历主键信息失败: %w", a.brand(), err)
 	}
-	pkRows.Close()
 	if len(pkCols) > 0 {
 		schema.Indexes = append(schema.Indexes, types.IndexMeta{
 			Name:      "PRIMARY",
@@ -464,12 +463,12 @@ ORDER BY kcu.ordinal_position
 	if err != nil {
 		return schema, fmt.Errorf("%s: 查询外键信息失败: %w", a.brand(), err)
 	}
+	defer func() { retErr = errors.Join(retErr, fkRows.Close()) }()
 	fkIndex := map[string]*types.ForeignKeyMeta{}
 	var fkOrder []string
 	for fkRows.Next() {
 		var cname, colName, refTable, refCol, onDel, onUpd string
 		if err := fkRows.Scan(&cname, &colName, &refTable, &refCol, &onDel, &onUpd); err != nil {
-			fkRows.Close()
 			return schema, fmt.Errorf("%s: 读取外键信息失败: %w", a.brand(), err)
 		}
 		fk, ok := fkIndex[cname]
@@ -482,10 +481,8 @@ ORDER BY kcu.ordinal_position
 		fk.RefColumns = append(fk.RefColumns, refCol)
 	}
 	if err := fkRows.Err(); err != nil {
-		fkRows.Close()
 		return schema, fmt.Errorf("%s: 遍历外键信息失败: %w", a.brand(), err)
 	}
-	fkRows.Close()
 	for _, name := range fkOrder {
 		schema.ForeignKeys = append(schema.ForeignKeys, *fkIndex[name])
 	}
@@ -510,7 +507,7 @@ ORDER BY kcu.ordinal_position
 	if err != nil {
 		return schema, fmt.Errorf("%s: 查询索引信息失败: %w", a.brand(), err)
 	}
-	defer idxRows.Close()
+	defer func() { retErr = errors.Join(retErr, idxRows.Close()) }()
 	for idxRows.Next() {
 		var idxName string
 		var colArray []string
@@ -547,24 +544,20 @@ ORDER BY kcu.ordinal_position
 		for defRows.Next() {
 			var name, method, def string
 			if err := defRows.Scan(&name, &method, &def); err != nil {
-				defRows.Close()
-				return schema, fmt.Errorf("%s: 读取索引定义失败: %w", a.brand(), err)
+					return schema, fmt.Errorf("%s: 读取索引定义失败: %w", a.brand(), err)
 			}
 			defs[name] = [2]string{method, def}
 		}
 		if err := defRows.Err(); err != nil {
-			defRows.Close()
 			return schema, fmt.Errorf("%s: 遍历索引定义失败: %w", a.brand(), err)
 		}
-		defRows.Close()
+		defer func() { retErr = errors.Join(retErr, defRows.Close()) }()
 		for i := range schema.Indexes {
 			if d, ok := defs[schema.Indexes[i].Name]; ok {
 				schema.Indexes[i].Type = strings.ToUpper(d[0])
 				schema.Indexes[i].Definition = d[1]
 			}
 		}
-	} else {
-		defRows.Close()
 	}
 
 	// CHECK 约束：pg_constraint.conbinode（二进制表达式）可用 pg_get_expr 还原为文本
@@ -580,10 +573,10 @@ ORDER BY kcu.ordinal_position
 		ORDER BY conname
 	`)
 	if err == nil {
+		defer func() { retErr = errors.Join(retErr, checkRows.Close()) }()
 		for checkRows.Next() {
 			var name, def string
 			if err := checkRows.Scan(&name, &def); err != nil {
-				checkRows.Close()
 				return schema, fmt.Errorf("%s: 读取 CHECK 约束失败: %w", a.brand(), err)
 			}
 			schema.Checks = append(schema.Checks, types.CheckMeta{
@@ -592,10 +585,8 @@ ORDER BY kcu.ordinal_position
 			})
 		}
 		if err := checkRows.Err(); err != nil {
-			checkRows.Close()
 			return schema, fmt.Errorf("%s: 遍历 CHECK 约束失败: %w", a.brand(), err)
 		}
-		checkRows.Close()
 	}
 
 	return schema, nil
