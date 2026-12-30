@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -116,6 +117,44 @@ func tdengineDescribeText(value any) string {
 	}
 }
 
+// tdengineDescribeLength converts the DESCRIBE length field across driver return types.
+func tdengineDescribeLength(value any) (int, bool) {
+	switch length := value.(type) {
+	case int:
+		return length, length >= 0
+	case int8:
+		return int(length), length >= 0
+	case int16:
+		return int(length), length >= 0
+	case int32:
+		return int(length), length >= 0
+	case int64:
+		if length < 0 || int64(int(length)) != length { return 0, false }
+		return int(length), true
+	case uint:
+		if uint(int(length)) != length { return 0, false }
+		return int(length), true
+	case uint8:
+		return int(length), true
+	case uint16:
+		return int(length), true
+	case uint32:
+		if uint32(int(length)) != length { return 0, false }
+		return int(length), true
+	case uint64:
+		if uint64(int(length)) != length { return 0, false }
+		return int(length), true
+	case string:
+		parsed, err := strconv.Atoi(strings.TrimSpace(length))
+		return parsed, err == nil && parsed >= 0
+	case []byte:
+		parsed, err := strconv.Atoi(strings.TrimSpace(string(length)))
+		return parsed, err == nil && parsed >= 0
+	default:
+		return 0, false
+	}
+}
+
 func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.TableSchema, error) {
 	schema := types.TableSchema{Name: tableName}
 
@@ -130,6 +169,9 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	colNames, err := rows.Columns()
 	if err != nil {
 		return schema, fmt.Errorf("TDengine: get column names failed: %w", err)
+	}
+	if len(colNames) < 2 {
+		return schema, fmt.Errorf("TDengine: DESCRIBE returned %d columns; expected at least field and type", len(colNames))
 	}
 
 	var columns []types.ColumnMeta
@@ -155,6 +197,11 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 			DataType: dataType,
 			BaseType: strings.ToUpper(dataType),
 			Nullable: true,
+		}
+		if len(values) > 2 {
+			if length, ok := tdengineDescribeLength(values[2]); ok {
+				col.Length = &length
+			}
 		}
 
 		// 第三列可能是 length，第四列可能是 note
@@ -248,6 +295,11 @@ func validateTDengineRestoredRowCount(expected, actual int64) error {
 	return nil
 }
 
+func equalTDengineLength(left, right *int) bool {
+	if left == nil || right == nil { return left == nil && right == nil }
+	return *left == *right
+}
+
 func validateTDengineRestoreSchema(expected, actual types.TableSchema) error {
 	if len(expected.Columns) == 0 || len(actual.Columns) == 0 {
 		return fmt.Errorf("TDengine: restore schema inspection returned no columns (expected=%d actual=%d)", len(expected.Columns), len(actual.Columns))
@@ -257,8 +309,11 @@ func validateTDengineRestoreSchema(expected, actual types.TableSchema) error {
 	}
 	for i, want := range expected.Columns {
 		got := actual.Columns[i]
-		if want.Name != got.Name || !strings.EqualFold(strings.TrimSpace(want.DataType), strings.TrimSpace(got.DataType)) || (want.Comment == "TAG") != (got.Comment == "TAG") {
-			return fmt.Errorf("TDengine: restored schema mismatch at column %d (expected %q %q tag=%t, actual %q %q tag=%t)", i, want.Name, want.DataType, want.Comment == "TAG", got.Name, got.DataType, got.Comment == "TAG")
+		if want.Name != got.Name ||
+			!strings.EqualFold(strings.TrimSpace(want.DataType), strings.TrimSpace(got.DataType)) ||
+			!equalTDengineLength(want.Length, got.Length) ||
+			(want.Comment == "TAG") != (got.Comment == "TAG") {
+			return fmt.Errorf("TDengine: restored schema mismatch at column %d (expected %q %q length=%v tag=%t, actual %q %q length=%v tag=%t)", i, want.Name, want.DataType, want.Length, want.Comment == "TAG", got.Name, got.DataType, got.Length, got.Comment == "TAG")
 		}
 	}
 	return nil

@@ -176,3 +176,45 @@ func TestTDengineDescribeTagMarkerAcceptsDriverByteValues(t *testing.T) {
 		t.Fatalf("byte-backed TAG marker normalized to %q", got)
 	}
 }
+
+func TestTDengineDescribeLength(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		value any
+		want int
+		ok bool
+	}{
+		{name: "int", value: 64, want: 64, ok: true},
+		{name: "int64", value: int64(128), want: 128, ok: true},
+		{name: "numeric string", value: " 256 ", want: 256, ok: true},
+		{name: "bytes", value: []byte("512"), want: 512, ok: true},
+		{name: "zero", value: 0, want: 0, ok: true},
+		{name: "negative", value: -1, ok: false},
+		{name: "invalid", value: "unknown", ok: false},
+		{name: "nil", value: nil, ok: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := tdengineDescribeLength(tt.value)
+			if got != tt.want || ok != tt.ok {
+				t.Fatalf("tdengineDescribeLength(%#v) = (%d, %v), want (%d, %v)", tt.value, got, ok, tt.want, tt.ok)
+			}
+		})
+	}
+}
+
+func TestValidateTDengineRestoreSchemaChecksColumnLength(t *testing.T) {
+	length := 64
+	otherLength := 128
+	base := types.TableSchema{Columns: []types.ColumnMeta{{Name: "location", DataType: "BINARY", Length: &length}}}
+	if err := validateTDengineRestoreSchema(base, base); err != nil {
+		t.Fatalf("matching column length rejected: %v", err)
+	}
+	changed := types.TableSchema{Columns: []types.ColumnMeta{{Name: "location", DataType: "BINARY", Length: &otherLength}}}
+	if err := validateTDengineRestoreSchema(base, changed); err == nil {
+		t.Fatal("different BINARY lengths must be rejected")
+	}
+	missing := types.TableSchema{Columns: []types.ColumnMeta{{Name: "location", DataType: "BINARY"}}}
+	if err := validateTDengineRestoreSchema(base, missing); err == nil {
+		t.Fatal("missing BINARY length metadata must be rejected")
+	}
+}
