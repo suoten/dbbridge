@@ -573,7 +573,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 				if value, ok := row[column]; ok {
 					converted, err := convertCassandraValue(value, colTypes[strings.ToLower(column)])
 					if err != nil {
-						return fmt.Errorf("Cassandra: 第 %d 行列 %q 类型转换失败: %w", start+rowOffset+1, column, err)
+						return fmt.Errorf("Cassandra: 第 %d 行列 %q 类型转换失败（此前已确认提交 %d/%d 行）: %w", start+rowOffset+1, column, start, len(rows), err)
 					}
 					values[i] = converted
 				}
@@ -581,8 +581,8 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 			batch.Query(query, values...)
 		}
 		if err := a.session.ExecuteBatch(batch.WithContext(ctx)); err != nil {
-			return fmt.Errorf("Cassandra: 写入批次失败（行范围 %d-%d，共 %d 行；此前批次可能已提交）: %w",
-				start+1, end, end-start, err)
+			return fmt.Errorf("Cassandra: 写入批次失败（行范围 %d-%d，共 %d 行；此前已确认提交 %d/%d 行；当前 UnloggedBatch 可能部分成功，不保证原子回滚）: %w",
+				start+1, end, end-start, start, len(rows), err)
 		}
 	}
 	return nil
