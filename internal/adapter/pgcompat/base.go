@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"dbbridge/internal/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -1481,6 +1482,12 @@ func (a *Base) GenerateDropTableDDL(tableName string) (string, error) {
 
 // ReadData 按偏移量分页读取数据
 func (a *Base) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
+		return nil, fmt.Errorf("%s: 分页参数无效: %w", a.brand(), err)
+	}
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
@@ -1498,6 +1505,9 @@ func (a *Base) ReadData(ctx context.Context, tableName string, offset, limit int
 
 // ReadDataKeyset 基于单列主键的游标分页读取
 func (a *Base) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
@@ -1535,6 +1545,12 @@ func (a *Base) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, 
 func (a *Base) ReadDataKeysetComposite(ctx context.Context, tableName string, keyColumns []string, lastKeys []any, limit int) ([]types.Row, error) {
 	if len(keyColumns) == 0 {
 		return nil, fmt.Errorf("%s: 复合主键列不能为空", a.brand())
+	}
+	if lastKeys != nil && len(lastKeys) != len(keyColumns) {
+		return nil, fmt.Errorf("%s: 游标值数量 (%d) 与主键列数 (%d) 不一致", a.brand(), len(lastKeys), len(keyColumns))
+	}
+	if limit <= 0 {
+		return []types.Row{}, nil
 	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
@@ -2714,6 +2730,9 @@ func escapeIdent(name string) string {
 // ctid 是 PostgreSQL 内置的物理行标识符（page号, 行号），即使无主键也可做 O(1) 游标分页。
 // 返回的每行包含 _physrowid 列存储 ctid 字符串，编排器用它推进游标并在写入前移除。
 func (a *Base) ReadDataByPhysicalRowID(ctx context.Context, tableName string, lastRowID any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
