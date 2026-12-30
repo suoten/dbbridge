@@ -188,8 +188,6 @@ schema.fieldKeys(bucket: %s, measurement: %s)`, fluxString(a.bucket), fluxString
 
 	return schema, nil
 }
-ma, nil
-}
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	// 使用 pivot 后的查询计数，避免每个 field 单独计数导致行数虚高
