@@ -114,9 +114,25 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	return schema, nil
 }
 
+// redisPrefixScanPattern builds a SCAN MATCH pattern for one literal key
+// prefix. Redis MATCH uses glob syntax, so user-supplied metacharacters must
+// be escaped before appending the namespace separator and suffix wildcard.
+func redisPrefixScanPattern(prefix string) string {
+	var pattern strings.Builder
+	pattern.Grow(len(prefix) + 3)
+	for _, char := range prefix {
+		if strings.ContainsRune("*?[]\\", char) {
+			pattern.WriteByte('\\')
+		}
+		pattern.WriteRune(char)
+	}
+	pattern.WriteString(":*")
+	return pattern.String()
+}
+
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	var count int64
-	pattern := tableName + ":*"
+	pattern := redisPrefixScanPattern(tableName)
 	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
 	seen := map[string]bool{}
 	for iter.Next(ctx) {
@@ -447,7 +463,7 @@ func redisDumpSHA1(dump string) string {
 }
 
 func (a *Adapter) stageBackupEntries(ctx context.Context, backupName, targetName, stagingPrefix string) (entries []redisBackupEntry, stagingKeys []string, stageErr error) {
-	keys, err := a.scanKeysLimited(ctx, backupName+":*", redisRestoreMaxKeys)
+	keys, err := a.scanKeysLimited(ctx, redisPrefixScanPattern(backupName), redisRestoreMaxKeys)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -578,7 +594,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 // handling can be tested without relying on clock timing.
 func (a *Adapter) backupTableAt(ctx context.Context, tableName string, now time.Time) (backupName string, backupErr error) {
 	backupName = fmt.Sprintf("_bak_%s_%s", tableName, formatRedisBackupTimestamp(now))
-	keys, err := a.scanKeys(ctx, tableName+":*")
+	keys, err := a.scanKeys(ctx, redisPrefixScanPattern(tableName))
 	if err != nil {
 		return "", err
 	}
@@ -649,7 +665,7 @@ return 1
 // not provide an atomic multi-key snapshot through this workflow, so this is
 // an optimistic consistency check rather than a point-in-time snapshot.
 func (a *Adapter) verifyRedisBackupSnapshot(ctx context.Context, sourcePrefix, backupPrefix string, sourceKeys []string) error {
-	currentKeys, err := a.scanKeys(ctx, sourcePrefix+":*")
+	currentKeys, err := a.scanKeys(ctx, redisPrefixScanPattern(sourcePrefix))
 	if err != nil {
 		return fmt.Errorf("re-scan source keys: %w", err)
 	}
@@ -742,7 +758,7 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 
 	// Snapshot the current target keys. Lua rechecks these exact payloads before
 	// promotion, preventing concurrent writers from being silently overwritten.
-	targetKeys, err := a.scanKeysLimited(ctx, originalName+":*", redisRestoreMaxKeys)
+	targetKeys, err := a.scanKeysLimited(ctx, redisPrefixScanPattern(originalName), redisRestoreMaxKeys)
 	if err != nil {
 		if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
 			return fmt.Errorf("Redis: scan target keys before restore failed; live keys were not changed: %w (staging cleanup failed: %v)", err, cleanupErr)
@@ -831,7 +847,7 @@ func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	// contains millions of keys. Repeat complete SCAN passes until one finds
 	// no keys: deleting during SCAN can otherwise cause keys to be skipped
 	// when Redis rehashes or shrinks its keyspace.
-	pattern := backupName + ":*"
+	pattern := redisPrefixScanPattern(backupName)
 	deleted := 0
 	for {
 		cursor := uint64(0)
@@ -886,7 +902,7 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
 	// Redis SCAN 不保证顺序且可能返回重复 key，offset 分页会漏行/重复。
 	// 一次性读取全部 key（Redis 是内存库，性能可接受），由调用方按 limit 截取。
-	pattern := tableName + ":*"
+	pattern := redisPrefixScanPattern(tableName)
 	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
 	var allKeys []string
 	seen := map[string]bool{}
@@ -969,7 +985,7 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
 	// Redis key 无确定性顺序，先排序再做 keyset 分页
-	pattern := tableName + ":*"
+	pattern := redisPrefixScanPattern(tableName)
 	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
 	var allKeys []string
 	seen := map[string]bool{}

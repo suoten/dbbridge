@@ -104,3 +104,23 @@ func TestValidateRedisRestorePromotionSize(t *testing.T) {
 		})
 	}
 }
+
+func TestRedisPrefixScanPatternEscapesGlobCharacters(t *testing.T) {
+	for _, tt := range []struct {
+		prefix string
+		want   string
+	}{
+		{prefix: "orders", want: "orders:*"},
+		{prefix: "orders*", want: "orders\\*:*"},
+		{prefix: "orders?", want: "orders\\?:*"},
+		{prefix: "orders[1]", want: "orders\\[1\\]:*"},
+		{prefix: "orders\\", want: "orders\\\\:*"},
+		{prefix: "orders*?[]\\", want: "orders\\*\\?\\[\\]\\\\:*"},
+	} {
+		t.Run(tt.prefix, func(t *testing.T) {
+			if got := redisPrefixScanPattern(tt.prefix); got != tt.want {
+				t.Fatalf("redisPrefixScanPattern(%q) = %q, want %q", tt.prefix, got, tt.want)
+			}
+		})
+	}
+}

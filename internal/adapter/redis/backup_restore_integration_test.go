@@ -700,3 +700,62 @@ func TestRedisRestoreRejectsOversizedKeyspacesWithoutMutation(t *testing.T) {
 		t.Fatalf("cleanup isolated Redis database: %v", err)
 	}
 }
+
+func TestRedisPrefixGlobCharactersStayLiteralAcrossBackupRestoreAndDrop(t *testing.T) {
+	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatalf("flush isolated Redis database: %v", err)
+	}
+	defer client.FlushDB(context.Background())
+
+	adapter := &Adapter{client: client}
+	const literalPrefix = "orders*"
+	if err := client.Set(ctx, literalPrefix+":item", "before", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Set(ctx, "orders-neighbor:item", "neighbor-must-survive", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	backupName, err := adapter.BackupTable(ctx, literalPrefix)
+	if err != nil {
+		t.Fatalf("backup literal glob prefix: %v", err)
+	}
+	if got, err := client.Get(ctx, backupName+":item").Result(); err != nil || got != "before" {
+		t.Fatalf("literal-prefix backup missing or incorrect: value=%q err=%v", got, err)
+	}
+	if exists, err := client.Exists(ctx, backupName+":neighbor:item").Result(); err != nil || exists != 0 {
+		t.Fatalf("backup unexpectedly included neighboring prefix: exists=%d err=%v", exists, err)
+	}
+
+	if err := client.Set(ctx, literalPrefix+":item", "after", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.RestoreFromBackup(ctx, backupName, literalPrefix); err != nil {
+		t.Fatalf("restore literal glob prefix: %v", err)
+	}
+	if got, err := client.Get(ctx, literalPrefix+":item").Result(); err != nil || got != "before" {
+		t.Fatalf("literal-prefix restore incorrect: value=%q err=%v", got, err)
+	}
+	if got, err := client.Get(ctx, "orders-neighbor:item").Result(); err != nil || got != "neighbor-must-survive" {
+		t.Fatalf("neighboring key changed during restore: value=%q err=%v", got, err)
+	}
+	if err := adapter.DropBackup(ctx, backupName); err != nil {
+		t.Fatalf("drop literal glob backup: %v", err)
+	}
+	if exists, err := client.Exists(ctx, backupName+":item").Result(); err != nil || exists != 0 {
+		t.Fatalf("backup key remains after drop: exists=%d err=%v", exists, err)
+	}
+	if got, err := client.Get(ctx, "orders-neighbor:item").Result(); err != nil || got != "neighbor-must-survive" {
+		t.Fatalf("neighboring key changed during backup deletion: value=%q err=%v", got, err)
+	}
+}
