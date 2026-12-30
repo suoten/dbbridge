@@ -9,6 +9,7 @@ package db2
 
 import (
 	"context"
+	"errors"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -163,23 +164,31 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		WHERE TABNAME = UPPER(?) AND `+schemaFilter+`
 		ORDER BY COLSEQ
 	`, append([]any{table}, schemaArgs...)...)
-	if err == nil {
-		var pkCols []string
-		for pkRows.Next() {
-			var colName string
-			pkRows.Scan(&colName)
-			pkCols = append(pkCols, colName)
+	if err != nil {
+		return schema, fmt.Errorf("IBM Db2: query primary key metadata failed: %w", err)
+	}
+	var pkCols []string
+	for pkRows.Next() {
+		var colName string
+		if err := pkRows.Scan(&colName); err != nil {
+			return schema, errors.Join(fmt.Errorf("IBM Db2: scan primary key metadata failed: %w", err), pkRows.Close())
 		}
-		pkRows.Close()
-		if len(pkCols) > 0 {
-			schema.Indexes = append(schema.Indexes, types.IndexMeta{
-				Name: "PRIMARY", Columns: pkCols, IsUnique: true, IsPrimary: true,
-			})
-			for i := range schema.Columns {
-				for _, pk := range pkCols {
-					if strings.EqualFold(schema.Columns[i].Name, pk) {
-						schema.Columns[i].IsPrimaryKey = true
-					}
+		pkCols = append(pkCols, colName)
+	}
+	if err := pkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("IBM Db2: iterate primary key metadata failed: %w", err), pkRows.Close())
+	}
+	if err := pkRows.Close(); err != nil {
+		return schema, fmt.Errorf("IBM Db2: close primary key metadata failed: %w", err)
+	}
+	if len(pkCols) > 0 {
+		schema.Indexes = append(schema.Indexes, types.IndexMeta{
+			Name: "PRIMARY", Columns: pkCols, IsUnique: true, IsPrimary: true,
+		})
+		for i := range schema.Columns {
+			for _, pk := range pkCols {
+				if strings.EqualFold(schema.Columns[i].Name, pk) {
+					schema.Columns[i].IsPrimaryKey = true
 				}
 			}
 		}
@@ -267,18 +276,27 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		WHERE c.TABNAME = UPPER(?) AND c.TABSCHEMA = CASE WHEN ? = '' THEN CURRENT SCHEMA ELSE UPPER(?) END
 		ORDER BY c.CONSTNAME
 	`, table, schemaName, schemaName)
-	if err == nil {
-		for checkRows.Next() {
-			var name string
-			var def sql.NullString
-			if err := checkRows.Scan(&name, &def); err == nil && def.Valid {
-				schema.Checks = append(schema.Checks, types.CheckMeta{
-					Name:       name,
-					Definition: def.String,
-				})
-			}
+	if err != nil {
+		return schema, fmt.Errorf("IBM Db2: query CHECK constraint metadata failed: %w", err)
+	}
+	for checkRows.Next() {
+		var name string
+		var def sql.NullString
+		if err := checkRows.Scan(&name, &def); err != nil {
+			return schema, errors.Join(fmt.Errorf("IBM Db2: scan CHECK constraint metadata failed: %w", err), checkRows.Close())
 		}
-		checkRows.Close()
+		if def.Valid {
+			schema.Checks = append(schema.Checks, types.CheckMeta{
+				Name:       name,
+				Definition: def.String,
+			})
+		}
+	}
+	if err := checkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("IBM Db2: iterate CHECK constraint metadata failed: %w", err), checkRows.Close())
+	}
+	if err := checkRows.Close(); err != nil {
+		return schema, fmt.Errorf("IBM Db2: close CHECK constraint metadata failed: %w", err)
 	}
 
 	return schema, nil
