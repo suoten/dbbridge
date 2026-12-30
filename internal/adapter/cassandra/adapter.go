@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -425,12 +426,15 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 // Cassandra 不支持 OFFSET，通过前 N+offset 行取后 limit 行的方式模拟分页。
 // 对于大表建议使用 ReadDataKeyset（基于分区键游标分页）。
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
-	actualName := a.resolveTableName(ctx, tableName)
-	// Cassandra 不支持 OFFSET，用 LIMIT offset+limit 然后跳过前 offset 行
-	totalFetch := offset + limit
-	if totalFetch <= 0 {
-		totalFetch = limit
+	totalFetch, err := pagination.OffsetFetchLimit(offset, limit)
+	if err != nil {
+		return nil, fmt.Errorf("Cassandra: invalid pagination: %w", err)
 	}
+	if totalFetch == 0 {
+		return nil, nil
+	}
+	actualName := a.resolveTableName(ctx, tableName)
+	// 
 	query := fmt.Sprintf(`SELECT * FROM "%s" LIMIT %d`, escapeIdent(actualName), totalFetch)
 	iter := a.session.Query(query).Iter()
 	defer iter.Close()
