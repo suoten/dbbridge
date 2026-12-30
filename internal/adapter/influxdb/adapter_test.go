@@ -49,3 +49,28 @@ func TestBuildReadQueryEscapesIdentifiers(t *testing.T) {
 		t.Fatalf("query does not contain escaped identifiers: %q", query)
 	}
 }
+
+func TestInfluxRecordString(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   any
+		want    string
+		wantErr bool
+	}{
+		{name: "valid", value: "cpu", want: "cpu"},
+		{name: "empty", value: "", wantErr: true},
+		{name: "unexpected type", value: int64(1), wantErr: true},
+		{name: "nil", value: nil, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := influxRecordString(tt.value, "measurement name")
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("influxRecordString() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err == nil && got != tt.want {
+				t.Fatalf("influxRecordString() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
