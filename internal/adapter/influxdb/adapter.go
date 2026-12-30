@@ -169,21 +169,15 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 	return false, nil
 }
 
-func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	// InfluxDB 不支持 RENAME，备份通过读取源数据写入备份 measurement 实现
-	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405"))
+const influxBackupPageSize = 10000
 
-	// 读取源 measurement 的所有数据
-	rows, err := a.ReadData(ctx, tableName, 0, 100000)
+// copyMeasurement copies every point in bounded pages. It deliberately does not
+// delete the source; callers decide when the copy is complete and safe to promote.
+func (a *Adapter) copyMeasurement(ctx context.Context, sourceName, destinationName string) (int, error) {
+	schema, err := a.GetTableSchema(ctx, sourceName)
 	if err != nil {
-		return "", fmt.Errorf("InfluxDB: 备份时读取数据失败: %w", err)
+		return 0, fmt.Errorf("InfluxDB: read schema for %q: %w", sourceName, err)
 	}
-	if len(rows) == 0 {
-		return backupName, nil
-	}
-
-	// 获取 schema 确定 tag 列
-	schema, _ := a.GetTableSchema(ctx, tableName)
 	tagCols := make(map[string]bool)
 	for _, c := range schema.Columns {
 		if c.DataType == "TAG" {
@@ -191,91 +185,73 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 		}
 	}
 
-	// 写入备份 measurement
 	writeAPI := a.client.WriteAPIBlocking(a.org, a.bucket)
-	for _, row := range rows {
-		tags := map[string]string{}
-		fields := map[string]any{}
-		var ts time.Time
-		for k, v := range row {
-			if k == "time" {
-				if t, ok := v.(time.Time); ok {
-					ts = t
+	offset := 0
+	copied := 0
+	for {
+		rows, err := a.ReadData(ctx, sourceName, offset, influxBackupPageSize)
+		if err != nil {
+			return copied, fmt.Errorf("InfluxDB: read %q at offset %d: %w", sourceName, offset, err)
+		}
+		for _, row := range rows {
+			tags := map[string]string{}
+			fields := map[string]any{}
+			var ts time.Time
+			for k, v := range row {
+				if k == "time" {
+					if t, ok := v.(time.Time); ok {
+						ts = t
+					}
+				} else if tagCols[k] || isTagColumn(k) {
+					if s, ok := v.(string); ok {
+						tags[k] = s
+					}
+				} else {
+					fields[k] = v
 				}
-			} else if tagCols[k] || isTagColumn(k) {
-				if s, ok := v.(string); ok {
-					tags[k] = s
-				}
-			} else {
-				fields[k] = v
 			}
+			if ts.IsZero() {
+				ts = time.Now()
+			}
+			if err := writeAPI.WritePoint(ctx, write.NewPoint(destinationName, tags, fields, ts)); err != nil {
+				return copied, fmt.Errorf("InfluxDB: write %q point to %q: %w", sourceName, destinationName, err)
+			}
+			copied++
 		}
-		if ts.IsZero() {
-			ts = time.Now()
+		if len(rows) < influxBackupPageSize {
+			return copied, nil
 		}
-		p := write.NewPoint(backupName, tags, fields, ts)
-		if err := writeAPI.WritePoint(ctx, p); err != nil {
-			return "", fmt.Errorf("InfluxDB: 备份写入数据失败: %w", err)
+		nextOffset, err := pagination.OffsetFetchLimit(offset, len(rows))
+		if err != nil {
+			return copied, fmt.Errorf("InfluxDB: advance copy offset: %w", err)
 		}
+		if nextOffset <= offset {
+			return copied, fmt.Errorf("InfluxDB: copy offset did not advance")
+		}
+		offset = nextOffset
+	}
+}
+
+func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
+	// InfluxDB has no RENAME operation, so copy all points before deleting the source.
+	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405"))
+	if _, err := a.copyMeasurement(ctx, tableName, backupName); err != nil {
+		return backupName, fmt.Errorf("InfluxDB: backup copy failed; source was retained (partial backup may remain as %q): %w", backupName, err)
 	}
 
-	// 删除原 measurement 的数据（通过 DeleteAPI 按时间范围删除）
 	start := time.Unix(0, 0)
 	stop := time.Now().Add(time.Hour)
-	deleteAPI := a.client.DeleteAPI()
-	// 删除原 measurement 的数据
 	predicate := fmt.Sprintf(`_measurement=%s`, fluxString(tableName))
-	_ = deleteAPI.DeleteWithName(ctx, a.org, a.bucket, start, stop, predicate)
-
+	if err := a.client.DeleteAPI().DeleteWithName(ctx, a.org, a.bucket, start, stop, predicate); err != nil {
+		return backupName, fmt.Errorf("InfluxDB: backup %q was created but source deletion failed: %w", backupName, err)
+	}
 	return backupName, nil
 }
 
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	// 从备份 measurement 读取数据，写回原 measurement
-	rows, err := a.ReadData(ctx, backupName, 0, 100000)
-	if err != nil {
-		return fmt.Errorf("InfluxDB: 恢复时读取备份失败: %w", err)
+	if _, err := a.copyMeasurement(ctx, backupName, originalName); err != nil {
+		return fmt.Errorf("InfluxDB: restore from %q to %q failed: %w", backupName, originalName, err)
 	}
-	if len(rows) == 0 {
-		return nil
-	}
-
-	// 获取备份 schema 确定 tag 列
-	schema, _ := a.GetTableSchema(ctx, backupName)
-	tagCols := make(map[string]bool)
-	for _, c := range schema.Columns {
-		if c.DataType == "TAG" {
-			tagCols[c.Name] = true
-		}
-	}
-
-	writeAPI := a.client.WriteAPIBlocking(a.org, a.bucket)
-	for _, row := range rows {
-		tags := map[string]string{}
-		fields := map[string]any{}
-		var ts time.Time
-		for k, v := range row {
-			if k == "time" {
-				if t, ok := v.(time.Time); ok {
-					ts = t
-				}
-			} else if tagCols[k] || isTagColumn(k) {
-				if s, ok := v.(string); ok {
-					tags[k] = s
-				}
-			} else {
-				fields[k] = v
-			}
-		}
-		if ts.IsZero() {
-			ts = time.Now()
-		}
-		p := write.NewPoint(originalName, tags, fields, ts)
-		if err := writeAPI.WritePoint(ctx, p); err != nil {
-			return fmt.Errorf("InfluxDB: 恢复写入数据失败: %w", err)
-		}
-	}
-
 	return nil
 }
 
