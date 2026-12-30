@@ -1128,7 +1128,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 
 	for rowIndex, row := range rows {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("Redis: 写入已取消（已提交 %d 条命令（输入共 %d 行））: %w", processed, len(rows), err)
+			return fmt.Errorf("Redis: 写入已取消（已提交 %d 条命令，输入共 %d 行）: %w", processed, len(rows), err)
 		}
 		key, _ := row["key"].(string)
 		if key == "" {
@@ -1199,7 +1199,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("Redis: 写入已取消（已提交 %d/%d 行）: %w", processed, len(rows), err)
+		return fmt.Errorf("Redis: 写入已取消（已提交 %d 条命令，输入共 %d 行）: %w", processed, len(rows), err)
 	}
 	if err := flush(); err != nil {
 		return err
