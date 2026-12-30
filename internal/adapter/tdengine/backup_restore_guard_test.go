@@ -154,9 +154,9 @@ func TestValidateTDengineRestoreSchema(t *testing.T) {
 
 func TestTDengineDescribeText(t *testing.T) {
 	for _, tt := range []struct {
-		name string
+		name  string
 		value any
-		want string
+		want  string
 	}{
 		{name: "string", value: " FLOAT ", want: "FLOAT"},
 		{name: "bytes", value: []byte(" BINARY "), want: "BINARY"},
