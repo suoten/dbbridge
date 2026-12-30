@@ -129,6 +129,31 @@ func TestRestoreAllTablesReportsFailureReason(t *testing.T) {
 
 // TestSQLiteBackupVisibleInTableList 备份表必须出现在 GetTables 结果中，
 // 否则备份管理页面列表为空（旧实现 NOT LIKE '\_%' 把下划线开头表全部过滤掉了）
+func TestRestoreAllTablesClassifiesCancelledAndInvalidItems(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	names := []string{
+		"_bak_users_20261229_101112",
+		"not_a_backup",
+		"_bak_orders_20261229_101113_123456789",
+	}
+	result := NewBackupService().RestoreAllTables(ctx, types.ConnectionConfig{Type: types.SQLite, Database: ":memory:"}, names)
+
+	if result.SuccessCount != 0 {
+		t.Fatalf("SuccessCount = %d, want 0", result.SuccessCount)
+	}
+	if result.CancelledCount != 2 || len(result.CancelledItems) != 2 {
+		t.Fatalf("cancelled items = %d (%v), want 2", result.CancelledCount, result.CancelledItems)
+	}
+	if result.FailedCount != 1 || len(result.FailedItems) != 1 || !strings.Contains(result.FailedItems[0], "非法的备份表名") {
+		t.Fatalf("invalid item should remain a failure, got count=%d items=%v", result.FailedCount, result.FailedItems)
+	}
+	if result.RestoredItems != nil {
+		t.Fatalf("RestoredItems = %v, want nil", result.RestoredItems)
+	}
+}
+
 func TestGetBackupTablesIgnoresMalformedBackupLikeTables(t *testing.T) {
 	ctx := context.Background()
 	database := filepath.Join(t.TempDir(), "backup-list.db")

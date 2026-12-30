@@ -115,14 +115,35 @@ func (s *BackupService) RestoreTable(ctx context.Context, config types.Connectio
 
 // RestoreResult 批量回滚结果
 type RestoreResult struct {
-	SuccessCount int      `json:"successCount"`
-	FailedCount  int      `json:"failedCount"`
-	FailedItems  []string `json:"failedItems,omitempty"`
+	SuccessCount   int      `json:"successCount"`
+	FailedCount    int      `json:"failedCount"`
+	CancelledCount int      `json:"cancelledCount"`
+	RestoredItems  []string `json:"restoredItems,omitempty"`
+	FailedItems    []string `json:"failedItems,omitempty"`
+	CancelledItems []string `json:"cancelledItems,omitempty"`
 }
 
 // RestoreAllTables 批量从备份恢复多张表
 func (s *BackupService) RestoreAllTables(ctx context.Context, config types.ConnectionConfig, backupNames []string) RestoreResult {
 	result := RestoreResult{}
+
+	// Validate names even when cancellation has already been requested, so
+	// malformed input remains distinguishable from work that was not started.
+	markCancelled := func(names []string) {
+		for _, name := range names {
+			if !isValidBackupName(name) {
+				result.FailedCount++
+				result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: 非法的备份表名", name))
+				continue
+			}
+			result.CancelledCount++
+			result.CancelledItems = append(result.CancelledItems, fmt.Sprintf("%s: %v", name, ctx.Err()))
+		}
+	}
+	if ctx.Err() != nil {
+		markCancelled(backupNames)
+		return result
+	}
 
 	adapter, err := newAdapter(config)
 	if err != nil {
@@ -133,24 +154,38 @@ func (s *BackupService) RestoreAllTables(ctx context.Context, config types.Conne
 	defer adapter.Close()
 
 	if err := adapter.Connect(ctx, config); err != nil {
-		result.FailedCount = len(backupNames)
-		result.FailedItems = backupNames
+		if ctx.Err() != nil {
+			markCancelled(backupNames)
+		} else {
+			result.FailedCount = len(backupNames)
+			result.FailedItems = backupNames
+		}
 		return result
 	}
 
-	for _, backupName := range backupNames {
+	for i, backupName := range backupNames {
 		if !isValidBackupName(backupName) {
 			result.FailedCount++
 			result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: 非法的备份表名", backupName))
 			continue
 		}
+		if ctx.Err() != nil {
+			markCancelled(backupNames[i:])
+			break
+		}
+
 		originalName := ParseBackupName(backupName)
 		if err := adapter.RestoreFromBackup(ctx, backupName, originalName); err != nil {
+			if ctx.Err() != nil {
+				markCancelled(backupNames[i:])
+				break
+			}
 			result.FailedCount++
 			// 带上具体原因，否则前端只能看到名字列表，无法判断哪张表为何失败
 			result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: %v", backupName, err))
 		} else {
 			result.SuccessCount++
+			result.RestoredItems = append(result.RestoredItems, originalName)
 		}
 	}
 

@@ -104,19 +104,24 @@ async function restoreSelected() {
     }
     const result = await api.RestoreAllTables(req)
     const total = selectedBackups.value.length
-    if (result.failedCount === 0) {
+    const cancelledCount = result.cancelledCount ?? 0
+    if (result.failedCount === 0 && cancelledCount === 0) {
       message.value = {
         type: 'success',
         text: `全部回滚成功: ${result.successCount} 张表已恢复`,
       }
     } else {
+      const details = [
+        result.failedItems?.length ? `失败: ${result.failedItems.join(', ')}` : '',
+        result.cancelledItems?.length ? `已取消: ${result.cancelledItems.join(', ')}` : '',
+      ].filter(Boolean).join('；')
       message.value = {
         type: 'error',
-        text: `回滚 ${result.successCount}/${total} 成功，失败: ${result.failedItems?.join(', ')}`,
+        text: `回滚完成 ${result.successCount}/${total} 张，失败 ${result.failedCount} 张，取消 ${cancelledCount} 张。 ${details}`,
       }
     }
-    for (const b of selectedBackups.value) {
-      emit('restored', b.originalName)
+    for (const originalName of result.restoredItems ?? []) {
+      emit('restored', originalName)
     }
     await loadBackups(true)
   } catch (e: any) {
