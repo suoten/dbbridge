@@ -6,8 +6,9 @@ package oracle
 
 import (
 	"context"
-	"errors"
+	"crypto/rand"
 	"database/sql"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -19,7 +20,6 @@ import (
 	types "dbbridge/pkg"
 
 	_ "github.com/sijms/go-ora/v2"
-	"crypto/rand"
 )
 
 // Adapter Oracle 数据库适配器
