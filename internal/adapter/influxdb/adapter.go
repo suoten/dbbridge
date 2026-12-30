@@ -69,6 +69,16 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 	return fmt.Sprintf("InfluxDB (ping: %v)", pingResult), nil
 }
 
+// influxRecordString validates string-valued schema records instead of silently
+// adding empty metadata when the server returns an unexpected value type.
+func influxRecordString(value any, field string) (string, error) {
+	name, ok := value.(string)
+	if !ok || name == "" {
+		return "", fmt.Errorf("InfluxDB: %s 类型或值无效: %T", field, value)
+	}
+	return name, nil
+}
+
 // GetTables 获取所有 measurement（通过 Flux 查询）
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	query := fmt.Sprintf(`import "influxdata/influxdb/schema"
@@ -80,10 +90,16 @@ schema.measurements(bucket: %s)`, fluxString(a.bucket))
 
 	var tables []types.TableMeta
 	for result.Next() {
-		name, _ := result.Record().Value().(string)
+		name, err := influxRecordString(result.Record().Value(), "measurement name")
+		if err != nil {
+			return nil, err
+		}
 		tables = append(tables, types.TableMeta{Name: name})
 	}
-	return tables, result.Err()
+	if err := result.Err(); err != nil {
+		return nil, fmt.Errorf("InfluxDB: 遍历 measurement 失败: %w", err)
+	}
+	return tables, nil
 }
 
 // GetTableSchema 获取 measurement 的结构（tag keys + field keys）
@@ -98,7 +114,10 @@ schema.tagKeys(bucket: %s, measurement: %s)`, fluxString(a.bucket), fluxString(t
 		return schema, fmt.Errorf("InfluxDB: 查询 tag keys 失败: %w", err)
 	}
 	for result.Next() {
-		name, _ := result.Record().Value().(string)
+		name, err := influxRecordString(result.Record().Value(), "tag key")
+		if err != nil {
+			return schema, err
+		}
 		schema.Columns = append(schema.Columns, types.ColumnMeta{
 			Name: name, DataType: "TAG", BaseType: "VARCHAR", Nullable: false,
 		})
@@ -309,7 +328,7 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 		resultRows = append(resultRows, row)
 	}
 	if err := result.Err(); err != nil {
-		return resultRows, fmt.Errorf("InfluxDB: 遍历数据失败: %w", err)
+		return nil, fmt.Errorf("InfluxDB: 遍历数据失败: %w", err)
 	}
 	return resultRows, nil
 }
