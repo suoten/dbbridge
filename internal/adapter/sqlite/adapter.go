@@ -4,6 +4,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"regexp"
 	"strings"
@@ -438,12 +439,18 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if err != nil {
 		return fmt.Errorf("sqlite: 获取恢复专用连接失败: %w", err)
 	}
+	committed := false
 	defer func() {
 		if _, restoreErr := conn.ExecContext(context.Background(), "PRAGMA foreign_keys=ON"); restoreErr != nil {
-			if retErr == nil {
-				retErr = fmt.Errorf("sqlite: 恢复后重新启用外键检查失败: %w", restoreErr)
+			// A connection with foreign-key enforcement disabled must never
+			// return to database/sql's pool. ErrBadConn makes Raw discard it.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			if committed {
+				retErr = fmt.Errorf("sqlite: 恢复事务已提交，但重新启用外键检查失败，连接已从连接池淘汰: %w", restoreErr)
+			} else if retErr == nil {
+				retErr = fmt.Errorf("sqlite: 恢复后重新启用外键检查失败，连接已从连接池淘汰: %w", restoreErr)
 			} else {
-				retErr = fmt.Errorf("%w；重新启用外键检查失败: %v", retErr, restoreErr)
+				retErr = fmt.Errorf("%w；重新启用外键检查失败，连接已从连接池淘汰: %v", retErr, restoreErr)
 			}
 		}
 		if closeErr := conn.Close(); closeErr != nil {
@@ -550,6 +557,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("sqlite: 提交恢复事务失败: %w", err)
 	}
+	committed = true
 	return nil
 }
 
