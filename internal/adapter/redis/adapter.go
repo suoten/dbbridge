@@ -1093,16 +1093,48 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 	return result, nil
 }
 
+const redisWritePipelineBatchSize = 500
+
 func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []string, rows []types.Row) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	pipe := a.client.Pipeline()
+	commands := make([]redis.Cmder, 0, redisWritePipelineBatchSize)
+	batchStart := 0
+	processed := 0
+
+	flush := func() error {
+		if len(commands) == 0 {
+			return nil
+		}
+		_, execErr := pipe.Exec(ctx)
+		for _, command := range commands {
+			if command.Err() != nil {
+				return fmt.Errorf("Redis: pipeline 写入失败（当前批次起始行 %d，已处理 %d/%d 行）: %w",
+					batchStart+1, processed, len(rows), command.Err())
+			}
+		}
+		if execErr != nil {
+			return fmt.Errorf("Redis: pipeline 执行失败（当前批次行范围 %d-%d，之前批次可能已提交）: %w",
+				batchStart+1, batchStart+len(commands), execErr)
+		}
+		processed += len(commands)
+		batchStart = processed
+		commands = commands[:0]
+		pipe = a.client.Pipeline()
+		return nil
+	}
+
 	for i, row := range rows {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("Redis: 写入被取消 (已处理 %d/%d 行): %w", i, len(rows), err)
+			return fmt.Errorf("Redis: 写入已取消（已提交 %d/%d 行）: %w", processed, len(rows), err)
 		}
 		key, _ := row["key"].(string)
 		if key == "" {
+			// 空 key 与旧逻辑一致：跳过，不计入已提交命令数。
 			continue
 		}
-		// 前缀替换为目标表名
 		parts := strings.SplitN(key, ":", 2)
 		if len(parts) > 1 {
 			key = tableName + ":" + parts[1]
@@ -1111,64 +1143,69 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		}
 		value, _ := row["value"].(string)
 		keyType, _ := row["type"].(string)
-		var cmd redis.Cmder
+		var command redis.Cmder
 		switch keyType {
 		case "string":
-			cmd = a.client.Set(ctx, key, value, 0)
+			command = pipe.Set(ctx, key, value, 0)
 		case "hash":
-			// 反序列化 JSON 还原多字段 hash
-			var hashFields map[string]string
-			if err := json.Unmarshal([]byte(value), &hashFields); err == nil && len(hashFields) > 0 {
-				args := make([]any, 0, len(hashFields)*2)
-				for k, v := range hashFields {
-					args = append(args, k, v)
+			var fields map[string]string
+			if err := json.Unmarshal([]byte(value), &fields); err == nil && len(fields) > 0 {
+				args := make([]any, 0, len(fields)*2)
+				for field, fieldValue := range fields {
+					args = append(args, field, fieldValue)
 				}
-				cmd = a.client.HSet(ctx, key, args...)
+				command = pipe.HSet(ctx, key, args...)
 			} else {
-				cmd = a.client.HSet(ctx, key, "value", value)
+				command = pipe.HSet(ctx, key, "value", value)
 			}
 		case "list":
-			// 反序列化 JSON 还原多元素 list
-			var listVals []string
-			if err := json.Unmarshal([]byte(value), &listVals); err == nil && len(listVals) > 0 {
-				args := make([]any, len(listVals))
-				for i, v := range listVals {
-					args[i] = v
+			var values []string
+			if err := json.Unmarshal([]byte(value), &values); err == nil && len(values) > 0 {
+				args := make([]any, len(values))
+				for j, item := range values {
+					args[j] = item
 				}
-				cmd = a.client.RPush(ctx, key, args...)
+				command = pipe.RPush(ctx, key, args...)
 			} else {
-				cmd = a.client.RPush(ctx, key, value)
+				command = pipe.RPush(ctx, key, value)
 			}
 		case "set":
-			// 反序列化 JSON 还原多元素 set
-			var setVals []string
-			if err := json.Unmarshal([]byte(value), &setVals); err == nil && len(setVals) > 0 {
-				args := make([]any, len(setVals))
-				for i, v := range setVals {
-					args[i] = v
+			var values []string
+			if err := json.Unmarshal([]byte(value), &values); err == nil && len(values) > 0 {
+				args := make([]any, len(values))
+				for j, item := range values {
+					args[j] = item
 				}
-				cmd = a.client.SAdd(ctx, key, args...)
+				command = pipe.SAdd(ctx, key, args...)
 			} else {
-				cmd = a.client.SAdd(ctx, key, value)
+				command = pipe.SAdd(ctx, key, value)
 			}
 		case "zset":
-			// 反序列化 JSON 还原带分数的 zset
-			var zsetVals []redis.Z
-			if err := json.Unmarshal([]byte(value), &zsetVals); err == nil && len(zsetVals) > 0 {
-				cmd = a.client.ZAdd(ctx, key, zsetVals...)
+			var values []redis.Z
+			if err := json.Unmarshal([]byte(value), &values); err == nil && len(values) > 0 {
+				command = pipe.ZAdd(ctx, key, values...)
 			} else {
-				cmd = a.client.Set(ctx, key, value, 0)
+				command = pipe.Set(ctx, key, value, 0)
 			}
 		default:
-			cmd = a.client.Set(ctx, key, value, 0)
+			command = pipe.Set(ctx, key, value, 0)
 		}
-		if cmd != nil && cmd.Err() != nil {
-			return fmt.Errorf("Redis: 写入 key=%s 失败 (已处理 %d 行): %w", key, i, cmd.Err())
+		commands = append(commands, command)
+		if len(commands) >= redisWritePipelineBatchSize {
+			if err := flush(); err != nil {
+				return err
+			}
 		}
+		_ = i
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("Redis: 写入已取消（已提交 %d/%d 行）: %w", processed, len(rows), err)
+	}
+	if err := flush(); err != nil {
+		return err
 	}
 	return nil
 }
-
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
 	// Redis 不执行 SQL，支持 Redis 命令
 	cmd := a.client.Do(ctx, sqlText)
