@@ -149,32 +149,63 @@ func TestBackupAuditRedactsCredentialsAndBoundsDetails(t *testing.T) {
 // TestBackupAuditRetentionEnforcesAgeAndHardLimit verifies retention keeps a recent floor,
 // removes older entries, and never grows beyond the configured maximum.
 func TestBackupAuditRetentionEnforcesAgeAndHardLimit(t *testing.T) {
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := initSchema(db); err != nil {
-		t.Fatal(err)
-	}
-	store := &Store{db: db}
-	for i := 0; i < backupAuditMaxRecords+25; i++ {
-		if err := store.SaveBackupAudit(BackupAuditRecord{
-			Action: "restore", Status: "success", Details: fmt.Sprintf("event-%d", i),
-			CreatedAt: "2026-01-01T00:00:00Z",
-		}); err != nil {
-			t.Fatalf("save event %d: %v", i, err)
+	newStore := func(t *testing.T) (*sql.DB, *Store) {
+		t.Helper()
+		db, err := sql.Open("sqlite", ":memory:")
+		if err != nil {
+			t.Fatal(err)
 		}
+		if err := initSchema(db); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		return db, &Store{db: db}
 	}
-	var count int
-	if err := db.QueryRow("SELECT COUNT(*) FROM backup_audit_records").Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count > backupAuditMaxRecords {
-		t.Fatalf("audit count = %d, exceeds hard limit %d", count, backupAuditMaxRecords)
-	}
-	// Even when records are older than the age limit, retain the newest 200.
-	if count < backupAuditMinRecent {
-		t.Fatalf("audit count = %d, want at least %d recent records", count, backupAuditMinRecent)
-	}
+
+	t.Run("hard record cap", func(t *testing.T) {
+		db, store := newStore(t)
+		for i := 0; i < backupAuditMaxRecords+25; i++ {
+			if _, err := db.Exec(`
+				INSERT INTO backup_audit_records
+				(action, database_type, host, database_name, backup_name, status, details, created_at)
+				VALUES ('restore', 'postgres', '', '', '', 'success', '', datetime('now'))
+			`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := store.SaveBackupAudit(BackupAuditRecord{Action: "restore", Status: "success"}); err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		if err := db.QueryRow("SELECT COUNT(*) FROM backup_audit_records").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != backupAuditMaxRecords {
+			t.Fatalf("audit count = %d, want hard cap %d", count, backupAuditMaxRecords)
+		}
+	})
+
+	t.Run("age retention keeps recent floor", func(t *testing.T) {
+		db, store := newStore(t)
+		for i := 0; i < backupAuditMinRecent+5; i++ {
+			if _, err := db.Exec(`
+				INSERT INTO backup_audit_records
+				(action, database_type, host, database_name, backup_name, status, details, created_at)
+				VALUES ('restore', 'postgres', '', '', '', 'success', '', '2020-01-01T00:00:00Z')
+			`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := store.SaveBackupAudit(BackupAuditRecord{Action: "restore", Status: "success"}); err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		if err := db.QueryRow("SELECT COUNT(*) FROM backup_audit_records").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != backupAuditMinRecent {
+			t.Fatalf("audit count = %d, want recent floor %d", count, backupAuditMinRecent)
+		}
+	})
 }

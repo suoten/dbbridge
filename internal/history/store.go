@@ -261,8 +261,8 @@ const (
 )
 
 var (
-	backupAuditCredentialPattern = regexp.MustCompile(`(?i)(["']?(?:password|passwd|pwd|token|secret|api[_-]?key)["']?\\s*[:=]\\s*["']?)[^"'&\\s,;]+`)
-	backupAuditURLUserInfoPattern = regexp.MustCompile(`(?i)(://[^:/@\\s]+:)[^@/\\s]+@`)
+	backupAuditCredentialPattern = regexp.MustCompile(`(?i)(["']?(?:password|passwd|pwd|token|secret|api[_-]?key)["']?\s*[:=]\s*["']?)[^"'&\s,;]+`)
+	backupAuditURLUserInfoPattern = regexp.MustCompile(`(?i)(://[^:/@\s]+:)[^@/\s]+@`)
 )
 
 // redactBackupAuditText removes common credential forms from audit text and bounds its size.
