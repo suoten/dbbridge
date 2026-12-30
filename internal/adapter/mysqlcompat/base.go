@@ -667,6 +667,7 @@ func (a *Base) WriteData(ctx context.Context, tableName string, columns []string
 	if err != nil {
 		return fmt.Errorf("%s: 开启事务失败: %w", a.brand(), err)
 	}
+	defer tx.Rollback()
 
 	// 多值 INSERT 批次大小：MySQL max_allowed_packet 默认 64MB，
 	// 限制每批不超过 500 行（避免 SQL 过长）
