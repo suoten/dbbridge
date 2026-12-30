@@ -567,13 +567,13 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 			end = len(rows)
 		}
 		batch := a.session.NewBatch(gocql.UnloggedBatch)
-		for _, row := range rows[start:end] {
+		for rowOffset, row := range rows[start:end] {
 			values := make([]any, len(columns))
 			for i, column := range columns {
 				if value, ok := row[column]; ok {
 					converted, err := convertCassandraValue(value, colTypes[strings.ToLower(column)])
 					if err != nil {
-						return fmt.Errorf("Cassandra: 第 %d 行列 %q 类型转换失败: %w", start+i+1, column, err)
+						return fmt.Errorf("Cassandra: 第 %d 行列 %q 类型转换失败: %w", start+rowOffset+1, column, err)
 					}
 					values[i] = converted
 				}
