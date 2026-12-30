@@ -8,8 +8,8 @@ package influxdb
 import (
 	"context"
 	"fmt"
-	"strings"
 	"strconv"
+	"strings"
 	"time"
 
 	"dbbridge/internal/adapter/pagination"
