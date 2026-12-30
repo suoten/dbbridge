@@ -546,9 +546,15 @@ ORDER BY kcu.ordinal_position
 		defs := map[string][2]string{}
 		for defRows.Next() {
 			var name, method, def string
-			if err := defRows.Scan(&name, &method, &def); err == nil {
-				defs[name] = [2]string{method, def}
+			if err := defRows.Scan(&name, &method, &def); err != nil {
+				defRows.Close()
+				return schema, fmt.Errorf("%s: 读取索引定义失败: %w", a.brand(), err)
 			}
+			defs[name] = [2]string{method, def}
+		}
+		if err := defRows.Err(); err != nil {
+			defRows.Close()
+			return schema, fmt.Errorf("%s: 遍历索引定义失败: %w", a.brand(), err)
 		}
 		defRows.Close()
 		for i := range schema.Indexes {
@@ -576,12 +582,18 @@ ORDER BY kcu.ordinal_position
 	if err == nil {
 		for checkRows.Next() {
 			var name, def string
-			if err := checkRows.Scan(&name, &def); err == nil {
-				schema.Checks = append(schema.Checks, types.CheckMeta{
-					Name:       name,
-					Definition: def,
-				})
+			if err := checkRows.Scan(&name, &def); err != nil {
+				checkRows.Close()
+				return schema, fmt.Errorf("%s: 读取 CHECK 约束失败: %w", a.brand(), err)
 			}
+			schema.Checks = append(schema.Checks, types.CheckMeta{
+				Name:       name,
+				Definition: def,
+			})
+		}
+		if err := checkRows.Err(); err != nil {
+			checkRows.Close()
+			return schema, fmt.Errorf("%s: 遍历 CHECK 约束失败: %w", a.brand(), err)
 		}
 		checkRows.Close()
 	}
