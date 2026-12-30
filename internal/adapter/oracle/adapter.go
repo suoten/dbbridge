@@ -465,7 +465,8 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 
 // RestoreFromBackup 从备份表恢复
 // 注意：RENAME TO 目标侧不能带 schema（Oracle 语法限制），
-// 重命名后留在备份表所在 schema（与原表func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+// 重命名后留在备份表所在 schema（与原表一致）。
+func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
 	if backupName == originalName {
 		return fmt.Errorf("Oracle: backup table and restore target must be different: %q", originalName)
 	}
