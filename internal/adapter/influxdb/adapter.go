@@ -224,7 +224,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	stop := time.Now().Add(time.Hour)
 	deleteAPI := a.client.DeleteAPI()
 	// 删除原 measurement 的数据
-	predicate := fmt.Sprintf(`_measurement="%s"`, tableName)
+	predicate := fmt.Sprintf(`_measurement=%s`, fluxString(tableName))
 	_ = deleteAPI.DeleteWithName(ctx, a.org, a.bucket, start, stop, predicate)
 
 	return backupName, nil
@@ -283,7 +283,7 @@ func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	// 删除备份 measurement 的所有数据
 	start := time.Unix(0, 0)
 	stop := time.Now().Add(time.Hour)
-	predicate := fmt.Sprintf(`_measurement="%s"`, backupName)
+	predicate := fmt.Sprintf(`_measurement=%s`, fluxString(backupName))
 	return a.client.DeleteAPI().DeleteWithName(ctx, a.org, a.bucket, start, stop, predicate)
 }
 
