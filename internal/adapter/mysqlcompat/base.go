@@ -335,12 +335,18 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 	if err == nil {
 		for checkRows.Next() {
 			var name, clause string
-			if err := checkRows.Scan(&name, &clause); err == nil {
-				schema.Checks = append(schema.Checks, types.CheckMeta{
-					Name:       name,
-					Definition: clause,
-				})
+			if err := checkRows.Scan(&name, &clause); err != nil {
+				checkRows.Close()
+				return schema, fmt.Errorf("%s: 读取 CHECK 约束失败: %w", a.brand(), err)
 			}
+			schema.Checks = append(schema.Checks, types.CheckMeta{
+				Name:       name,
+				Definition: clause,
+			})
+		}
+		if err := checkRows.Err(); err != nil {
+			checkRows.Close()
+			return schema, fmt.Errorf("%s: 遍历 CHECK 约束失败: %w", a.brand(), err)
 		}
 		checkRows.Close()
 	}
