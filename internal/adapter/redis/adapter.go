@@ -900,6 +900,14 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 }
 
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	// Match SQL pagination semantics for invalid/empty ranges before scanning Redis.
+	if offset < 0 {
+		return nil, fmt.Errorf("Redis: offset must not be negative: %d", offset)
+	}
+	if limit <= 0 {
+		return nil, nil
+	}
+
 	// Redis SCAN 不保证顺序且可能返回重复 key，offset 分页会漏行/重复。
 	// 一次性读取全部 key（Redis 是内存库，性能可接受），由调用方按 limit 截取。
 	pattern := redisPrefixScanPattern(tableName)
@@ -918,13 +926,13 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 		return nil, fmt.Errorf("Redis: 扫描数据失败: %w", err)
 	}
 
-	// 按 offset/limit 截取
-	end := offset + limit
-	if end > len(allKeys) {
-		end = len(allKeys)
-	}
+	// Clamp before addition so a very large limit cannot overflow int.
 	if offset >= len(allKeys) {
 		return nil, nil
+	}
+	end := len(allKeys)
+	if remaining := len(allKeys) - offset; limit < remaining {
+		end = offset + limit
 	}
 	keys := allKeys[offset:end]
 
