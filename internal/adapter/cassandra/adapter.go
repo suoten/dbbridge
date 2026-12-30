@@ -7,6 +7,7 @@ package cassandra
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -383,7 +384,9 @@ func (a *Adapter) copyTableRows(ctx context.Context, sourceName, destinationName
 	rowData := make(map[string]any)
 	for iter.MapScan(rowData) {
 		if err := ctx.Err(); err != nil {
-			_ = iter.Close()
+			if closeErr := iter.Close(); closeErr != nil {
+				return errors.Join(err, fmt.Errorf("关闭源表迭代器失败: %w", closeErr))
+			}
 			return err
 		}
 		values := make([]any, len(columns))
@@ -394,7 +397,9 @@ func (a *Adapter) copyTableRows(ctx context.Context, sourceName, destinationName
 		batchRows++
 		if batchRows >= maxCassandraBatchSize {
 			if err := flush(); err != nil {
-				_ = iter.Close()
+				if closeErr := iter.Close(); closeErr != nil {
+					return errors.Join(err, fmt.Errorf("关闭源表迭代器失败: %w", closeErr))
+				}
 				return err
 			}
 		}
