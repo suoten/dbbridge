@@ -439,7 +439,7 @@ func (a *Adapter) stageBackupEntries(ctx context.Context, backupName, targetName
 		entries = append(entries, redisBackupEntry{
 			backupKey: backupKey, targetKey: targetKey, stagingKey: stagingKey,
 			dumpHash: redisDumpSHA1(snapshot.dump), ttl: ttl,
-			expiresAt: expiresAt, expiresAtUnix: snapshot.expiresAtUnix,
+			expiresAtUnix: snapshot.expiresAtUnix,
 		})
 		// Do not retain snapshot.dump: Redis staging now owns this payload.
 		snapshot.dump = ""
