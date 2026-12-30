@@ -432,7 +432,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	if err != nil {
 		return "", cleanupBackup(fmt.Errorf("TDengine: count created backup %q failed: %w", backupName, err))
 	}
-	if err := validateTDengineStagedRestoreCounts(sourceRowsBefore, sourceRowsAfter, backupRows); err != nil {
+	if err := validateTDengineBackupCounts(sourceRowsBefore, sourceRowsAfter, backupRows); err != nil {
 		return "", cleanupBackup(fmt.Errorf("TDengine: backup %q verification failed: %w", backupName, err))
 	}
 	return backupName, nil
