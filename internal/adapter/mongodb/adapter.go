@@ -264,29 +264,50 @@ func copyCollectionIndexes(ctx context.Context, source, destination *mongo.Colle
 	defer cursor.Close(ctx)
 	models := make([]mongo.IndexModel, 0)
 	for cursor.Next(ctx) {
-		var index bson.M
+		// bson.D preserves compound-index key order. Decoding through bson.M
+		// would turn nested documents into maps and lose that guarantee.
+		var index bson.D
 		if err := cursor.Decode(&index); err != nil {
 			return err
 		}
-		name, _ := index["name"].(string)
+		nameValue, _ := mongoIndexDocumentValue(index, "name")
+		name, _ := nameValue.(string)
 		if name == "_id_" {
 			continue // 每个 MongoDB 集合都会自动创建 _id 索引。
 		}
-		keys, ok := index["key"].(bson.D)
+		keysValue, ok := mongoIndexDocumentValue(index, "key")
 		if !ok {
-			return fmt.Errorf("索引 %q 的 key 格式无法识别", name)
+			return fmt.Errorf("索引 %q 缺少 key 定义", name)
+		}
+		keys, ok := keysValue.(bson.D)
+		if !ok {
+			return fmt.Errorf("索引 %q 的 key 类型为 %T，无法保留复合键顺序", name, keysValue)
 		}
 		model := mongo.IndexModel{Keys: keys, Options: options.Index().SetName(name)}
-		if unique, ok := index["unique"].(bool); ok { model.Options.SetUnique(unique) }
-		if sparse, ok := index["sparse"].(bool); ok { model.Options.SetSparse(sparse) }
-		if hidden, ok := index["hidden"].(bool); ok { model.Options.Hidden = &hidden }
-		if expire, ok := index["expireAfterSeconds"].(int32); ok { model.Options.SetExpireAfterSeconds(expire) }
-		if partial, ok := index["partialFilterExpression"]; ok { model.Options.SetPartialFilterExpression(partial) }
-		if collationDoc, ok := index["collation"]; ok {
+		if unique, ok := mongoIndexDocumentValue(index, "unique"); ok {
+			if value, valid := unique.(bool); valid { model.Options.SetUnique(value) }
+		}
+		if sparse, ok := mongoIndexDocumentValue(index, "sparse"); ok {
+			if value, valid := sparse.(bool); valid { model.Options.SetSparse(value) }
+		}
+		if hidden, ok := mongoIndexDocumentValue(index, "hidden"); ok {
+			if value, valid := hidden.(bool); valid { model.Options.Hidden = &value }
+		}
+		if expire, ok := mongoIndexDocumentValue(index, "expireAfterSeconds"); ok {
+			if value, valid := expire.(int32); valid { model.Options.SetExpireAfterSeconds(value) }
+		}
+		if partial, ok := mongoIndexDocumentValue(index, "partialFilterExpression"); ok {
+			model.Options.SetPartialFilterExpression(partial)
+		}
+		if collationDoc, ok := mongoIndexDocumentValue(index, "collation"); ok {
 			raw, marshalErr := bson.Marshal(collationDoc)
-			if marshalErr != nil { return fmt.Errorf("编码索引 %q 的 collation 失败: %w", name, marshalErr) }
+			if marshalErr != nil {
+				return fmt.Errorf("编码索引 %q 的 collation 失败: %w", name, marshalErr)
+			}
 			var collation options.Collation
-			if unmarshalErr := bson.Unmarshal(raw, &collation); unmarshalErr != nil { return fmt.Errorf("解析索引 %q 的 collation 失败: %w", name, unmarshalErr) }
+			if unmarshalErr := bson.Unmarshal(raw, &collation); unmarshalErr != nil {
+				return fmt.Errorf("解析索引 %q 的 collation 失败: %w", name, unmarshalErr)
+			}
 			model.Options.SetCollation(&collation)
 		}
 		models = append(models, model)
@@ -301,6 +322,15 @@ func copyCollectionIndexes(ctx context.Context, source, destination *mongo.Colle
 	return err
 }
 
+// mongoIndexDocumentValue reads a field from an ordered BSON document.
+func mongoIndexDocumentValue(document bson.D, key string) (any, bool) {
+	for _, element := range document {
+		if element.Key == key {
+			return element.Value, true
+		}
+	}
+	return nil, false
+}
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	if err := a.db.Collection(backupName).Drop(ctx); err != nil {
 		return fmt.Errorf("MongoDB: 删除备份集合失败: %w", err)
