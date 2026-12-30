@@ -279,9 +279,16 @@ func copyCollectionIndexes(ctx context.Context, source, destination *mongo.Colle
 		model := mongo.IndexModel{Keys: keys, Options: options.Index().SetName(name)}
 		if unique, ok := index["unique"].(bool); ok { model.Options.SetUnique(unique) }
 		if sparse, ok := index["sparse"].(bool); ok { model.Options.SetSparse(sparse) }
-		if hidden, ok := index["hidden"].(bool); ok { model.Options.SetHidden(hidden) }
+		if hidden, ok := index["hidden"].(bool); ok { model.Options.Hidden = &hidden }
 		if expire, ok := index["expireAfterSeconds"].(int32); ok { model.Options.SetExpireAfterSeconds(expire) }
-		if partial, ok := index["partialFilterExpression"].(bson.M); ok { model.Options.SetPartialFilterExpression(partial) }
+		if partial, ok := index["partialFilterExpression"]; ok { model.Options.SetPartialFilterExpression(partial) }
+		if collationDoc, ok := index["collation"]; ok {
+			raw, marshalErr := bson.Marshal(collationDoc)
+			if marshalErr != nil { return fmt.Errorf("编码索引 %q 的 collation 失败: %w", name, marshalErr) }
+			var collation options.Collation
+			if unmarshalErr := bson.Unmarshal(raw, &collation); unmarshalErr != nil { return fmt.Errorf("解析索引 %q 的 collation 失败: %w", name, unmarshalErr) }
+			model.Options.SetCollation(&collation)
+		}
 		models = append(models, model)
 	}
 	if err := cursor.Err(); err != nil {
