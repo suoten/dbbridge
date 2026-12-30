@@ -68,7 +68,10 @@ export interface RestoreTableResult {
 export interface RestoreAllResult {
   successCount: number
   failedCount: number
+  cancelledCount: number
+  restoredItems?: string[]
   failedItems?: string[]
+  cancelledItems?: string[]
 }
 
 export interface MigrationRecord {
