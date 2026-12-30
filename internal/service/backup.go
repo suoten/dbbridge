@@ -109,6 +109,10 @@ func (s *BackupService) RestoreTable(ctx context.Context, config types.Connectio
 
 	originalName := ParseBackupName(backupName)
 	if err := adapter.RestoreFromBackup(ctx, backupName, originalName); err != nil {
+		var committedErr *types.RestoreCommittedError
+		if errors.As(err, &committedErr) {
+			return originalName, err
+		}
 		return "", err
 	}
 	return originalName, nil

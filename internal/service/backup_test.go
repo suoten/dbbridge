@@ -311,3 +311,26 @@ func TestRestoreAllTablesReportsCommittedCleanupAsSuccessWithWarning(t *testing.
 		t.Fatalf("restore calls = %d, want 1", got)
 	}
 }
+
+
+func TestRestoreTableReportsCommittedCleanupWithOriginalName(t *testing.T) {
+	const testType types.DatabaseType = "backup-single-committed-warning-test"
+	adapter := &committedCleanupRestoreAdapter{}
+	types.RegisterAdapter(testType, func() types.DatabaseAdapter { return adapter })
+
+	originalName, err := NewBackupService().RestoreTable(
+		context.Background(),
+		types.ConnectionConfig{Type: testType},
+		"_bak_users_20261229_101112",
+	)
+	var committedErr *types.RestoreCommittedError
+	if !errors.As(err, &committedErr) {
+		t.Fatalf("expected committed cleanup warning, got original=%q err=%v", originalName, err)
+	}
+	if originalName != "users" {
+		t.Fatalf("original name = %q, want users", originalName)
+	}
+	if got := adapter.calls.Load(); got != 1 {
+		t.Fatalf("restore calls = %d, want 1", got)
+	}
+}
