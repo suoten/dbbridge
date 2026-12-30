@@ -440,42 +440,14 @@ func assertSQLiteForeignKeysEnabled(t *testing.T, a *Adapter) {
 	}
 }
 
-func TestRestoreAllowsPreexistingInvalidView(t *testing.T) {
-	ctx := context.Background()
-	a := newTestAdapter(t)
-	for _, stmt := range []string{
-		"CREATE TABLE inventory (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)",
-		"INSERT INTO inventory(id, sku) VALUES (1, 'original-sku')",
-		"CREATE VIEW invalid_unrelated_view AS SELECT missing_column FROM inventory",
-	} {
-		if err := a.ExecContext(ctx, stmt); err != nil {
-			t.Fatalf("setup %q: %v", stmt, err)
-		}
-	}
-	backupName, err := a.BackupTable(ctx, "inventory")
-	if err != nil {
-		t.Fatalf("backup inventory: %v", err)
-	}
-	if err := a.ExecContext(ctx, "CREATE TABLE inventory (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)"); err != nil {
-		t.Fatalf("recreate target inventory: %v", err)
-	}
-	if err := a.ExecContext(ctx, "INSERT INTO inventory(id, sku) VALUES (2, 'replacement-sku')"); err != nil {
-		t.Fatalf("insert replacement inventory: %v", err)
-	}
-	if err := a.RestoreFromBackup(ctx, backupName, "inventory"); err != nil {
-		t.Fatalf("restore should not be blocked by a preexisting invalid view: %v", err)
-	}
-	var sku string
-	if err := a.db.QueryRowContext(ctx, "SELECT sku FROM inventory WHERE id=1").Scan(&sku); err != nil || sku != "original-sku" {
-		t.Fatalf("restored data mismatch: sku=%q err=%v", sku, err)
-	}
-}
-
 func TestValidateSQLiteViewsDetectsNewInvalidView(t *testing.T) {
 	ctx := context.Background()
 	a := newTestAdapter(t)
 	if err := a.ExecContext(ctx, "CREATE TABLE inventory (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)"); err != nil {
 		t.Fatal(err)
+	}
+	if err := a.ExecContext(ctx, "CREATE VIEW preexisting_invalid_view AS SELECT missing_column FROM inventory"); err != nil {
+		t.Fatalf("create preexisting invalid view fixture: %v", err)
 	}
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -486,8 +458,14 @@ func TestValidateSQLiteViewsDetectsNewInvalidView(t *testing.T) {
 	if err != nil {
 		t.Fatalf("capture baseline views: %v", err)
 	}
-	if _, err := tx.ExecContext(ctx, "CREATE VIEW newly_invalid_view AS SELECT missing_column FROM inventory"); err != nil {
-		t.Fatalf("create invalid view fixture: %v", err)
+	if _, ok := baseline["preexisting_invalid_view"]; !ok {
+		t.Fatal("expected preexisting invalid view in baseline")
+	}
+	if err := validateSQLiteViews(ctx, tx, baseline); err != nil {
+		t.Fatalf("preexisting invalid view should not be reported as newly invalid: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, "CREATE VIEW newly_invalid_view AS SELECT another_missing_column FROM inventory"); err != nil {
+		t.Fatalf("create new invalid view fixture: %v", err)
 	}
 	if err := validateSQLiteViews(ctx, tx, baseline); err == nil {
 		t.Fatal("expected newly invalid view to be detected")
