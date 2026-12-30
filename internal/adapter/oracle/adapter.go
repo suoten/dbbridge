@@ -6,6 +6,7 @@ package oracle
 
 import (
 	"context"
+	"errors"
 	"database/sql"
 	"fmt"
 	"regexp"
@@ -268,23 +269,31 @@ ORDER BY COLUMN_ID
 	WHERE c.OWNER = NVL(:1, USER) AND c.TABLE_NAME = UPPER(:2) AND c.CONSTRAINT_TYPE = 'P'
 	ORDER BY cc.POSITION
 `, schemaName, table)
-	if err == nil {
-		var pkCols []string
-		for pkRows.Next() {
-			var colName string
-			pkRows.Scan(&colName)
-			pkCols = append(pkCols, colName)
+	if err != nil {
+		return schema, fmt.Errorf("Oracle: 查询主键信息失败: %w", err)
+	}
+	var pkCols []string
+	for pkRows.Next() {
+		var colName string
+		if err := pkRows.Scan(&colName); err != nil {
+			return schema, errors.Join(fmt.Errorf("Oracle: 读取主键信息失败: %w", err), pkRows.Close())
 		}
-		pkRows.Close()
-		if len(pkCols) > 0 {
-			schema.Indexes = append(schema.Indexes, types.IndexMeta{
-				Name: "PRIMARY", Columns: pkCols, IsUnique: true, IsPrimary: true,
-			})
-			for i := range schema.Columns {
-				for _, pk := range pkCols {
-					if strings.EqualFold(schema.Columns[i].Name, pk) {
-						schema.Columns[i].IsPrimaryKey = true
-					}
+		pkCols = append(pkCols, colName)
+	}
+	if err := pkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("Oracle: 遍历主键信息失败: %w", err), pkRows.Close())
+	}
+	if err := pkRows.Close(); err != nil {
+		return schema, fmt.Errorf("Oracle: 关闭主键信息结果失败: %w", err)
+	}
+	if len(pkCols) > 0 {
+		schema.Indexes = append(schema.Indexes, types.IndexMeta{
+			Name: "PRIMARY", Columns: pkCols, IsUnique: true, IsPrimary: true,
+		})
+		for i := range schema.Columns {
+			for _, pk := range pkCols {
+				if strings.EqualFold(schema.Columns[i].Name, pk) {
+					schema.Columns[i].IsPrimaryKey = true
 				}
 			}
 		}
@@ -376,18 +385,27 @@ AND c.CONSTRAINT_TYPE = 'C'
 AND c.GENERATED = 'USER NAME'
 ORDER BY c.CONSTRAINT_NAME
 `, schemaName, table)
-	if err == nil {
-		for checkRows.Next() {
-			var name string
-			var def sql.NullString
-			if err := checkRows.Scan(&name, &def); err == nil && def.Valid {
-				schema.Checks = append(schema.Checks, types.CheckMeta{
-					Name:       name,
-					Definition: def.String,
-				})
-			}
+	if err != nil {
+		return schema, fmt.Errorf("Oracle: 查询 CHECK 约束失败: %w", err)
+	}
+	for checkRows.Next() {
+		var name string
+		var def sql.NullString
+		if err := checkRows.Scan(&name, &def); err != nil {
+			return schema, errors.Join(fmt.Errorf("Oracle: 读取 CHECK 约束失败: %w", err), checkRows.Close())
 		}
-		checkRows.Close()
+		if def.Valid {
+			schema.Checks = append(schema.Checks, types.CheckMeta{
+				Name:       name,
+				Definition: def.String,
+			})
+		}
+	}
+	if err := checkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("Oracle: 遍历 CHECK 约束失败: %w", err), checkRows.Close())
+	}
+	if err := checkRows.Close(); err != nil {
+		return schema, fmt.Errorf("Oracle: 关闭 CHECK 约束结果失败: %w", err)
 	}
 
 	return schema, nil
