@@ -51,20 +51,26 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		return fmt.Errorf("ScyllaDB: 连接失败: %w", err)
 	}
 
-	// 如果指定了 keyspace 但不存在，自动创建
 	if config.Database != "" {
 		var ksCount int
-		if err := session.Query("SELECT COUNT(*) FROM system_schema.keyspaces WHERE keyspace_name = ?", config.Database).Consistency(gocql.One).Scan(&ksCount); err == nil && ksCount == 0 {
-			// ScyllaDB 新版不支持 SimpleStrategy（tablet replication），用 NetworkTopologyStrategy
-			createKS := fmt.Sprintf("CREATE KEYSPACE IF NOT EXISTS %s WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 1}",
-				config.Database)
-			if err := session.Query(createKS).Exec(); err != nil {
-				// 回退到 SimpleStrategy（Cassandra 兼容模式）
-				createKS = fmt.Sprintf("CREATE KEYSPACE IF NOT EXISTS %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
-					config.Database)
-				if err := session.Query(createKS).Exec(); err != nil {
+		query := session.Query("SELECT COUNT(*) FROM system_schema.keyspaces WHERE keyspace_name = ?", config.Database).WithContext(ctx)
+		if err := query.Consistency(gocql.One).Scan(&ksCount); err != nil {
+			session.Close()
+			return fmt.Errorf("ScyllaDB: 检查 keyspace %q 失败: %w", config.Database, err)
+		}
+		if ksCount == 0 {
+			// ScyllaDB 新版优先使用 NetworkTopologyStrategy。
+			createKS := fmt.Sprintf("CREATE KEYSPACE IF NOT EXISTS %s WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 1}", quoteCQLIdentifier(config.Database))
+			if err := session.Query(createKS).WithContext(ctx).Exec(); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
 					session.Close()
-					return fmt.Errorf("ScyllaDB: 创建 keyspace %s 失败: %w", config.Database, err)
+					return fmt.Errorf("ScyllaDB: 创建 keyspace %q 已取消: %w", config.Database, ctxErr)
+				}
+				// 回退到 SimpleStrategy（Cassandra 兼容模式）。
+				createKS = fmt.Sprintf("CREATE KEYSPACE IF NOT EXISTS %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}", quoteCQLIdentifier(config.Database))
+				if fallbackErr := session.Query(createKS).WithContext(ctx).Exec(); fallbackErr != nil {
+					session.Close()
+					return fmt.Errorf("ScyllaDB: 创建 keyspace %q 失败: %w（NetworkTopologyStrategy 失败: %v）", config.Database, fallbackErr, err)
 				}
 			}
 		}
@@ -72,13 +78,18 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		cluster.Keyspace = config.Database
 		session, err = cluster.CreateSession()
 		if err != nil {
-			return fmt.Errorf("ScyllaDB: 连接 keyspace %s 失败: %w", config.Database, err)
+			return fmt.Errorf("ScyllaDB: 连接 keyspace %q 失败: %w", config.Database, err)
 		}
 	}
 
 	a.session = session
 	a.keyspace = config.Database
 	return nil
+}
+
+// quoteCQLIdentifier quotes a user-provided CQL identifier.
+func quoteCQLIdentifier(identifier string) string {
+	return "\"" + strings.ReplaceAll(identifier, "\"", "\"\"") + "\""
 }
 
 func (a *Adapter) Close() error {
