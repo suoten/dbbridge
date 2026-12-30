@@ -2,7 +2,6 @@ package history
 
 import (
 	"database/sql"
-	"fmt"
 	"strings"
 	"testing"
 )
