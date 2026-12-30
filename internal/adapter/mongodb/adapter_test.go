@@ -48,3 +48,24 @@ func TestMongoIndexDocumentValueMissingField(t *testing.T) {
 		t.Fatalf("unexpected key value %v", value)
 	}
 }
+
+func TestAppendMongoSchemaFieldPreservesFirstSeenOrder(t *testing.T) {
+	fieldTypes := make(map[string]string)
+	fieldOrder := make([]string, 0)
+
+	appendMongoSchemaField(fieldTypes, &fieldOrder, "created_at", "2026-12-30")
+	appendMongoSchemaField(fieldTypes, &fieldOrder, "_id", "ignored")
+	appendMongoSchemaField(fieldTypes, &fieldOrder, "tenant_id", int32(7))
+	appendMongoSchemaField(fieldTypes, &fieldOrder, "created_at", "later value")
+
+	wantOrder := []string{"created_at", "_id", "tenant_id"}
+	if !reflect.DeepEqual(fieldOrder, wantOrder) {
+		t.Fatalf("field order = %#v, want %#v", fieldOrder, wantOrder)
+	}
+	if got := fieldTypes["_id"]; got != "OBJECTID" {
+		t.Fatalf("_id type = %q, want OBJECTID", got)
+	}
+	if got := fieldTypes["created_at"]; got != bsonTypeToSQL("2026-12-30") {
+		t.Fatalf("created_at type changed on duplicate: got %q", got)
+	}
+}
