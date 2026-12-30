@@ -423,7 +423,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 	writeAPI := a.client.WriteAPIBlocking(a.org, a.bucket)
 	for rowIndex, row := range rows {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("InfluxDB: 写入在第 %d/%d 行前取消: %w", rowIndex+1, len(rows), err)
+			return fmt.Errorf("InfluxDB: 写入在第 %d/%d 行前取消，已确认写入 %d 行: %w", rowIndex+1, len(rows), rowIndex, err)
 		}
 		tags := map[string]string{}
 		fields := map[string]any{}
@@ -436,7 +436,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 			if col == "time" {
 				ts, err = influxTimestamp(val)
 				if err != nil {
-					return fmt.Errorf("InfluxDB: 第 %d 行 time 字段无效: %w", rowIndex+1, err)
+					return fmt.Errorf("InfluxDB: 第 %d/%d 行 time 字段无效，此前已确认写入 %d 行: %w", rowIndex+1, len(rows), rowIndex, err)
 				}
 			} else if tagCols[col] || isTagColumn(col) {
 				if val != nil {
@@ -450,11 +450,11 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 			ts = time.Now()
 		}
 		if len(fields) == 0 {
-			return fmt.Errorf("InfluxDB: 第 %d 行没有可写入的 field", rowIndex+1)
+			return fmt.Errorf("InfluxDB: 第 %d/%d 行没有可写入的 field，此前已确认写入 %d 行", rowIndex+1, len(rows), rowIndex)
 		}
 		p := write.NewPoint(tableName, tags, fields, ts)
 		if err := writeAPI.WritePoint(ctx, p); err != nil {
-			return fmt.Errorf("InfluxDB: 写入第 %d/%d 行失败: %w", rowIndex+1, len(rows), err)
+			return fmt.Errorf("InfluxDB: 写入第 %d/%d 行失败，此前已确认写入 %d 行；当前行是否已落库无法仅凭请求错误确定: %w", rowIndex+1, len(rows), rowIndex, err)
 		}
 	}
 	return nil
