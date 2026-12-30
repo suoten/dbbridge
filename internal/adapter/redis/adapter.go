@@ -680,19 +680,43 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 	return nil
 }
 
+const redisBackupDeleteBatchSize = 500
+
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	if !isValidRedisBackupName(backupName) {
 		return fmt.Errorf("Redis: refusing to drop non-backup prefix %q", backupName)
 	}
-	keys, err := a.scanKeys(ctx, backupName+":*")
-	if err != nil {
-		return err
-	}
-	if len(keys) == 0 {
+
+	// Keep memory and individual Redis requests bounded even when a backup
+	// contains millions of keys. SCAN may return duplicates; deleting a key
+	// more than once is harmless and avoids an unbounded de-duplication map.
+	iter := a.client.Scan(ctx, 0, backupName+":*", 1000).Iterator()
+	batch := make([]string, 0, redisBackupDeleteBatchSize)
+	deleted := 0
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := a.client.Del(ctx, batch...).Err(); err != nil {
+			return fmt.Errorf("Redis: delete backup %q failed after %d keys were submitted: %w", backupName, deleted, err)
+		}
+		deleted += len(batch)
+		batch = batch[:0]
 		return nil
 	}
-	if err := a.client.Del(ctx, keys...).Err(); err != nil {
-		return fmt.Errorf("Redis: delete backup %q failed: %w", backupName, err)
+	for iter.Next(ctx) {
+		batch = append(batch, iter.Val())
+		if len(batch) == cap(batch) {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return fmt.Errorf("Redis: scan backup %q for deletion failed after %d keys were deleted: %w", backupName, deleted, err)
+	}
+	if err := flush(); err != nil {
+		return err
 	}
 	return nil
 }

@@ -496,3 +496,45 @@ func TestRedisRestorePromotionAllowsUnchangedExpiringKeys(t *testing.T) {
 		t.Fatalf("promoted target TTL = %s, err=%v; want (0, 30s]", ttl, err)
 	}
 }
+
+func TestRedisDropBackupDeletesLargeBackupInBatches(t *testing.T) {
+	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.FlushDB(context.Background())
+
+	const backupName = "_bak_orders_20261230_021112_123456789"
+	pipe := client.Pipeline()
+	for i := 0; i < redisBackupDeleteBatchSize*2+37; i++ {
+		pipe.Set(ctx, fmt.Sprintf("%s:item:%d", backupName, i), "payload", 0)
+	}
+	pipe.Set(ctx, "orders:item:1", "live", 0)
+	pipe.Set(ctx, "other:item:1", "unrelated", 0)
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatalf("populate backup keys: %v", err)
+	}
+
+	adapter := &Adapter{client: client}
+	if err := adapter.DropBackup(ctx, backupName); err != nil {
+		t.Fatalf("drop large backup: %v", err)
+	}
+	if count, err := client.Exists(ctx, backupName+":item:0", backupName+":item:1036").Result(); err != nil || count != 0 {
+		t.Fatalf("backup keys remain after deletion: exists=%d err=%v", count, err)
+	}
+	for _, key := range []string{"orders:item:1", "other:item:1"} {
+		if exists, err := client.Exists(ctx, key).Result(); err != nil || exists != 1 {
+			t.Fatalf("unrelated key %q was removed: exists=%d err=%v", key, exists, err)
+		}
+	}
+}
