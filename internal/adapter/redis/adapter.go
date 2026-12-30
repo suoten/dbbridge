@@ -8,6 +8,7 @@ package redis
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -272,7 +273,7 @@ local function snapshotMatches(key, expectedDump, expectedExpiration)
   if expectedExpiration == -2 then
     return actual == false
   end
-  if actual == false or actual ~= expectedDump then
+  if actual == false or redis.sha1hex(actual) ~= expectedDump then
     return false
   end
   local ttl = redis.call("PTTL", key)
@@ -352,6 +353,7 @@ return pairCount
 
 type redisBackupEntry struct {
 	backupKey     string
+	dumpHash      string
 	targetKey     string
 	stagingKey    string
 	dump          string
@@ -390,6 +392,11 @@ func uniqueSortedRedisKeys(keys []string) []string {
 	return unique
 }
 
+func redisDumpSHA1(dump string) string {
+	sum := sha1.Sum([]byte(dump))
+	return hex.EncodeToString(sum[:])
+}
+
 func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName string) ([]redisBackupEntry, error) {
 	keys, err := a.scanKeys(ctx, backupName+":*")
 	if err != nil {
@@ -422,6 +429,7 @@ func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName 
 			backupKey:     backupKey,
 			targetKey:     targetName + ":" + suffix,
 			dump:          dump,
+			dumpHash:      redisDumpSHA1(dump),
 			ttl:           ttl,
 			expiresAt:     expiresAt,
 			expiresAtUnix: snapshot.expiresAtUnix,
@@ -695,6 +703,9 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 		// Track only keys this attempt successfully created. If RESTORE failed
 		// because a staging name already existed, cleanup must not delete it.
 		stagingKeys = append(stagingKeys, entries[i].stagingKey)
+		// The staged Redis key now owns the payload; retain only its digest
+		// for the final optimistic concurrency check.
+		entries[i].dump = ""
 	}
 
 	// Snapshot the current target keys. Lua rechecks these exact payloads before
@@ -718,6 +729,7 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 		if snapshot.expiresAtUnix == -2 {
 			continue // The key expired between SCAN and its atomic snapshot.
 		}
+		snapshot.dump = redisDumpSHA1(snapshot.dump)
 		targetSnapshots[key] = snapshot
 	}
 	wanted := make(map[string]struct{}, len(entries))
@@ -757,7 +769,7 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 	for _, entry := range entries {
 		// readBackupEntries captured DUMP and absolute expiration atomically.
 		// Lua rejects a backup changed or had its TTL altered after snapshot.
-		args = append(args, entry.dump, entry.expiresAtUnix)
+		args = append(args, entry.dumpHash, entry.expiresAtUnix)
 	}
 	keys = append(keys, stale...)
 	keys = append(keys, backupKeys...)
