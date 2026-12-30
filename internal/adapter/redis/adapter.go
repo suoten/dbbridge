@@ -445,6 +445,7 @@ func (a *Adapter) stageBackupEntries(ctx context.Context, backupName, targetName
 	}
 	return entries, stagingKeys, nil
 }
+
 // formatRedisBackupTimestamp uses an explicit nanosecond field. Go's time
 // layout syntax does not recognize fractional seconds after an underscore.
 func formatRedisBackupTimestamp(now time.Time) string {
