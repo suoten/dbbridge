@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"dbbridge/pkg/types"
+	types "dbbridge/pkg"
 )
 
 func TestPGBackupIdentifierByteLimit(t *testing.T) {
