@@ -970,6 +970,9 @@ func escapeIdent(name string) string {
 // OFFSET/行号路径时已有漏行/重复行风险告警。
 // 返回的每行包含 _physrowid 列存储行号，编排器用它推进游标并在写入前移除。
 func (a *Base) ReadDataByPhysicalRowID(ctx context.Context, tableName string, lastRowID any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
