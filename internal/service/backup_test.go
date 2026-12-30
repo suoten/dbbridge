@@ -222,7 +222,7 @@ type blockingRestoreAdapter struct {
 }
 
 func (a *blockingRestoreAdapter) Connect(context.Context, types.ConnectionConfig) error { return nil }
-func (a *blockingRestoreAdapter) Close() error { return nil }
+func (a *blockingRestoreAdapter) Close() error                                          { return nil }
 func (a *blockingRestoreAdapter) RestoreFromBackup(ctx context.Context, _, _ string) error {
 	a.calls.Add(1)
 	select {
