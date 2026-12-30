@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 	"testing"
 
 	"dbbridge/internal/adapter/sqlite"
@@ -213,7 +214,6 @@ func TestSQLiteBackupVisibleInTableList(t *testing.T) {
 		t.Errorf("备份表 %s 未出现在 GetTables 结果中（备份管理页将看不到它）", backupName)
 	}
 }
-
 
 type blockingRestoreAdapter struct {
 	types.DatabaseAdapter

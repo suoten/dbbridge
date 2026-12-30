@@ -148,7 +148,9 @@ func (s *BackupService) RestoreAllTables(ctx context.Context, config types.Conne
 	adapter, err := newAdapter(config)
 	if err != nil {
 		result.FailedCount = len(backupNames)
-		result.FailedItems = backupNames
+		for _, name := range backupNames {
+			result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: %v", name, err))
+		}
 		return result
 	}
 	defer adapter.Close()
