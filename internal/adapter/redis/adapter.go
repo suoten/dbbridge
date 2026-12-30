@@ -544,7 +544,6 @@ func (a *Adapter) backupTableAt(ctx context.Context, tableName string, now time.
 	return backupName, nil
 }
 
-
 const redisBackupSnapshotVerifyScript = `
 local sourceDump = redis.call("DUMP", KEYS[1])
 local backupDump = redis.call("DUMP", KEYS[2])
