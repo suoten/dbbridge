@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -822,6 +823,12 @@ func (a *Adapter) resolveActualTableName(ctx context.Context, tableName string) 
 
 // ReadData 按偏移量分页读取数据
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
+		return nil, fmt.Errorf("sqlite: 分页参数无效: %w", err)
+	}
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: 获取表结构失败: %w", err)
@@ -834,6 +841,9 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 
 // ReadDataKeyset 基于单列主键的游标分页读取
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: 获取表结构失败: %w", err)
@@ -1067,6 +1077,9 @@ func escapeIdent(s string) string {
 // SQLite 的 rowid 是内置的物理行标识符（整数自增），即使无主键也可用。
 // 返回的每行包含 _physrowid 列存储 rowid，编排器用它推进游标并在写入前移除。
 func (a *Adapter) ReadDataByPhysicalRowID(ctx context.Context, tableName string, lastRowID any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: 获取表结构失败: %w", err)
