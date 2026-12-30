@@ -564,13 +564,18 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBackupAudit(w http.ResponseWriter, r *http.Request) {
-	if !requireMethod(w, r, http.MethodGet) { return }
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
 	if s.store == nil {
 		writeJSON(w, http.StatusOK, []history.BackupAuditRecord{})
 		return
 	}
 	records, err := s.store.GetBackupAudit(100)
-	if err != nil { writeError(w, http.StatusInternalServerError, err.Error()); return }
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, records)
 }
 
@@ -647,15 +652,21 @@ func (s *Server) progressSnapshot(sinceSeq int64) (running bool, hasInfo bool, i
 }
 
 func (s *Server) saveBackupAudit(config types.ConnectionConfig, action, backupName, status, details string) {
-	if s.store == nil { return }
+	if s.store == nil {
+		return
+	}
 	host := config.Host
-	if config.Type == "sqlite" || config.Type == "access" { host = "(file)" }
+	if config.Type == "sqlite" || config.Type == "access" {
+		host = "(file)"
+	}
 	record := history.BackupAuditRecord{
 		Action: action, DatabaseType: string(config.Type), Host: host, Database: config.Database,
 		BackupName: backupName, Status: status, Details: details,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 	}
-	if err := s.store.SaveBackupAudit(record); err != nil { log.Printf("保存备份操作审计失败: %v", err) }
+	if err := s.store.SaveBackupAudit(record); err != nil {
+		log.Printf("保存备份操作审计失败: %v", err)
+	}
 }
 
 func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
@@ -697,11 +708,19 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	if len(req.BackupNames) > 0 {
 		result := s.backup.RestoreAllTables(ctx, req.Config, req.BackupNames)
 		status := "success"
-		if result.FailedCount > 0 || result.CancelledCount > 0 { status = "partial" }
-		if result.SuccessCount == 0 && result.FailedCount > 0 { status = "failed" }
+		if result.FailedCount > 0 || result.CancelledCount > 0 {
+			status = "partial"
+		}
+		if result.SuccessCount == 0 && result.FailedCount > 0 {
+			status = "failed"
+		}
 		details := fmt.Sprintf("成功 %d，失败 %d，取消 %d", result.SuccessCount, result.FailedCount, result.CancelledCount)
-		if len(result.Warnings) > 0 { details += "；警告: " + strings.Join(result.Warnings, "；") }
-		if len(result.FailedItems) > 0 { details += "；失败明细: " + strings.Join(result.FailedItems, "；") }
+		if len(result.Warnings) > 0 {
+			details += "；警告: " + strings.Join(result.Warnings, "；")
+		}
+		if len(result.FailedItems) > 0 {
+			details += "；失败明细: " + strings.Join(result.FailedItems, "；")
+		}
 		s.saveBackupAudit(req.Config, "restore_batch", strings.Join(req.BackupNames, ", "), status, details)
 		writeJSON(w, http.StatusOK, result)
 		return
