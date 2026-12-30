@@ -446,7 +446,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 			// return to database/sql's pool. ErrBadConn makes Raw discard it.
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 			if committed {
-				retErr = fmt.Errorf("sqlite: 恢复事务已提交，但重新启用外键检查失败，连接已从连接池淘汰: %w", restoreErr)
+				retErr = &types.RestoreCommittedError{Err: fmt.Errorf("sqlite: 恢复事务已提交，但重新启用外键检查失败，连接已从连接池淘汰: %w", restoreErr)}
 			} else if retErr == nil {
 				retErr = fmt.Errorf("sqlite: 恢复后重新启用外键检查失败，连接已从连接池淘汰: %w", restoreErr)
 			} else {
@@ -454,10 +454,14 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 			}
 		}
 		if closeErr := conn.Close(); closeErr != nil {
-			if retErr == nil {
-				retErr = fmt.Errorf("sqlite: 释放恢复专用连接失败: %w", closeErr)
+			cleanupErr := fmt.Errorf("sqlite: 释放恢复专用连接失败: %w", closeErr)
+			if retErr != nil {
+				cleanupErr = fmt.Errorf("%w；%v", retErr, cleanupErr)
+			}
+			if committed {
+				retErr = &types.RestoreCommittedError{Err: cleanupErr}
 			} else {
-				retErr = fmt.Errorf("%w；释放恢复专用连接失败: %v", retErr, closeErr)
+				retErr = cleanupErr
 			}
 		}
 	}()

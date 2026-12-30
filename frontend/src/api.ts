@@ -63,6 +63,7 @@ export interface RestoreTableResult {
   backupName?: string
   original?: string
   error?: string
+  warning?: string
 }
 
 export interface RestoreAllResult {
@@ -72,6 +73,7 @@ export interface RestoreAllResult {
   restoredItems?: string[]
   failedItems?: string[]
   cancelledItems?: string[]
+  warnings?: string[]
 }
 
 export interface MigrationRecord {

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -121,6 +122,7 @@ type RestoreResult struct {
 	RestoredItems  []string `json:"restoredItems,omitempty"`
 	FailedItems    []string `json:"failedItems,omitempty"`
 	CancelledItems []string `json:"cancelledItems,omitempty"`
+	Warnings       []string `json:"warnings,omitempty"`
 }
 
 // RestoreAllTables 批量从备份恢复多张表
@@ -180,6 +182,14 @@ func (s *BackupService) RestoreAllTables(ctx context.Context, config types.Conne
 
 		originalName := ParseBackupName(backupName)
 		if err := adapter.RestoreFromBackup(ctx, backupName, originalName); err != nil {
+			var committedErr *types.RestoreCommittedError
+			if errors.As(err, &committedErr) {
+				// 数据已提交，必须计入成功并单独展示清理警告，不能误报为恢复失败。
+				result.SuccessCount++
+				result.RestoredItems = append(result.RestoredItems, originalName)
+				result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", backupName, err))
+				continue
+			}
 			result.FailedCount++
 			// 当前项目已经进入适配器执行，错误结果不能伪装成“未执行”；
 			// 仅将后续尚未启动的项目标记为取消。

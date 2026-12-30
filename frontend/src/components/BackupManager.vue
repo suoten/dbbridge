@@ -77,10 +77,9 @@ async function restoreOne(backup: BackupItem) {
     }
     const result = await api.RestoreTable(req)
     if (result.success) {
-      message.value = {
-        type: 'success',
-        text: `已回滚: ${backup.originalName}（从 ${backup.backupName} 恢复）`,
-      }
+      message.value = result.warning
+        ? { type: 'info', text: `数据已恢复: ${backup.originalName}。但后续清理出现警告: ${result.warning}` }
+        : { type: 'success', text: `已回滚: ${backup.originalName}（从 ${backup.backupName} 恢复）` }
       emit('restored', backup.originalName)
       await loadBackups(true)
     } else {
@@ -105,18 +104,16 @@ async function restoreSelected() {
     const result = await api.RestoreAllTables(req)
     const total = selectedBackups.value.length
     const cancelledCount = result.cancelledCount ?? 0
-    if (result.failedCount === 0 && cancelledCount === 0) {
-      message.value = {
-        type: 'success',
-        text: `全部回滚成功: ${result.successCount} 张表已恢复`,
-      }
+    const details = [
+      result.failedItems?.length ? `失败: ${result.failedItems.join(', ')}` : '',
+      result.cancelledItems?.length ? `已取消: ${result.cancelledItems.join(', ')}` : '',
+      result.warnings?.length ? `已恢复但清理警告: ${result.warnings.join(', ')}` : '',
+    ].filter(Boolean).join('；')
+    if (result.failedCount === 0 && cancelledCount === 0 && !result.warnings?.length) {
+      message.value = { type: 'success', text: `全部回滚成功: ${result.successCount} 张表已恢复` }
     } else {
-      const details = [
-        result.failedItems?.length ? `失败: ${result.failedItems.join(', ')}` : '',
-        result.cancelledItems?.length ? `已取消: ${result.cancelledItems.join(', ')}` : '',
-      ].filter(Boolean).join('；')
       message.value = {
-        type: 'error',
+        type: result.failedCount === 0 && cancelledCount === 0 ? 'info' : 'error',
         text: `回滚完成 ${result.successCount}/${total} 张，失败 ${result.failedCount} 张，取消 ${cancelledCount} 张。 ${details}`,
       }
     }

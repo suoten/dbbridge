@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -407,6 +408,7 @@ type RestoreTableResult struct {
 	BackupName string `json:"backupName"`
 	Original   string `json:"original,omitempty"`
 	Error      string `json:"error,omitempty"`
+	Warning    string `json:"warning,omitempty"`
 }
 
 // RestoreRequest 回滚/删除备份请求（前端统一传单个对象）
@@ -423,6 +425,10 @@ func (a *App) RestoreTable(req RestoreRequest) RestoreTableResult {
 	defer cancel()
 	originalName, err := a.backupService.RestoreTable(ctx, toConfig(req.Connection), req.BackupName)
 	if err != nil {
+		var committedErr *types.RestoreCommittedError
+		if errors.As(err, &committedErr) {
+			return RestoreTableResult{Success: true, BackupName: req.BackupName, Original: originalName, Warning: err.Error()}
+		}
 		return RestoreTableResult{Success: false, BackupName: req.BackupName, Error: err.Error()}
 	}
 	return RestoreTableResult{Success: true, BackupName: req.BackupName, Original: originalName}
@@ -430,9 +436,13 @@ func (a *App) RestoreTable(req RestoreRequest) RestoreTableResult {
 
 // RestoreAllResult 批量回滚结果
 type RestoreAllResult struct {
-	SuccessCount int      `json:"successCount"`
-	FailedCount  int      `json:"failedCount"`
-	FailedItems  []string `json:"failedItems,omitempty"`
+	SuccessCount   int      `json:"successCount"`
+	FailedCount    int      `json:"failedCount"`
+	CancelledCount int      `json:"cancelledCount"`
+	RestoredItems  []string `json:"restoredItems,omitempty"`
+	FailedItems    []string `json:"failedItems,omitempty"`
+	CancelledItems []string `json:"cancelledItems,omitempty"`
+	Warnings       []string `json:"warnings,omitempty"`
 }
 
 // RestoreAllTables 批量从备份恢复多张表
@@ -441,9 +451,9 @@ func (a *App) RestoreAllTables(req RestoreRequest) RestoreAllResult {
 	defer cancel()
 	r := a.backupService.RestoreAllTables(ctx, toConfig(req.Connection), req.BackupNames)
 	return RestoreAllResult{
-		SuccessCount: r.SuccessCount,
-		FailedCount:  r.FailedCount,
-		FailedItems:  r.FailedItems,
+		SuccessCount: r.SuccessCount, FailedCount: r.FailedCount,
+		CancelledCount: r.CancelledCount, RestoredItems: r.RestoredItems,
+		FailedItems: r.FailedItems, CancelledItems: r.CancelledItems, Warnings: r.Warnings,
 	}
 }
 

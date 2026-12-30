@@ -377,3 +377,25 @@ type SimpleResult struct {
 	OK    bool   `json:"ok,omitempty"`
 	Error string `json:"error,omitempty"`
 }
+
+
+// RestoreCommittedError indicates that a restore transaction committed, but a
+// post-commit cleanup step failed. Callers must report the data as restored
+// while surfacing the cleanup problem as a warning.
+type RestoreCommittedError struct {
+	Err error
+}
+
+func (e *RestoreCommittedError) Error() string {
+	if e == nil || e.Err == nil {
+		return "restore committed, but post-commit cleanup failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *RestoreCommittedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
