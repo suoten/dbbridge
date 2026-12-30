@@ -343,7 +343,7 @@ func TestRestorePreservesGeneratedColumnsIndexesAndTriggers(t *testing.T) {
 	}
 }
 
-func TestRestoreQuickCheckHandlesQuotedTableNames(t *testing.T) {
+func TestRestoreIntegrityCheckHandlesQuotedTableNames(t *testing.T) {
 	ctx := context.Background()
 	a := newTestAdapter(t)
 	const tableName = "inventory \"quoted\""

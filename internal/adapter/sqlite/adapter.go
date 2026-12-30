@@ -485,9 +485,9 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return rollback(fmt.Errorf("sqlite: 恢复备份失败 (%s→%s): %w", backupName, originalName, err))
 	}
 
-	// quick_check(table) 检查恢复表及其索引的底层结构；在事务提交前
+	// integrity_check(table) 检查恢复表及其索引的底层结构；在事务提交前
 	// 执行，避免结构损坏的备份被当作成功恢复。
-	quickRows, err := tx.QueryContext(ctx, fmt.Sprintf("PRAGMA quick_check(%s)", escapeIdent(originalName)))
+	quickRows, err := tx.QueryContext(ctx, fmt.Sprintf("PRAGMA integrity_check(%s)", escapeIdent(originalName)))
 	if err != nil {
 		return rollback(fmt.Errorf("sqlite: 检查恢复表结构完整性失败: %w", err))
 	}
