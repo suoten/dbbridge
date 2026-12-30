@@ -103,12 +103,12 @@ func TestBSONDecimal128SchemaType(t *testing.T) {
 }
 
 func TestNormalizeBSONDecimal128PreservesPrecision(t *testing.T) {
-	value, err := primitive.ParseDecimal128("12345678901234567890.1234567890123456")
+	value, err := primitive.ParseDecimal128("12345678901234567890.12345678901234")
 	if err != nil {
 		t.Fatalf("parse Decimal128: %v", err)
 	}
 	got := normalizeBSONValue(value)
-	want := "12345678901234567890.1234567890123456"
+	want := "12345678901234567890.12345678901234"
 	if got != want {
 		t.Fatalf("normalized Decimal128 = %#v, want %q", got, want)
 	}
