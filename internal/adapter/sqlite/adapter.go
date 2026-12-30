@@ -3,8 +3,8 @@ package sqlite
 
 import (
 	"context"
-	"errors"
 	"database/sql"
+	"errors"
 	"database/sql/driver"
 	"fmt"
 	"regexp"
