@@ -601,8 +601,14 @@ func sqliteInvalidViews(ctx context.Context, tx *sql.Tx) (map[string]string, err
 	}
 	invalid := make(map[string]string)
 	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("视图验证上下文已结束: %w", err)
+		}
 		viewRows, err := tx.QueryContext(ctx, fmt.Sprintf("SELECT * FROM %s LIMIT 0", escapeIdent(name)))
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("验证视图 %q 时上下文已结束: %w", name, ctxErr)
+			}
 			invalid[name] = err.Error()
 			continue
 		}

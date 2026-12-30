@@ -363,20 +363,31 @@ type redisBackupEntry struct {
 func (a *Adapter) scanKeys(ctx context.Context, pattern string) ([]string, error) {
 	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
 	var keys []string
-	seen := make(map[string]struct{})
 	for iter.Next(ctx) {
-		key := iter.Val()
-		// Redis SCAN is allowed to return duplicates while the keyspace changes.
-		if _, exists := seen[key]; exists {
-			continue
-		}
-		seen[key] = struct{}{}
-		keys = append(keys, key)
+		keys = append(keys, iter.Val())
 	}
 	if err := iter.Err(); err != nil {
 		return nil, fmt.Errorf("Redis: scan %q failed: %w", pattern, err)
 	}
-	return keys, nil
+	return uniqueSortedRedisKeys(keys), nil
+}
+
+// uniqueSortedRedisKeys removes duplicates that Redis SCAN may return while
+// rehashing. Sorting and compacting the slice avoids a second O(n) hash map,
+// which matters when a prefix contains millions of keys.
+func uniqueSortedRedisKeys(keys []string) []string {
+	if len(keys) < 2 {
+		return keys
+	}
+	sort.Strings(keys)
+	unique := keys[:1]
+	for _, key := range keys[1:] {
+		if key == unique[len(unique)-1] {
+			continue
+		}
+		unique = append(unique, key)
+	}
+	return unique
 }
 
 func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName string) ([]redisBackupEntry, error) {

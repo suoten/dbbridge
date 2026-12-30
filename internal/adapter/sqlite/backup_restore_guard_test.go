@@ -471,3 +471,17 @@ func TestValidateSQLiteViewsDetectsNewInvalidView(t *testing.T) {
 		t.Fatal("expected newly invalid view to be detected")
 	}
 }
+
+func TestSQLiteInvalidViewsReturnsContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	a := newTestAdapter(t)
+	tx, err := a.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := sqliteInvalidViews(ctx, tx); err == nil {
+		t.Fatal("sqliteInvalidViews should return context cancellation instead of treating it as an invalid view")
+	}
+}

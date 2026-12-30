@@ -612,3 +612,17 @@ func mustRedisDump(t *testing.T, ctx context.Context, client *redis.Client, key 
 	}
 	return dump
 }
+
+func TestUniqueSortedRedisKeys(t *testing.T) {
+	keys := []string{"table:c", "table:a", "table:b", "table:a", "table:c", "table:d"}
+	got := uniqueSortedRedisKeys(keys)
+	want := []string{"table:a", "table:b", "table:c", "table:d"}
+	if len(got) != len(want) {
+		t.Fatalf("uniqueSortedRedisKeys() returned %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("uniqueSortedRedisKeys() returned %v, want %v", got, want)
+		}
+	}
+}
