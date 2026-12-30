@@ -2,6 +2,7 @@
 package sqlite
 
 import (
+	"errors"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -948,15 +949,22 @@ func (a *Adapter) MapType(col types.ColumnMeta) string {
 // scanRows 执行查询并按列名映射为 Row
 // 二进制安全：通过 ColumnTypes 识别 BLOB 列，保留 []byte 不转 string，
 // 防止 BLOB 数据被损坏（NULL 字节、非 UTF-8 字节丢失）。
-func (a *Adapter) scanRows(ctx context.Context, query string, args []any, cols []string) ([]types.Row, error) {
+func (a *Adapter) scanRows(ctx context.Context, query string, args []any, cols []string) (result []types.Row, resultErr error) {
 	rows, err := a.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: 查询数据失败: %w", err)
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("sqlite: 关闭数据查询结果失败: %w", closeErr))
+		}
+	}()
 
 	// 检测二进制列（BLOB），保留 []byte 不转 string
-	colTypes, _ := rows.ColumnTypes()
+	colTypes, err := rows.ColumnTypes()
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: 读取查询列类型失败: %w", err)
+	}
 	isBinary := make([]bool, len(cols))
 	for i, ct := range colTypes {
 		if i >= len(cols) {
@@ -969,7 +977,6 @@ func (a *Adapter) scanRows(ctx context.Context, query string, args []any, cols [
 		}
 	}
 
-	var result []types.Row
 	for rows.Next() {
 		values := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
@@ -1009,7 +1016,7 @@ func schemaColumnNames(schema types.TableSchema) []string {
 }
 
 // GetTriggers 获取 SQLite 触发器定义
-func (a *Adapter) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) {
+func (a *Adapter) GetTriggers(ctx context.Context) (triggers []types.TriggerMeta, resultErr error) {
 	rows, err := a.db.QueryContext(ctx, `
 		SELECT name, sql FROM sqlite_master
 		WHERE type='trigger' AND name NOT LIKE 'sqlite_%'
@@ -1018,9 +1025,12 @@ func (a *Adapter) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) 
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: 查询触发器失败: %w", err)
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("sqlite: 关闭触发器查询结果失败: %w", closeErr))
+		}
+	}()
 
-	var triggers []types.TriggerMeta
 	for rows.Next() {
 		var name, sqlText sql.NullString
 		if err := rows.Scan(&name, &sqlText); err != nil {
