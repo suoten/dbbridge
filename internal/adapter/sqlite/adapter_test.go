@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"strings"
@@ -308,3 +309,41 @@ func TestRestoreFromBackupRollsBackWhenBackupIsMissing(t *testing.T) {
 	}
 }
 
+func TestReadDataPreservesBlobAndGetTriggers(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+
+	if err := a.ExecContext(ctx, `CREATE TABLE binary_data (id INTEGER PRIMARY KEY, payload BLOB NOT NULL)`); err != nil {
+		t.Fatalf("创建 BLOB 测试表失败: %v", err)
+	}
+	want := []byte{0x00, 0xff, 0x80, 0x41}
+	if _, err := a.db.ExecContext(ctx, "INSERT INTO binary_data (id, payload) VALUES (?, ?)", 1, want); err != nil {
+		t.Fatalf("写入 BLOB 测试数据失败: %v", err)
+	}
+	if err := a.ExecContext(ctx, `CREATE TRIGGER binary_data_noop AFTER INSERT ON binary_data BEGIN SELECT 1; END`); err != nil {
+		t.Fatalf("创建测试触发器失败: %v", err)
+	}
+
+	rows, err := a.ReadData(ctx, "binary_data", 0, 10)
+	if err != nil {
+		t.Fatalf("读取 BLOB 数据失败: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("读取到 %d 行，期望 1 行", len(rows))
+	}
+	got, ok := rows[0]["payload"].([]byte)
+	if !ok {
+		t.Fatalf("BLOB 列类型为 %T，期望 []byte", rows[0]["payload"])
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("BLOB 数据不一致: got %v, want %v", got, want)
+	}
+
+	triggers, err := a.GetTriggers(ctx)
+	if err != nil {
+		t.Fatalf("读取触发器失败: %v", err)
+	}
+	if len(triggers) != 1 || triggers[0].Name != "binary_data_noop" {
+		t.Fatalf("触发器读取结果异常: %+v", triggers)
+	}
+}
