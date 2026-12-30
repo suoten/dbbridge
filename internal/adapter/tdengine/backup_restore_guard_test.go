@@ -179,10 +179,10 @@ func TestTDengineDescribeTagMarkerAcceptsDriverByteValues(t *testing.T) {
 
 func TestTDengineDescribeLength(t *testing.T) {
 	for _, tt := range []struct {
-		name string
+		name  string
 		value any
-		want int
-		ok bool
+		want  int
+		ok    bool
 	}{
 		{name: "int", value: 64, want: 64, ok: true},
 		{name: "int64", value: int64(128), want: 128, ok: true},
