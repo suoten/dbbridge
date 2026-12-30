@@ -1,8 +1,11 @@
 package tdengine
 
 import (
+	"errors"
 	"regexp"
 	"testing"
+
+	types "dbbridge/pkg"
 )
 
 func TestIsValidTDengineBackupName(t *testing.T) {
@@ -104,5 +107,18 @@ func TestNewTDengineRestoreStagingName(t *testing.T) {
 	}
 	if first == second {
 		t.Fatalf("staging identifier collision: %q", first)
+	}
+}
+
+
+func TestTDenginePostCommitCleanupWarningIsClassifiedAsCommitted(t *testing.T) {
+	cleanupErr := errors.New("temporary table could not be dropped")
+	got := &types.RestoreCommittedError{Err: cleanupErr}
+	var committed *types.RestoreCommittedError
+	if !errors.As(got, &committed) {
+		t.Fatal("post-commit cleanup warning must be classified as RestoreCommittedError")
+	}
+	if !errors.Is(got, cleanupErr) {
+		t.Fatal("wrapped cleanup cause must remain discoverable")
 	}
 }

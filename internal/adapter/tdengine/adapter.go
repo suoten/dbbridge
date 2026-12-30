@@ -394,11 +394,15 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return restoreOriginal(err)
 	}
 	if err := dropTable(stagingName); err != nil {
-		return fmt.Errorf("TDengine: restore completed but staging table %q cleanup failed: %w", stagingName, err)
+		warning := fmt.Errorf("TDengine: restore completed and row count verified, but staging table %q cleanup failed: %w", stagingName, err)
+		if targetExists {
+			warning = fmt.Errorf("%w; previous-target snapshot retained as %q", warning, rollbackName)
+		}
+		return &types.RestoreCommittedError{Err: warning}
 	}
 	if targetExists {
 		if err := dropTable(rollbackName); err != nil {
-			return fmt.Errorf("TDengine: restore completed but previous-target snapshot %q cleanup failed: %w", rollbackName, err)
+			return &types.RestoreCommittedError{Err: fmt.Errorf("TDengine: restore completed and row count verified, but previous-target snapshot %q cleanup failed: %w", rollbackName, err)}
 		}
 	}
 	return nil
