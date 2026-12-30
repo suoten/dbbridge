@@ -434,7 +434,7 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 		return nil, nil
 	}
 	actualName := a.resolveTableName(ctx, tableName)
-	// 
+	// Cassandra has no OFFSET; fetch offset+limit rows and skip locally.
 	query := fmt.Sprintf(`SELECT * FROM "%s" LIMIT %d`, escapeIdent(actualName), totalFetch)
 	iter := a.session.Query(query).Iter()
 	defer iter.Close()
