@@ -165,30 +165,133 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 	return len(collections) > 0, nil
 }
 
+const mongoCopyBatchSize = 500
+
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405"))
-	// MongoDB 没有 RENAME，用聚合管道 $out 复制再删原集合
-	collection := a.db.Collection(tableName)
-	pipeline := []bson.D{{{Key: "$match", Value: bson.D{}}}, {{Key: "$out", Value: backupName}}}
-	if _, err := collection.Aggregate(ctx, pipeline); err != nil {
+	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405.000000000"))
+	exists, err := a.TableExists(ctx, backupName)
+	if err != nil {
+		return "", fmt.Errorf("MongoDB: 检查备份集合失败: %w", err)
+	}
+	if exists {
+		return "", fmt.Errorf("MongoDB: 备份集合 %q 已存在，拒绝覆盖", backupName)
+	}
+	if err := a.copyCollection(ctx, tableName, backupName); err != nil {
+		// 备份不完整时保留源集合，并清理本次创建的部分备份。
+		if dropErr := a.db.Collection(backupName).Drop(ctx); dropErr != nil {
+			return backupName, fmt.Errorf("MongoDB: 备份失败: %w（清理部分备份也失败: %v）", err, dropErr)
+		}
 		return "", fmt.Errorf("MongoDB: 备份集合失败: %w", err)
 	}
-	if err := collection.Drop(ctx); err != nil {
-		return backupName, fmt.Errorf("MongoDB: 备份后删除原集合失败: %w", err)
+	if err := a.db.Collection(tableName).Drop(ctx); err != nil {
+		return backupName, fmt.Errorf("MongoDB: 备份已完成但删除原集合失败: %w", err)
 	}
 	return backupName, nil
 }
 
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	backupCol := a.db.Collection(backupName)
-	pipeline := []bson.D{{{Key: "$match", Value: bson.D{}}}, {{Key: "$out", Value: originalName}}}
-	if _, err := backupCol.Aggregate(ctx, pipeline); err != nil {
-		return fmt.Errorf("MongoDB: 恢复备份失败: %w", err)
+	backupExists, err := a.TableExists(ctx, backupName)
+	if err != nil {
+		return fmt.Errorf("MongoDB: 检查备份集合失败: %w", err)
 	}
-	if err := backupCol.Drop(ctx); err != nil {
-		return fmt.Errorf("MongoDB: 恢复后删除备份集合失败: %w", err)
+	if !backupExists {
+		return fmt.Errorf("MongoDB: 备份集合 %q 不存在", backupName)
+	}
+	targetExists, err := a.TableExists(ctx, originalName)
+	if err != nil {
+		return fmt.Errorf("MongoDB: 检查恢复目标失败: %w", err)
+	}
+	if targetExists {
+		return fmt.Errorf("MongoDB: 恢复目标集合 %q 已存在，拒绝覆盖；请先显式处理目标集合", originalName)
+	}
+	if err := a.copyCollection(ctx, backupName, originalName); err != nil {
+		// 恢复失败时删除不完整目标，始终保留可重试的备份。
+		if dropErr := a.db.Collection(originalName).Drop(ctx); dropErr != nil {
+			return fmt.Errorf("MongoDB: 恢复失败: %w（清理部分目标也失败: %v）；备份仍保留", err, dropErr)
+		}
+		return fmt.Errorf("MongoDB: 恢复失败: %w；备份仍保留", err)
+	}
+	// 恢复成功也保留备份，清理由调用方通过 DropBackup 显式完成。
+	return nil
+}
+
+// copyCollection 以有界批次复制文档，并在数据完整写入后重建源集合索引。
+func (a *Adapter) copyCollection(ctx context.Context, sourceName, destinationName string) error {
+	source := a.db.Collection(sourceName)
+	destination := a.db.Collection(destinationName)
+	if err := a.db.CreateCollection(ctx, destinationName); err != nil {
+		return fmt.Errorf("创建目标集合失败: %w", err)
+	}
+	cursor, err := source.Find(ctx, bson.D{})
+	if err != nil {
+		return fmt.Errorf("读取源集合失败: %w", err)
+	}
+	defer cursor.Close(ctx)
+
+	batch := make([]any, 0, mongoCopyBatchSize)
+	for cursor.Next(ctx) {
+		var document bson.M
+		if err := cursor.Decode(&document); err != nil {
+			return fmt.Errorf("解码源文档失败: %w", err)
+		}
+		batch = append(batch, document)
+		if len(batch) == mongoCopyBatchSize {
+			if _, err := destination.InsertMany(ctx, batch); err != nil {
+				return fmt.Errorf("写入目标集合失败: %w", err)
+			}
+			batch = batch[:0]
+		}
+	}
+	if err := cursor.Err(); err != nil {
+		return fmt.Errorf("遍历源集合失败: %w", err)
+	}
+	if len(batch) > 0 {
+		if _, err := destination.InsertMany(ctx, batch); err != nil {
+			return fmt.Errorf("写入目标集合失败: %w", err)
+		}
+	}
+	if err := copyCollectionIndexes(ctx, source, destination); err != nil {
+		return fmt.Errorf("重建集合索引失败: %w", err)
 	}
 	return nil
+}
+
+func copyCollectionIndexes(ctx context.Context, source, destination *mongo.Collection) error {
+	cursor, err := source.Indexes().List(ctx)
+	if err != nil {
+		return err
+	}
+	defer cursor.Close(ctx)
+	models := make([]mongo.IndexModel, 0)
+	for cursor.Next(ctx) {
+		var index bson.M
+		if err := cursor.Decode(&index); err != nil {
+			return err
+		}
+		name, _ := index["name"].(string)
+		if name == "_id_" {
+			continue // 每个 MongoDB 集合都会自动创建 _id 索引。
+		}
+		keys, ok := index["key"].(bson.D)
+		if !ok {
+			return fmt.Errorf("索引 %q 的 key 格式无法识别", name)
+		}
+		model := mongo.IndexModel{Keys: keys, Options: options.Index().SetName(name)}
+		if unique, ok := index["unique"].(bool); ok { model.Options.SetUnique(unique) }
+		if sparse, ok := index["sparse"].(bool); ok { model.Options.SetSparse(sparse) }
+		if hidden, ok := index["hidden"].(bool); ok { model.Options.SetHidden(hidden) }
+		if expire, ok := index["expireAfterSeconds"].(int32); ok { model.Options.SetExpireAfterSeconds(expire) }
+		if partial, ok := index["partialFilterExpression"].(bson.M); ok { model.Options.SetPartialFilterExpression(partial) }
+		models = append(models, model)
+	}
+	if err := cursor.Err(); err != nil {
+		return err
+	}
+	if len(models) == 0 {
+		return nil
+	}
+	_, err = destination.Indexes().CreateMany(ctx, models)
+	return err
 }
 
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
