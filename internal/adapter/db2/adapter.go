@@ -219,7 +219,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		}
 		if _, ok := idxMap[idxName]; !ok {
 			idxMap[idxName] = &types.IndexMeta{
-				Name: idxName, IsUnique: uniqueRule == "U",
+				Name: idxName, IsUnique: uniqueness == "U",
 			}
 			idxOrder = append(idxOrder, idxName)
 		}
