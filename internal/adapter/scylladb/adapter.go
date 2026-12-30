@@ -498,8 +498,9 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 	for i := range placeholders {
 		placeholders[i] = "?"
 	}
+	actualTableName := a.resolveTableName(ctx, tableName)
 	query := fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s)`,
-		escapeIdent(tableName), quoteIdentifiers(columns), strings.Join(placeholders, ", "))
+		escapeIdent(actualTableName), quoteIdentifiers(columns), strings.Join(placeholders, ", "))
 
 	for start := 0; start < len(rows); start += maxScyllaDBBatchSize {
 		if err := ctx.Err(); err != nil {
