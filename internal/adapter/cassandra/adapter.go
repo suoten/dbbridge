@@ -614,8 +614,7 @@ func (a *Adapter) GetRoutines(ctx context.Context) ([]types.RoutineMeta, error) 
 		SELECT function_name, return_type
 		FROM system_schema.functions
 		WHERE keyspace_name = ?
-	`, a.keyspace).Iter()
-	defer iter.Close()
+	`, a.keyspace).WithContext(ctx).Iter()
 
 	var routines []types.RoutineMeta
 	var name, returnType string
@@ -623,6 +622,12 @@ func (a *Adapter) GetRoutines(ctx context.Context) ([]types.RoutineMeta, error) 
 		routines = append(routines, types.RoutineMeta{
 			Name: name, Type: "function", Returns: returnType,
 		})
+	}
+	if err := iter.Close(); err != nil {
+		return nil, fmt.Errorf("Cassandra: 获取函数列表失败: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return routines, nil
 }
