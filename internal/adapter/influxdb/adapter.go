@@ -367,24 +367,31 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 		resultRows = append(resultRows, row)
 	}
 	if err := result.Err(); err != nil {
-		return resultRows, fmt.Errorf("InfluxDB: 遍历数据失败: %w", err)
+		return nil, fmt.Errorf("InfluxDB: 遍历数据失败: %w", err)
 	}
 	return resultRows, nil
 }
 
 func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []string, rows []types.Row) error {
-	writeAPI := a.client.WriteAPIBlocking(a.org, a.bucket)
-	// 查询目标 measurement 的 schema，确定哪些列是 tag
+	if len(rows) == 0 {
+		return nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
+	if err != nil {
+		return fmt.Errorf("InfluxDB: 获取目标 measurement %q 的 schema 失败: %w", tableName, err)
+	}
 	tagCols := make(map[string]bool)
-	if err == nil {
-		for _, c := range schema.Columns {
-			if c.DataType == "TAG" {
-				tagCols[c.Name] = true
-			}
+	for _, column := range schema.Columns {
+		if column.DataType == "TAG" {
+			tagCols[column.Name] = true
 		}
 	}
-	for _, row := range rows {
+
+	writeAPI := a.client.WriteAPIBlocking(a.org, a.bucket)
+	for rowIndex, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("InfluxDB: 写入在第 %d/%d 行前取消: %w", rowIndex+1, len(rows), err)
+		}
 		tags := map[string]string{}
 		fields := map[string]any{}
 		var ts time.Time
@@ -394,14 +401,13 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 				continue
 			}
 			if col == "time" {
-				if t, ok := val.(time.Time); ok {
-					ts = t
-				} else {
-					ts = time.Now()
+				ts, err = influxTimestamp(val)
+				if err != nil {
+					return fmt.Errorf("InfluxDB: 第 %d 行 time 字段无效: %w", rowIndex+1, err)
 				}
 			} else if tagCols[col] || isTagColumn(col) {
-				if s, ok := val.(string); ok {
-					tags[col] = s
+				if val != nil {
+					tags[col] = fmt.Sprint(val)
 				}
 			} else {
 				fields[col] = val
@@ -410,12 +416,32 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		if ts.IsZero() {
 			ts = time.Now()
 		}
+		if len(fields) == 0 {
+			return fmt.Errorf("InfluxDB: 第 %d 行没有可写入的 field", rowIndex+1)
+		}
 		p := write.NewPoint(tableName, tags, fields, ts)
 		if err := writeAPI.WritePoint(ctx, p); err != nil {
-			return fmt.Errorf("InfluxDB: 写入数据失败: %w", err)
+			return fmt.Errorf("InfluxDB: 写入第 %d/%d 行失败: %w", rowIndex+1, len(rows), err)
 		}
 	}
 	return nil
+}
+
+// influxTimestamp accepts native timestamps and RFC3339 strings without silently
+// replacing malformed source values with the current time.
+func influxTimestamp(value any) (time.Time, error) {
+	switch timestamp := value.(type) {
+	case time.Time:
+		return timestamp, nil
+	case string:
+		parsed, err := time.Parse(time.RFC3339Nano, timestamp)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("解析时间戳 %q: %w", timestamp, err)
+		}
+		return parsed, nil
+	default:
+		return time.Time{}, fmt.Errorf("不支持的时间戳类型 %T", value)
+	}
 }
 
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
