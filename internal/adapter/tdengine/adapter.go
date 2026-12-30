@@ -269,6 +269,11 @@ func newTDengineRestoreStagingName() (string, error) {
 	return "_dbbridge_restore_" + hex.EncodeToString(token[:]), nil
 }
 
+// tdengineCommittedRestoreWarning distinguishes a completed restore from cleanup-only failures.
+func tdengineCommittedRestoreWarning(err error) error {
+	return &types.RestoreCommittedError{Err: err}
+}
+
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
 	if err := validateTDengineRestoreNames(backupName, originalName); err != nil {
 		return err
@@ -398,11 +403,11 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		if targetExists {
 			warning = fmt.Errorf("%w; previous-target snapshot retained as %q", warning, rollbackName)
 		}
-		return &types.RestoreCommittedError{Err: warning}
+		return tdengineCommittedRestoreWarning(warning)
 	}
 	if targetExists {
 		if err := dropTable(rollbackName); err != nil {
-			return &types.RestoreCommittedError{Err: fmt.Errorf("TDengine: restore completed and row count verified, but previous-target snapshot %q cleanup failed: %w", rollbackName, err)}
+			return tdengineCommittedRestoreWarning(fmt.Errorf("TDengine: restore completed and row count verified, but previous-target snapshot %q cleanup failed: %w", rollbackName, err))
 		}
 	}
 	return nil

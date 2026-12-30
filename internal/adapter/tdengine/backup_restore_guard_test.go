@@ -113,7 +113,7 @@ func TestNewTDengineRestoreStagingName(t *testing.T) {
 
 func TestTDenginePostCommitCleanupWarningIsClassifiedAsCommitted(t *testing.T) {
 	cleanupErr := errors.New("temporary table could not be dropped")
-	got := &types.RestoreCommittedError{Err: cleanupErr}
+	got := tdengineCommittedRestoreWarning(cleanupErr)
 	var committed *types.RestoreCommittedError
 	if !errors.As(got, &committed) {
 		t.Fatal("post-commit cleanup warning must be classified as RestoreCommittedError")
