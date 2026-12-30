@@ -610,7 +610,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		}
 	}
 	// sp_rename participates in the surrounding SQL Server transaction.
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf("EXEC sp_rename '%s', '%s'", bracketQualified(backupName), strings.ReplaceAll(qualifyBare(originalName), "'", "''"))); err != nil {
+	if _, err := tx.ExecContext(ctx, "EXEC sp_rename @objname=@p1, @newname=@p2, @objtype='OBJECT'", bracketQualified(backupName), qualifyBare(originalName)); err != nil {
 		return fmt.Errorf("MSSQL: rename backup %s to %s failed; transaction will roll back: %w", backupName, originalName, err)
 	}
 	if err := tx.Commit(); err != nil {
