@@ -176,13 +176,14 @@ func (s *BackupService) RestoreAllTables(ctx context.Context, config types.Conne
 
 		originalName := ParseBackupName(backupName)
 		if err := adapter.RestoreFromBackup(ctx, backupName, originalName); err != nil {
+			result.FailedCount++
+			// 当前项目已经进入适配器执行，错误结果不能伪装成“未执行”；
+			// 仅将后续尚未启动的项目标记为取消。
+			result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: %v", backupName, err))
 			if ctx.Err() != nil {
-				markCancelled(backupNames[i:])
+				markCancelled(backupNames[i+1:])
 				break
 			}
-			result.FailedCount++
-			// 带上具体原因，否则前端只能看到名字列表，无法判断哪张表为何失败
-			result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: %v", backupName, err))
 		} else {
 			result.SuccessCount++
 			result.RestoredItems = append(result.RestoredItems, originalName)
