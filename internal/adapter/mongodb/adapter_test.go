@@ -9,8 +9,8 @@ import (
 
 func TestMongoIndexDocumentValuePreservesCompoundKeyOrder(t *testing.T) {
 	wantKeys := bson.D{
-		{Key: "tenant_id", Value: 1},
-		{Key: "created_at", Value: -1},
+		{Key: "tenant_id", Value: int32(1)},
+		{Key: "created_at", Value: int32(-1)},
 	}
 	raw, err := bson.Marshal(bson.D{
 		{Key: "name", Value: "tenant_created"},
