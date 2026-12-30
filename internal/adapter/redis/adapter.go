@@ -201,6 +201,7 @@ return {dump, ttl}
 // expiration time using Redis server time. Expiration is -1 for persistent keys
 // and -2 for missing keys.
 type redisKeyStateSnapshot struct {
+	dump          string
 	expiresAtUnix int64
 	ttlMillis     int64
 	capturedAt    time.Time
@@ -355,7 +356,6 @@ type redisBackupEntry struct {
 	dumpHash      string
 	targetKey     string
 	stagingKey    string
-	dump          string
 	ttl           time.Duration
 	expiresAtUnix int64
 }
