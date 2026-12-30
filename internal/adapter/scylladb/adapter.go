@@ -487,7 +487,12 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 	rowData := make(map[string]any)
 	skipped := 0
 	for iter.MapScan(rowData) {
-		if err := ctx.Err(); err != nil { _ = iter.Close(); return nil, err }
+		if err := ctx.Err(); err != nil {
+			if closeErr := iter.Close(); closeErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("关闭读取迭代器失败: %w", closeErr))
+			}
+			return nil, err
+		}
 		if skipped < offset { skipped++; rowData = make(map[string]any); continue }
 		row := make(types.Row)
 		for key, value := range rowData { row[key] = value }
@@ -515,7 +520,12 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 	var result []types.Row
 	rowData := make(map[string]any)
 	for iter.MapScan(rowData) {
-		if err := ctx.Err(); err != nil { _ = iter.Close(); return nil, err }
+		if err := ctx.Err(); err != nil {
+			if closeErr := iter.Close(); closeErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("关闭读取迭代器失败: %w", closeErr))
+			}
+			return nil, err
+		}
 		row := make(types.Row)
 		for key, value := range rowData { row[key] = value }
 		result = append(result, row)
