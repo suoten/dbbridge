@@ -553,7 +553,7 @@ func bsonTypeToSQL(v any) string {
 		return "BOOLEAN"
 	case string:
 		return "VARCHAR"
-	case time.Time:
+	case primitive.DateTime, time.Time:
 		return "DATETIME"
 	case primitive.ObjectID:
 		return "OBJECTID"
@@ -597,11 +597,13 @@ func normalizeBSONValue(v any) any {
 		}
 		return result
 	case primitive.DateTime:
-		return val.Time().Format("2006-01-02 15:04:05")
+		// BSON Date stores milliseconds; retain the fractional part when
+		// converting to the shared row representation.
+		return val.Time().Format("2006-01-02 15:04:05.999999999")
 	case primitive.Timestamp:
 		return fmt.Sprintf("%d:%d", val.T, val.I)
 	case time.Time:
-		return val.Format("2006-01-02 15:04:05")
+		return val.Format("2006-01-02 15:04:05.999999999")
 	case []byte:
 		// Binary data 转为 hex 字符串
 		return fmt.Sprintf("hex:%x", val)
