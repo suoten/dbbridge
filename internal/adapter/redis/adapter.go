@@ -515,7 +515,7 @@ func (a *Adapter) backupTableAt(ctx context.Context, tableName string, now time.
 		}
 		// Only delete keys this attempt confirmed it created. A colliding
 		// pre-existing backup must never be removed by partial-backup cleanup.
-		if cleanupErr := a.client.Del(context.Background(), createdBackupKeys...).Err(); cleanupErr != nil {
+		if cleanupErr := a.cleanupRedisBackupKeys(createdBackupKeys); cleanupErr != nil {
 			backupErr = fmt.Errorf("%w; cleanup %d partial backup keys failed: %v", backupErr, len(createdBackupKeys), cleanupErr)
 		}
 	}()
@@ -596,6 +596,26 @@ func (a *Adapter) verifyRedisBackupSnapshot(ctx context.Context, sourcePrefix, b
 		}
 		if matches != 1 {
 			return fmt.Errorf("source key %q changed or expired during backup", sourceKey)
+		}
+	}
+	return nil
+}
+
+// cleanupRedisBackupKeys removes only keys created by the current backup attempt,
+// using bounded requests and a deadline independent of the caller's cancellation.
+func (a *Adapter) cleanupRedisBackupKeys(keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for start := 0; start < len(keys); start += redisBackupDeleteBatchSize {
+		end := start + redisBackupDeleteBatchSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		if err := a.client.Del(ctx, keys[start:end]...).Err(); err != nil {
+			return fmt.Errorf("delete partial backup keys %d-%d: %w", start, end, err)
 		}
 	}
 	return nil
