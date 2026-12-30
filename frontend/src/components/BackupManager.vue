@@ -136,6 +136,7 @@ async function restoreSelected() {
     message.value = { type: 'error', text: e?.message || String(e) }
   } finally {
     actionLoading.value = null
+    await loadAudit()
   }
 }
 
@@ -161,6 +162,7 @@ async function deleteOne(backup: BackupItem) {
     message.value = { type: 'error', text: e?.message || String(e) }
   } finally {
     actionLoading.value = null
+    await loadAudit()
   }
 }
 
