@@ -466,6 +466,14 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 // 注意：RENAME TO 目标侧不能带 schema（Oracle 语法限制），
 // 重命名后留在备份表所在 schema（与原表同 schema，语义正确）
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+	backupExists, err := a.TableExists(ctx, backupName)
+	if err != nil {
+		return fmt.Errorf("Oracle: 检查备份表是否存在失败: %w", err)
+	}
+	if !backupExists {
+		return fmt.Errorf("Oracle: 备份表 %s 不存在，拒绝删除恢复目标 %s", backupName, originalName)
+	}
+
 	exists, err := a.TableExists(ctx, originalName)
 	if err != nil {
 		return fmt.Errorf("Oracle: 检查恢复目标是否存在失败: %w", err)
