@@ -23,3 +23,20 @@ func TestValidateRestoreTarget(t *testing.T) {
   })
  }
 }
+
+func TestQuoteCQLIdentifier(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{input: "metrics", want: "\"" + "metrics" + "\""},
+		{input: "MixedCase", want: "\"" + "MixedCase" + "\""},
+		{input: `odd"name`, want: `"odd""name"`},
+		{input: `space name`, want: `"space name"`},
+	}
+	for _, tc := range cases {
+		if got := quoteCQLIdentifier(tc.input); got != tc.want {
+			t.Errorf("quoteCQLIdentifier(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
