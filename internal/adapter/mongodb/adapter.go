@@ -105,8 +105,8 @@ func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	return tables, nil
 }
 
-func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.TableSchema, error) {
-	schema := types.TableSchema{Name: tableName}
+func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (schema types.TableSchema, resultErr error) {
+	schema = types.TableSchema{Name: tableName}
 
 	// 采样前 100 个文档推断字段类型
 	collection := a.db.Collection(tableName)
@@ -115,7 +115,11 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	if err != nil {
 		return schema, fmt.Errorf("MongoDB: 查询集合失败: %w", err)
 	}
-	defer closeMongoCursor(cursor)
+	defer func() {
+		if closeErr := closeMongoCursor(cursor); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("MongoDB: 关闭查询游标失败: %w", closeErr))
+		}
+	}()
 
 	fieldTypes := map[string]string{}
 	fieldOrder := make([]string, 0)
@@ -400,7 +404,7 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 	return fmt.Sprintf(`{"drop": "%s"}`, tableName), nil
 }
 
-func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) (result []types.Row, resultErr error) {
 	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
 		return nil, fmt.Errorf("MongoDB: invalid pagination: %w", err)
 	}
@@ -413,9 +417,12 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 	if err != nil {
 		return nil, fmt.Errorf("MongoDB: 查询数据失败: %w", err)
 	}
-	defer closeMongoCursor(cursor)
+	defer func() {
+		if closeErr := closeMongoCursor(cursor); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("MongoDB: 关闭查询游标失败: %w", closeErr))
+		}
+	}()
 
-	var result []types.Row
 	for cursor.Next(ctx) {
 		var doc bson.M
 		if err := cursor.Decode(&doc); err != nil {
@@ -433,7 +440,7 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 	return result, nil
 }
 
-func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) (result []types.Row, resultErr error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -447,9 +454,12 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 	if err != nil {
 		return nil, fmt.Errorf("MongoDB: 查询数据失败: %w", err)
 	}
-	defer closeMongoCursor(cursor)
+	defer func() {
+		if closeErr := closeMongoCursor(cursor); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("MongoDB: 关闭查询游标失败: %w", closeErr))
+		}
+	}()
 
-	var result []types.Row
 	for cursor.Next(ctx) {
 		var doc bson.M
 		if err := cursor.Decode(&doc); err != nil {
