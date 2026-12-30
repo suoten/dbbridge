@@ -406,6 +406,14 @@ func (a *Base) BackupTable(ctx context.Context, tableName string) (string, error
 
 // RestoreFromBackup 从备份表恢复（删除当前同名表，将备份表重命名回去）
 func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+	backupExists, err := a.TableExists(ctx, backupName)
+	if err != nil {
+		return fmt.Errorf("MySQL-compatible: 检查备份表是否存在失败: %w", err)
+	}
+	if !backupExists {
+		return fmt.Errorf("MySQL-compatible: 备份表 %s 不存在，拒绝删除恢复目标 %s", backupName, originalName)
+	}
+
 	exists, err := a.TableExists(ctx, originalName)
 	if err != nil {
 		return fmt.Errorf("%s: 检查恢复目标是否存在失败: %w", a.brand(), err)
