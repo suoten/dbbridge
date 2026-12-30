@@ -6,6 +6,7 @@ package mssql
 
 import (
 	"context"
+	"errors"
 	"crypto/rand"
 	"database/sql"
 	"fmt"
@@ -309,7 +310,12 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		}
 		pkColumns = append(pkColumns, colName)
 	}
-	pkRows.Close()
+	if err := pkRows.Err(); err != nil {
+		return schema, fmt.Errorf("MSSQL: 遍历主键信息失败: %w", err)
+	}
+	if err := pkRows.Close(); err != nil {
+		return schema, fmt.Errorf("MSSQL: 关闭主键信息结果失败: %w", err)
+	}
 
 	if len(pkColumns) > 0 {
 		schema.Indexes = append(schema.Indexes, types.IndexMeta{
@@ -435,18 +441,27 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		WHERE t.name = @p1 AND s.name = COALESCE(NULLIF(@p2, ''), 'dbo')
 		ORDER BY cc.name
 	`, table, schemaName)
-	if err == nil {
-		for checkRows.Next() {
-			var name string
-			var definition sql.NullString
-			if err := checkRows.Scan(&name, &definition); err == nil && definition.Valid {
-				schema.Checks = append(schema.Checks, types.CheckMeta{
-					Name:       name,
-					Definition: definition.String,
-				})
-			}
+	if err != nil {
+		return schema, fmt.Errorf("MSSQL: 查询 CHECK 约束失败: %w", err)
+	}
+	for checkRows.Next() {
+		var name string
+		var definition sql.NullString
+		if err := checkRows.Scan(&name, &definition); err != nil {
+			return schema, errors.Join(fmt.Errorf("MSSQL: 读取 CHECK 约束失败: %w", err), checkRows.Close())
 		}
-		checkRows.Close()
+		if definition.Valid {
+			schema.Checks = append(schema.Checks, types.CheckMeta{
+				Name:       name,
+				Definition: definition.String,
+			})
+		}
+	}
+	if err := checkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("MSSQL: 遍历 CHECK 约束失败: %w", err), checkRows.Close())
+	}
+	if err := checkRows.Close(); err != nil {
+		return schema, fmt.Errorf("MSSQL: 关闭 CHECK 约束结果失败: %w", err)
 	}
 
 	// 获取表级触发器（sys.tables.name 只存储裸表名，传入限定名时须用 table 变量）
