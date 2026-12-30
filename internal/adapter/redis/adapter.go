@@ -537,8 +537,68 @@ func (a *Adapter) backupTableAt(ctx context.Context, tableName string, now time.
 		}
 		createdBackupKeys = append(createdBackupKeys, newKey)
 	}
+	if err := a.verifyRedisBackupSnapshot(ctx, tableName, backupName, keys); err != nil {
+		return "", fmt.Errorf("Redis: source prefix %q changed while backup %q was being created: %w", tableName, backupName, err)
+	}
 	completed = true
 	return backupName, nil
+}
+
+
+const redisBackupSnapshotVerifyScript = `
+local sourceDump = redis.call("DUMP", KEYS[1])
+local backupDump = redis.call("DUMP", KEYS[2])
+if not sourceDump or not backupDump or sourceDump ~= backupDump then
+  return 0
+end
+local sourceTTL = redis.call("PTTL", KEYS[1])
+local backupTTL = redis.call("PTTL", KEYS[2])
+if sourceTTL == -1 then
+  return backupTTL == -1 and 1 or 0
+end
+if sourceTTL <= 0 or backupTTL <= 0 then
+  return 0
+end
+-- RESTORE intentionally shortens TTL by request latency; tolerate up to
+-- one second of conservative drift while rejecting meaningful TTL changes.
+if math.abs(sourceTTL - backupTTL) > 1000 then
+  return 0
+end
+return 1
+`
+
+// verifyRedisBackupSnapshot detects key additions, removals, value changes and
+// material TTL changes that occur while a backup is being copied. Redis does
+// not provide an atomic multi-key snapshot through this workflow, so this is
+// an optimistic consistency check rather than a point-in-time snapshot.
+func (a *Adapter) verifyRedisBackupSnapshot(ctx context.Context, sourcePrefix, backupPrefix string, sourceKeys []string) error {
+	currentKeys, err := a.scanKeys(ctx, sourcePrefix+":*")
+	if err != nil {
+		return fmt.Errorf("re-scan source keys: %w", err)
+	}
+	if len(currentKeys) != len(sourceKeys) {
+		return fmt.Errorf("source key count changed from %d to %d", len(sourceKeys), len(currentKeys))
+	}
+	initial := make(map[string]struct{}, len(sourceKeys))
+	for _, key := range sourceKeys {
+		initial[key] = struct{}{}
+	}
+	for _, key := range currentKeys {
+		if _, exists := initial[key]; !exists {
+			return fmt.Errorf("source key %q appeared during backup", key)
+		}
+	}
+	for _, sourceKey := range sourceKeys {
+		backupKey := backupPrefix + ":" + strings.TrimPrefix(sourceKey, sourcePrefix+":")
+		matches, err := a.client.Eval(ctx, redisBackupSnapshotVerifyScript, []string{sourceKey, backupKey}).Int()
+		if err != nil {
+			return fmt.Errorf("verify source key %q against backup key %q: %w", sourceKey, backupKey, err)
+		}
+		if matches != 1 {
+			return fmt.Errorf("source key %q changed or expired during backup", sourceKey)
+		}
+	}
+	return nil
 }
 
 // newRedisRestoreStagingPrefix returns an unpredictable namespace for one restore attempt.

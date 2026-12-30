@@ -552,3 +552,63 @@ func TestRedisDropBackupDeletesLargeBackupInBatches(t *testing.T) {
 		}
 	}
 }
+
+func TestRedisBackupSnapshotVerificationDetectsSourceMutation(t *testing.T) {
+	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.FlushDB(context.Background())
+
+	if err := client.Set(ctx, "verify_source:item:1", "original", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Restore(ctx, "verify_backup:item:1", 0, mustRedisDump(t, ctx, client, "verify_source:item:1")).Err(); err != nil {
+		t.Fatal(err)
+	}
+	adapter := &Adapter{client: client}
+	keys := []string{"verify_source:item:1"}
+	if err := adapter.verifyRedisBackupSnapshot(ctx, "verify_source", "verify_backup", keys); err != nil {
+		t.Fatalf("unchanged source should verify: %v", err)
+	}
+	if err := client.Set(ctx, "verify_source:item:1", "changed", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.verifyRedisBackupSnapshot(ctx, "verify_source", "verify_backup", keys); err == nil {
+		t.Fatal("changed source value must invalidate backup verification")
+	}
+	if err := client.Set(ctx, "verify_source:item:2", "new", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.verifyRedisBackupSnapshot(ctx, "verify_source", "verify_backup", keys); err == nil {
+		t.Fatal("new source key must invalidate backup verification")
+	}
+	if err := client.Del(ctx, "verify_source:item:2").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Del(ctx, "verify_source:item:1").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.verifyRedisBackupSnapshot(ctx, "verify_source", "verify_backup", keys); err == nil {
+		t.Fatal("removed source key must invalidate backup verification")
+	}
+}
+
+func mustRedisDump(t *testing.T, ctx context.Context, client *redis.Client, key string) string {
+	t.Helper()
+	dump, err := client.Dump(ctx, key).Result()
+	if err != nil {
+		t.Fatalf("dump %q: %v", key, err)
+	}
+	return dump
+}
