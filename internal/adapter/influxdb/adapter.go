@@ -7,6 +7,7 @@ package influxdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -102,9 +103,8 @@ schema.measurements(bucket: %s)`, fluxString(a.bucket))
 	return tables, nil
 }
 
-// GetTableSchema 获取 measurement 的结构（tag keys + field keys）
-func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.TableSchema, error) {
-	schema := types.TableSchema{Name: tableName}
+// GetTableSchema 获取 measurement 的结构（tag keys + fifunc (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (schema types.TableSchema, retErr error) {
+	schema = types.TableSchema{Name: tableName}
 
 	// 获取 tag keys
 	tagQuery := fmt.Sprintf(`import "influxdata/influxdb/schema"
@@ -113,15 +113,29 @@ schema.tagKeys(bucket: %s, measurement: %s)`, fluxString(a.bucket), fluxString(t
 	if err != nil {
 		return schema, fmt.Errorf("InfluxDB: 查询 tag keys 失败: %w", err)
 	}
+	tagResultConsumed := false
+	defer func() {
+		if !tagResultConsumed {
+			retErr = errors.Join(retErr, result.Close())
+		}
+	}()
 	for result.Next() {
-		name, err := influxRecordString(result.Record().Value(), "tag key")
+		record := result.Record()
+		if record == nil {
+			return schema, fmt.Errorf("InfluxDB: tag key 查询返回空记录")
+		}
+		name, err := influxRecordString(record.Value(), "tag key")
 		if err != nil {
 			return schema, err
+		}
+		if name == "" {
+			return schema, fmt.Errorf("InfluxDB: tag key 查询返回空字段名")
 		}
 		schema.Columns = append(schema.Columns, types.ColumnMeta{
 			Name: name, DataType: "TAG", BaseType: "VARCHAR", Nullable: false,
 		})
 	}
+	tagResultConsumed = true // Next() closes the response when iteration ends.
 	if err := result.Err(); err != nil {
 		return schema, fmt.Errorf("InfluxDB: 遍历 tag keys 失败: %w", err)
 	}
@@ -133,17 +147,31 @@ schema.fieldKeys(bucket: %s, measurement: %s)`, fluxString(a.bucket), fluxString
 	if err != nil {
 		return schema, fmt.Errorf("InfluxDB: 查询 field keys 失败: %w", err)
 	}
-	for result2.Next() {
-		name := result2.Record().Field()
-		valueType := result2.Record().Value()
-		dataType := "VARCHAR"
-		if t, ok := valueType.(string); ok {
-			dataType = strings.ToUpper(t)
+	fieldResultConsumed := false
+	defer func() {
+		if !fieldResultConsumed {
+			retErr = errors.Join(retErr, result2.Close())
 		}
+	}()
+	for result2.Next() {
+		record := result2.Record()
+		if record == nil {
+			return schema, fmt.Errorf("InfluxDB: field key 查询返回空记录")
+		}
+		name := record.Field()
+		if name == "" {
+			return schema, fmt.Errorf("InfluxDB: field key 查询返回空字段名")
+		}
+		valueType, ok := record.Value().(string)
+		if !ok || valueType == "" {
+			return schema, fmt.Errorf("InfluxDB: field key %q 返回无效类型 %T", name, record.Value())
+		}
+		dataType := strings.ToUpper(valueType)
 		schema.Columns = append(schema.Columns, types.ColumnMeta{
 			Name: name, DataType: dataType, BaseType: dataType, Nullable: true,
 		})
 	}
+	fieldResultConsumed = true // Next() closes the response when iteration ends.
 	if err := result2.Err(); err != nil {
 		return schema, fmt.Errorf("InfluxDB: 遍历 field keys 失败: %w", err)
 	}
@@ -158,6 +186,8 @@ schema.fieldKeys(bucket: %s, measurement: %s)`, fluxString(a.bucket), fluxString
 	})
 
 	return schema, nil
+}
+ma, nil
 }
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
