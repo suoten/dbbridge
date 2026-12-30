@@ -350,7 +350,10 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 }
 
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	exists, _ := a.TableExists(ctx, originalName)
+	exists, err := a.TableExists(ctx, originalName)
+	if err != nil {
+		return fmt.Errorf("IBM Db2: check restore target existence failed: %w", err)
+	}
 	if exists {
 		_, err := a.db.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(originalName)))
 		if err != nil {
