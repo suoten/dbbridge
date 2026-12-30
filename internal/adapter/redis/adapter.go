@@ -1115,10 +1115,9 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("Redis: 写入已取消（已提交 %d 条命令，输入共 %d 行）: %w", processed, len(rows), err)
 		}
-		key, _ := row["key"].(string)
-		if key == "" {
-			// 空 key 与旧逻辑一致：跳过，不计入已提交命令数。
-			continue
+		key, ok := row["key"].(string)
+		if !ok || key == "" {
+			return fmt.Errorf("Redis: 输入第 %d 行缺少有效 key，拒绝跳过数据行", rowIndex+1)
 		}
 		parts := strings.SplitN(key, ":", 2)
 		if len(parts) > 1 {
@@ -1126,8 +1125,14 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		} else {
 			key = tableName + ":" + key
 		}
-		value, _ := row["value"].(string)
-		keyType, _ := row["type"].(string)
+		value, ok := row["value"].(string)
+		if !ok {
+			return fmt.Errorf("Redis: 输入第 %d 行 value 不是字符串，拒绝写入空值", rowIndex+1)
+		}
+		keyType, ok := row["type"].(string)
+		if !ok {
+			return fmt.Errorf("Redis: 输入第 %d 行缺少有效 key type", rowIndex+1)
+		}
 		var command redis.Cmder
 		switch keyType {
 		case "string":
@@ -1186,7 +1191,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 			}
 			command = pipe.ZAdd(ctx, key, values...)
 		default:
-			command = pipe.Set(ctx, key, value, 0)
+			return fmt.Errorf("Redis: 输入第 %d 行包含不支持的 key type %q", rowIndex+1, keyType)
 		}
 		commands = append(commands, command)
 		commandRows = append(commandRows, rowIndex+1)
