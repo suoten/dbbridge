@@ -117,19 +117,16 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	defer closeMongoCursor(cursor)
 
 	fieldTypes := map[string]string{}
+	fieldOrder := make([]string, 0)
 	for cursor.Next(ctx) {
-		var doc bson.M
+		// bson.D preserves the document's field order. bson.M is a map and
+		// would make generated schema column order nondeterministic.
+		var doc bson.D
 		if err := cursor.Decode(&doc); err != nil {
 			return schema, fmt.Errorf("MongoDB: 解码 schema 采样文档失败: %w", err)
 		}
-		for k, v := range doc {
-			if k == "_id" {
-				fieldTypes[k] = "OBJECTID"
-				continue
-			}
-			if _, exists := fieldTypes[k]; !exists {
-				fieldTypes[k] = bsonTypeToSQL(v)
-			}
+		for _, element := range doc {
+			appendMongoSchemaField(fieldTypes, &fieldOrder, element.Key, element.Value)
 		}
 	}
 
@@ -137,10 +134,11 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		return schema, fmt.Errorf("MongoDB: 遍历 schema 采样文档失败: %w", err)
 	}
 
-	// 转换为列信息
+	// Convert fields in their first-seen order for stable generated DDL.
 	idFirst := false
-	for k, t := range fieldTypes {
-		if k == "_id" {
+	for _, name := range fieldOrder {
+		t := fieldTypes[name]
+		if name == "_id" {
 			idFirst = true
 			schema.Columns = append([]types.ColumnMeta{{
 				Name: "_id", DataType: "OBJECTID", BaseType: "VARCHAR",
@@ -149,7 +147,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 			continue
 		}
 		schema.Columns = append(schema.Columns, types.ColumnMeta{
-			Name: k, DataType: t, BaseType: t, Nullable: true,
+			Name: name, DataType: t, BaseType: t, Nullable: true,
 		})
 	}
 	if idFirst {
@@ -158,6 +156,18 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		})
 	}
 	return schema, nil
+}
+
+func appendMongoSchemaField(fieldTypes map[string]string, fieldOrder *[]string, name string, value any) {
+	if _, exists := fieldTypes[name]; exists {
+		return
+	}
+	if name == "_id" {
+		fieldTypes[name] = "OBJECTID"
+	} else {
+		fieldTypes[name] = bsonTypeToSQL(value)
+	}
+	*fieldOrder = append(*fieldOrder, name)
 }
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
