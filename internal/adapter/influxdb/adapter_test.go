@@ -41,11 +41,11 @@ func TestBuildReadQueryUsesGlobalDeterministicPagination(t *testing.T) {
 }
 
 func TestBuildReadQueryEscapesIdentifiers(t *testing.T) {
-	query := buildReadQuery(`bucket"name`, `measurement\name`, 0, 10)
-	if strings.Contains(query, `bucket"name`) || strings.Contains(query, `measurement\name`) {
+	query := buildReadQuery("bucket\"name", "measurement\\name", 0, 10)
+	if strings.Contains(query, "bucket\"name") || strings.Contains(query, "measurement\\name") {
 		t.Fatalf("query contains unescaped identifier: %q", query)
 	}
-	if !strings.Contains(query, `bucket\\"name`) || !strings.Contains(query, `measurement\\\\name`) {
+	if !strings.Contains(query, "bucket\\\"name") || !strings.Contains(query, "measurement\\\\name") {
 		t.Fatalf("query does not contain escaped identifiers: %q", query)
 	}
 }
