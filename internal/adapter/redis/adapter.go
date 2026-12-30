@@ -945,18 +945,28 @@ func (a *Adapter) readKeyValue(ctx context.Context, key string) (string, string,
 	if err != nil {
 		return keyType, "", err
 	}
+	value, err := encodeRedisValue(keyType, raw)
+	if err != nil {
+		return keyType, "", err
+	}
+	return keyType, value, nil
+}
+
+// encodeRedisValue preserves Redis collection structure as JSON and rejects
+// unsupported runtime values rather than silently producing partial output.
+func encodeRedisValue(keyType string, raw any) (string, error) {
 	if keyType == "string" {
 		value, ok := raw.(string)
 		if !ok {
-			return keyType, "", fmt.Errorf("unexpected string value type %T", raw)
+			return "", fmt.Errorf("unexpected string value type %T", raw)
 		}
-		return keyType, value, nil
+		return value, nil
 	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
-		return keyType, "", fmt.Errorf("encode %s value: %w", keyType, err)
+		return "", fmt.Errorf("encode %s value: %w", keyType, err)
 	}
-	return keyType, string(encoded), nil
+	return string(encoded), nil
 }
 
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
