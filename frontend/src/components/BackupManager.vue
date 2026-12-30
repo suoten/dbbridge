@@ -194,6 +194,7 @@ async function deleteOne(backup: BackupItem) {
 }
 
 onMounted(() => {
+  void loadAudit()
   // 如果有初始备份数据（来自迁移报告），直接展示
   if (props.initialBackups && props.initialBackups.length > 0) {
     backups.value = props.initialBackups.map(b => ({
