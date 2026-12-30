@@ -485,3 +485,56 @@ func TestSQLiteInvalidViewsReturnsContextCancellation(t *testing.T) {
 		t.Fatal("sqliteInvalidViews should return context cancellation instead of treating it as an invalid view")
 	}
 }
+
+func TestRestoreRollsBackWhenReplacementViewBecomesInvalid(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+
+	if err := a.ExecContext(ctx, "CREATE TABLE inventory (id INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatalf("create source inventory: %v", err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO inventory(id) VALUES (1)"); err != nil {
+		t.Fatalf("insert source inventory: %v", err)
+	}
+	backupName, err := a.BackupTable(ctx, "inventory")
+	if err != nil {
+		t.Fatalf("backup inventory: %v", err)
+	}
+
+	// The replacement has a column that the backup does not. The view is
+	// valid before restore, but would become invalid if the backup were
+	// promoted over the replacement table.
+	if err := a.ExecContext(ctx, "CREATE TABLE inventory (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)"); err != nil {
+		t.Fatalf("create replacement inventory: %v", err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO inventory(id, sku) VALUES (2, 'replacement-sku')"); err != nil {
+		t.Fatalf("insert replacement inventory: %v", err)
+	}
+	if err := a.ExecContext(ctx, "CREATE VIEW inventory_view AS SELECT sku FROM inventory"); err != nil {
+		t.Fatalf("create dependent view: %v", err)
+	}
+
+	if err := a.RestoreFromBackup(ctx, backupName, "inventory"); err == nil {
+		t.Fatal("restore must reject a replacement that invalidates an existing view")
+	}
+
+	var id int
+	var sku string
+	if err := a.db.QueryRowContext(ctx, "SELECT id, sku FROM inventory").Scan(&id, &sku); err != nil {
+		t.Fatalf("replacement target was not restored after rollback: %v", err)
+	}
+	if id != 2 || sku != "replacement-sku" {
+		t.Fatalf("replacement target changed after rejected restore: id=%d sku=%q", id, sku)
+	}
+	if err := a.db.QueryRowContext(ctx, "SELECT sku FROM inventory_view").Scan(&sku); err != nil {
+		t.Fatalf("dependent view became invalid after rollback: %v", err)
+	}
+	if sku != "replacement-sku" {
+		t.Fatalf("dependent view returned %q after rollback, want replacement-sku", sku)
+	}
+	exists, err := a.TableExists(ctx, backupName)
+	if err != nil || !exists {
+		t.Fatalf("backup must remain after rejected restore: exists=%v err=%v", exists, err)
+	}
+	assertSQLiteForeignKeysEnabled(t, a)
+}
