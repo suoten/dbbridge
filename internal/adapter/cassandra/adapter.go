@@ -571,7 +571,11 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 			values := make([]any, len(columns))
 			for i, column := range columns {
 				if value, ok := row[column]; ok {
-					values[i] = convertCassandraValue(value, colTypes[strings.ToLower(column)])
+					converted, err := convertCassandraValue(value, colTypes[strings.ToLower(column)])
+					if err != nil {
+						return fmt.Errorf("Cassandra: 第 %d 行列 %q 类型转换失败: %w", start+i+1, column, err)
+					}
+					values[i] = converted
 				}
 			}
 			batch.Query(query, values...)
@@ -583,38 +587,62 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 	}
 	return nil
 }
-func convertCassandraValue(val any, cassType string) any {
+func convertCassandraValue(val any, cassType string) (any, error) {
 	if val == nil {
-		return nil
+		return nil, nil
 	}
-	// []byte 也转为 string 再做类型转换（跨库迁移时源库可能返回 []byte）
-	var s string
-	switch v := val.(type) {
+	typ := strings.ToLower(strings.TrimSpace(cassType))
+	if typ == "blob" {
+		return val, nil
+	}
+	var textValue string
+	isText := false
+	switch value := val.(type) {
 	case string:
-		s = v
+		textValue, isText = value, true
 	case []byte:
-		s = string(v)
+		textValue, isText = string(value), true
+	}
+	if !isText {
+		return val, nil
+	}
+	parseError := func(target string, err error) (any, error) {
+		return nil, fmt.Errorf("无法将 %q 转换为 Cassandra 类型 %s (%s): %w", textValue, typ, target, err)
+	}
+	switch typ {
+	case "float":
+		parsed, err := strconv.ParseFloat(textValue, 32)
+		if err != nil { return parseError("float32", err) }
+		return float32(parsed), nil
+	case "double":
+		parsed, err := strconv.ParseFloat(textValue, 64)
+		if err != nil { return parseError("float64", err) }
+		return parsed, nil
+	case "tinyint":
+		parsed, err := strconv.ParseInt(textValue, 10, 8)
+		if err != nil { return parseError("int8", err) }
+		return int8(parsed), nil
+	case "smallint":
+		parsed, err := strconv.ParseInt(textValue, 10, 16)
+		if err != nil { return parseError("int16", err) }
+		return int16(parsed), nil
+	case "int":
+		parsed, err := strconv.ParseInt(textValue, 10, 32)
+		if err != nil { return parseError("int32", err) }
+		return int32(parsed), nil
+	case "bigint", "counter":
+		parsed, err := strconv.ParseInt(textValue, 10, 64)
+		if err != nil { return parseError("int64", err) }
+		return parsed, nil
+	case "boolean":
+		if textValue == "1" { return true, nil }
+		if textValue == "0" { return false, nil }
+		parsed, err := strconv.ParseBool(textValue)
+		if err != nil { return parseError("boolean", err) }
+		return parsed, nil
 	default:
-		// 非 string/[]byte 类型，如果已经是数值类型直接返回
-		return val
+		return val, nil
 	}
-	switch {
-	case strings.Contains(cassType, "double") || strings.Contains(cassType, "float"):
-		if f, err := strconv.ParseFloat(s, 64); err == nil {
-			return f
-		}
-	case strings.Contains(cassType, "int") || strings.Contains(cassType, "bigint") || strings.Contains(cassType, "smallint") || strings.Contains(cassType, "tinyint"):
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-			return n
-		}
-	case strings.Contains(cassType, "boolean"):
-		if s == "true" || s == "1" {
-			return true
-		} else if s == "false" || s == "0" {
-			return false
-		}
-	}
-	return val
 }
 
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
