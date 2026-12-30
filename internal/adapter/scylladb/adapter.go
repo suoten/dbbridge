@@ -369,7 +369,7 @@ func (a *Adapter) copyTableRows(ctx context.Context, sourceName, destinationName
 			return nil
 		}
 		if err := a.session.ExecuteBatch(batch.WithContext(ctx)); err != nil {
-			return fmt.Errorf("写入目标表失败（本批 %d 行，累计已提交 %d 行）: %w", batchRows, totalRows, err)
+			return fmt.Errorf("写入目标表失败（本批源数据行范围 %d-%d，共 %d 行；此前已确认提交 %d 行；当前 UnloggedBatch 可能部分成功，不保证原子回滚）: %w", totalRows+1, totalRows+batchRows, batchRows, totalRows, err)
 		}
 		batch = a.session.NewBatch(gocql.UnloggedBatch)
 		batchRows = 0
@@ -405,7 +405,7 @@ func (a *Adapter) copyTableRows(ctx context.Context, sourceName, destinationName
 	}
 	if batchRows > 0 {
 		if err := a.session.ExecuteBatch(batch.WithContext(ctx)); err != nil {
-			return fmt.Errorf("写入目标表失败（最后一批 %d 行，累计已提交 %d 行）: %w", batchRows, totalRows, err)
+			return fmt.Errorf("写入目标表失败（最后一批源数据行范围 %d-%d，共 %d 行；此前已确认提交 %d 行；当前 UnloggedBatch 可能部分成功，不保证原子回滚）: %w", totalRows+1, totalRows+batchRows, batchRows, totalRows, err)
 		}
 		totalRows += batchRows
 	}
