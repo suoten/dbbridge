@@ -129,20 +129,28 @@ func tdengineDescribeLength(value any) (int, bool) {
 	case int32:
 		return int(length), length >= 0
 	case int64:
-		if length < 0 || int64(int(length)) != length { return 0, false }
+		if length < 0 || int64(int(length)) != length {
+			return 0, false
+		}
 		return int(length), true
 	case uint:
-		if uint(int(length)) != length { return 0, false }
+		if uint(int(length)) != length {
+			return 0, false
+		}
 		return int(length), true
 	case uint8:
 		return int(length), true
 	case uint16:
 		return int(length), true
 	case uint32:
-		if uint32(int(length)) != length { return 0, false }
+		if uint32(int(length)) != length {
+			return 0, false
+		}
 		return int(length), true
 	case uint64:
-		if uint64(int(length)) != length { return 0, false }
+		if uint64(int(length)) != length {
+			return 0, false
+		}
 		return int(length), true
 	case string:
 		parsed, err := strconv.Atoi(strings.TrimSpace(length))
@@ -296,7 +304,9 @@ func validateTDengineRestoredRowCount(expected, actual int64) error {
 }
 
 func equalTDengineLength(left, right *int) bool {
-	if left == nil || right == nil { return left == nil && right == nil }
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
 	return *left == *right
 }
 
