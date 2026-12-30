@@ -253,9 +253,9 @@ func TestTDengineBackupIdentifierEnforcesByteLimit(t *testing.T) {
 
 func TestValidateTDengineBackupCounts(t *testing.T) {
 	for _, tt := range []struct {
-		name string
+		name                  string
 		before, after, backup int64
-		wantErr bool
+		wantErr               bool
 	}{
 		{name: "matching counts", before: 12, after: 12, backup: 12},
 		{name: "empty table", before: 0, after: 0, backup: 0},
