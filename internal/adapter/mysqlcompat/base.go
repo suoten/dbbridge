@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"dbbridge/internal/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -592,6 +593,12 @@ func (a *Base) GenerateDropTableDDL(tableName string) (string, error) {
 
 // ReadData 按偏移量分页读取数据
 func (a *Base) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
+		return nil, fmt.Errorf("%s: 分页参数无效: %w", a.brand(), err)
+	}
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
@@ -604,6 +611,9 @@ func (a *Base) ReadData(ctx context.Context, tableName string, offset, limit int
 
 // ReadDataKeyset 基于单列主键的游标分页读取（深翻页 O(1)，替代 OFFSET）
 func (a *Base) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
