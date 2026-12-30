@@ -530,8 +530,21 @@ func TestRedisDropBackupDeletesLargeBackupInBatches(t *testing.T) {
 	if err := adapter.DropBackup(ctx, backupName); err != nil {
 		t.Fatalf("drop large backup: %v", err)
 	}
-	if count, err := client.Exists(ctx, backupName+":item:0", backupName+":item:1036").Result(); err != nil || count != 0 {
-		t.Fatalf("backup keys remain after deletion: exists=%d err=%v", count, err)
+	remaining, cursor, err := client.Scan(ctx, 0, backupName+":*", 1000).Result()
+	if err != nil {
+		t.Fatalf("scan for remaining backup keys: %v", err)
+	}
+	remainingCount := len(remaining)
+	for cursor != 0 {
+		page, next, scanErr := client.Scan(ctx, cursor, backupName+":*", 1000).Result()
+		if scanErr != nil {
+			t.Fatalf("continue scan for remaining backup keys: %v", scanErr)
+		}
+		remainingCount += len(page)
+		cursor = next
+	}
+	if remainingCount != 0 {
+		t.Fatalf("backup keys remain after deletion: count=%d", remainingCount)
 	}
 	for _, key := range []string{"orders:item:1", "other:item:1"} {
 		if exists, err := client.Exists(ctx, key).Result(); err != nil || exists != 1 {
