@@ -45,6 +45,11 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		DB:       0, // Redis 逻辑库编号，默认 0
 	})
 	if err := client.Ping(ctx).Err(); err != nil {
+		// Close the client even when the initial handshake fails so its
+		// connection pool and background goroutines are not left behind.
+		if closeErr := client.Close(); closeErr != nil {
+			return fmt.Errorf("Redis: 连接失败: %w（关闭客户端失败: %v）", err, closeErr)
+		}
 		return fmt.Errorf("Redis: 连接失败: %w", err)
 	}
 	a.client = client
