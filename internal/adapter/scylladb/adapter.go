@@ -133,7 +133,8 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	var columns []types.ColumnMeta
 	var pkCols []string
 	for attempt := 0; attempt < 3; attempt++ {
-		actualName := a.resolveTableName(ctx, tableName)
+		actualName, err := a.resolveTableName(ctx, tableName)
+		if err != nil { return schema, err }
 		iter := a.session.Query(`
 			SELECT column_name, kind, type, position
 			FROM system_schema.columns
@@ -230,31 +231,47 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 }
 
 // resolveTableName 大小写不敏感地解析 ScyllaDB 中的实际表名。
-func (a *Adapter) resolveTableName(ctx context.Context, tableName string) string {
+func (a *Adapter) resolveTableName(ctx context.Context, tableName string) (string, error) {
 	var count int
 	if err := a.session.Query(`
 		SELECT COUNT(*) FROM system_schema.tables
 		WHERE keyspace_name = ? AND table_name = ?
-	`, a.keyspace, tableName).WithContext(ctx).Scan(&count); err == nil && count > 0 {
-		return tableName
+	`, a.keyspace, tableName).WithContext(ctx).Scan(&count); err != nil {
+		return "", fmt.Errorf("ScyllaDB: 精确解析表名 %q 失败: %w", tableName, err)
 	}
+	if count > 0 {
+		return tableName, nil
+	}
+
 	lower := strings.ToLower(tableName)
 	iter := a.session.Query(`
 		SELECT table_name FROM system_schema.tables
 		WHERE keyspace_name = ?
 	`, a.keyspace).WithContext(ctx).Iter()
-	defer iter.Close()
+	var resolved string
 	var name string
 	for iter.Scan(&name) {
 		if strings.ToLower(name) == lower {
-			return name
+			resolved = name
+			break
 		}
 	}
-	return tableName
+	if err := iter.Close(); err != nil {
+		return "", fmt.Errorf("ScyllaDB: 大小写不敏感解析表名 %q 失败: %w", tableName, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if resolved != "" {
+		return resolved, nil
+	}
+	// 未找到时保留原名，让调用方的目标查询返回明确的表不存在错误。
+	return tableName, nil
 }
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
-	actualName := a.resolveTableName(ctx, tableName)
+	actualName, err := a.resolveTableName(ctx, tableName)
+	if err != nil { return 0, err }
 	var count int64
 	if err := a.session.Query(fmt.Sprintf(`SELECT COUNT(*) FROM "%s"`, escapeIdent(actualName))).WithContext(ctx).Scan(&count); err != nil {
 		return 0, fmt.Errorf("ScyllaDB: 获取行数失败: %w", err)
@@ -263,7 +280,8 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 }
 
 func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, error) {
-	actual := a.resolveTableName(ctx, tableName)
+	actual, err := a.resolveTableName(ctx, tableName)
+	if err != nil { return false, err }
 	var count int
 	if err := a.session.Query(`
 		SELECT COUNT(*) FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?
@@ -339,7 +357,8 @@ func (a *Adapter) copyTableRows(ctx context.Context, sourceName, destinationName
 	}
 	insertSQL := fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s)`,
 		escapeIdent(destinationName), columnList, strings.Join(placeholders, ", "))
-	actualSource := a.resolveTableName(ctx, sourceName)
+	actualSource, err := a.resolveTableName(ctx, sourceName)
+	if err != nil { return err }
 	iter := a.session.Query(fmt.Sprintf(`SELECT %s FROM "%s"`, columnList, escapeIdent(actualSource))).WithContext(ctx).Iter()
 
 	batch := a.session.NewBatch(gocql.UnloggedBatch)
@@ -455,7 +474,8 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 	totalFetch, err := pagination.OffsetFetchLimit(offset, limit)
 	if err != nil { return nil, fmt.Errorf("ScyllaDB: invalid pagination: %w", err) }
 	if totalFetch == 0 { return nil, nil }
-	actualName := a.resolveTableName(ctx, tableName)
+	actualName, err := a.resolveTableName(ctx, tableName)
+	if err != nil { return nil, err }
 	query := fmt.Sprintf(`SELECT * FROM "%s" LIMIT %d`, escapeIdent(actualName), totalFetch)
 	iter := a.session.Query(query).WithContext(ctx).Iter()
 	var result []types.Row
@@ -477,7 +497,8 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
 	if limit <= 0 { return nil, nil }
-	actualName := a.resolveTableName(ctx, tableName)
+	actualName, err := a.resolveTableName(ctx, tableName)
+	if err != nil { return nil, err }
 	query := fmt.Sprintf(`SELECT * FROM "%s" LIMIT %d`, escapeIdent(actualName), limit)
 	var iter *gocql.Iter
 	if lastKey != nil {
@@ -526,7 +547,8 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 	for i := range placeholders {
 		placeholders[i] = "?"
 	}
-	actualTableName := a.resolveTableName(ctx, tableName)
+	actualTableName, err := a.resolveTableName(ctx, tableName)
+	if err != nil { return err }
 	query := fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s)`,
 		escapeIdent(actualTableName), quoteIdentifiers(columns), strings.Join(placeholders, ", "))
 
