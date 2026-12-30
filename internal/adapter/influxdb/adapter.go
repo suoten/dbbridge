@@ -332,7 +332,7 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 // ReadData 读取数据。
 // InfluxDB Flux 返回的是列式数据（每个 field 一条记录），
 // 需要 pivot 为行式数据（每个时间点一行，field 作为列）。
-func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) (resultRows []types.Row, retErr error) {
 	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
 		return nil, fmt.Errorf("InfluxDB: invalid pagination: %w", err)
 	}
@@ -345,7 +345,7 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 		return nil, fmt.Errorf("InfluxDB: 查询数据失败: %w", err)
 	}
 
-	var resultRows []types.Row
+	defer func() { retErr = errors.Join(retErr, result.Close()) }()
 	for result.Next() {
 		row := make(types.Row)
 		row["time"] = result.Record().Time()
@@ -364,7 +364,7 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 	return resultRows, nil
 }
 
-func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) (resultRows []types.Row, retErr error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -387,7 +387,7 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 		return nil, fmt.Errorf("InfluxDB: 查询数据失败: %w", err)
 	}
 
-	var resultRows []types.Row
+	defer func() { retErr = errors.Join(retErr, result.Close()) }()
 	for result.Next() {
 		row := make(types.Row)
 		row["time"] = result.Record().Time()
@@ -477,12 +477,13 @@ func influxTimestamp(value any) (time.Time, error) {
 	}
 }
 
-func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
+func (a *Adapter) ExecContext(ctx context.Context, sqlText string) (retErr error) {
 	// InfluxDB 支持 Flux 查询语言
 	result, err := a.client.QueryAPI(a.org).Query(ctx, sqlText)
 	if err != nil {
 		return fmt.Errorf("InfluxDB: 执行查询失败: %w", err)
 	}
+	defer func() { retErr = errors.Join(retErr, result.Close()) }()
 	for result.Next() {
 		// 消费结果
 	}
