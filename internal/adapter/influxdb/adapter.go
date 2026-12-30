@@ -9,7 +9,10 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"strconv"
 	"time"
+
+	"dbbridge/internal/adapter/pagination"
 
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
@@ -68,7 +71,7 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 // GetTables 获取所有 measurement（通过 Flux 查询）
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	query := fmt.Sprintf(`import "influxdata/influxdb/schema"
-schema.measurements(bucket: "%s")`, a.bucket)
+schema.measurements(bucket: %s)`, fluxString(a.bucket))
 	result, err := a.client.QueryAPI(a.org).Query(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("InfluxDB: 查询 measurement 失败: %w", err)
@@ -88,7 +91,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 
 	// 获取 tag keys
 	tagQuery := fmt.Sprintf(`import "influxdata/influxdb/schema"
-schema.tagKeys(bucket: "%s", measurement: "%s")`, a.bucket, tableName)
+schema.tagKeys(bucket: %s, measurement: %s)`, fluxString(a.bucket), fluxString(tableName))
 	result, err := a.client.QueryAPI(a.org).Query(ctx, tagQuery)
 	if err != nil {
 		return schema, fmt.Errorf("InfluxDB: 查询 tag keys 失败: %w", err)
@@ -102,7 +105,7 @@ schema.tagKeys(bucket: "%s", measurement: "%s")`, a.bucket, tableName)
 
 	// 获取 field keys
 	fieldQuery := fmt.Sprintf(`import "influxdata/influxdb/schema"
-schema.fieldKeys(bucket: "%s", measurement: "%s")`, a.bucket, tableName)
+schema.fieldKeys(bucket: %s, measurement: %s)`, fluxString(a.bucket), fluxString(tableName))
 	result2, err := a.client.QueryAPI(a.org).Query(ctx, fieldQuery)
 	if err != nil {
 		return schema, fmt.Errorf("InfluxDB: 查询 field keys 失败: %w", err)
@@ -133,13 +136,13 @@ schema.fieldKeys(bucket: "%s", measurement: "%s")`, a.bucket, tableName)
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	// 使用 pivot 后的查询计数，避免每个 field 单独计数导致行数虚高
-	query := fmt.Sprintf(`from(bucket: "%s")
+	query := fmt.Sprintf(`from(bucket: %s)
   |> range(start: 0)
-  |> filter(fn: (r) => r._measurement == "%s")
+  |> filter(fn: (r) => r._measurement == %s)
   |> group(columns: ["_time"])
   |> count()
   |> group()
-  |> sum()`, a.bucket, tableName)
+  |> sum()`, fluxString(a.bucket), fluxString(tableName))
 	result, err := a.client.QueryAPI(a.org).Query(ctx, query)
 	if err != nil {
 		return 0, fmt.Errorf("InfluxDB: 获取行数失败: %w", err)
@@ -290,19 +293,25 @@ func (a *Adapter) GenerateCreateTableDDL(table types.TableSchema) (string, error
 }
 
 func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
-	return fmt.Sprintf(`from(bucket: "%s") |> range(start: 0) |> filter(fn: (r) => r._measurement == "%s") |> delete()`, a.bucket, tableName), nil
+	return fmt.Sprintf(`from(bucket: %s) |> range(start: 0) |> filter(fn: (r) => r._measurement == %s) |> delete()`, fluxString(a.bucket), fluxString(tableName)), nil
 }
 
 // ReadData 读取数据。
 // InfluxDB Flux 返回的是列式数据（每个 field 一条记录），
 // 需要 pivot 为行式数据（每个时间点一行，field 作为列）。
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
-	query := fmt.Sprintf(`from(bucket: "%s")
+	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
+		return nil, fmt.Errorf("InfluxDB: invalid pagination: %w", err)
+	}
+	if limit <= 0 {
+		return nil, nil
+	}
+	query := fmt.Sprintf(`from(bucket: %s)
   |> range(start: 0)
-  |> filter(fn: (r) => r._measurement == "%s")
+  |> filter(fn: (r) => r._measurement == %s)
   |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")
   |> drop(columns: ["_start", "_stop", "_measurement"])
-  |> limit(n: %d, offset: %d)`, a.bucket, tableName, limit, offset)
+  |> limit(n: %d, offset: %d)`, fluxString(a.bucket), fluxString(tableName), limit, offset)
 	result, err := a.client.QueryAPI(a.org).Query(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("InfluxDB: 查询数据失败: %w", err)
@@ -328,18 +337,21 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 }
 
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
 	startTime := "0"
 	if lastKey != nil {
 		if t, ok := lastKey.(time.Time); ok {
 			startTime = t.Format(time.RFC3339Nano)
 		}
 	}
-	query := fmt.Sprintf(`from(bucket: "%s")
+	query := fmt.Sprintf(`from(bucket: %s)
   |> range(start: %s)
-  |> filter(fn: (r) => r._measurement == "%s")
+  |> filter(fn: (r) => r._measurement == %s)
   |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")
   |> drop(columns: ["_start", "_stop", "_measurement"])
-  |> limit(n: %d)`, a.bucket, startTime, tableName, limit)
+  |> limit(n: %d)`, fluxString(a.bucket), startTime, fluxString(tableName), limit)
 	result, err := a.client.QueryAPI(a.org).Query(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("InfluxDB: 查询数据失败: %w", err)
@@ -442,6 +454,11 @@ func (a *Adapter) GenerateRoutineDDL(routine types.RoutineMeta, targetDialect ty
 }
 
 // isTagColumn 判断列是否为 tag 类型（InfluxDB 中 tag 为字符串索引列）
+// fluxString quotes a Flux string literal to prevent query syntax injection.
+func fluxString(value string) string {
+	return strconv.Quote(value)
+}
+
 func isTagColumn(colName string) bool {
 	// 约定：列名以 _tag_ 开头或为常见 tag 名
 	return strings.HasPrefix(colName, "tag_") || colName == "host" || colName == "region"
