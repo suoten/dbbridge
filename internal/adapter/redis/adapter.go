@@ -688,39 +688,53 @@ func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	}
 
 	// Keep memory and individual Redis requests bounded even when a backup
-	// contains millions of keys. SCAN may return duplicates; deleting a key
-	// more than once is harmless and avoids an unbounded de-duplication map.
-	iter := a.client.Scan(ctx, 0, backupName+":*", 1000).Iterator()
-	batch := make([]string, 0, redisBackupDeleteBatchSize)
+	// contains millions of keys. Repeat complete SCAN passes until one finds
+	// no keys: deleting during SCAN can otherwise cause keys to be skipped
+	// when Redis rehashes or shrinks its keyspace.
+	pattern := backupName + ":*"
 	deleted := 0
-	flush := func() error {
-		if len(batch) == 0 {
+	for {
+		cursor := uint64(0)
+		foundInPass := 0
+		batch := make([]string, 0, redisBackupDeleteBatchSize)
+		flush := func() error {
+			if len(batch) == 0 {
+				return nil
+			}
+			if err := a.client.Del(ctx, batch...).Err(); err != nil {
+				return fmt.Errorf("Redis: delete backup %q failed after %d keys were submitted: %w", backupName, deleted, err)
+			}
+			deleted += len(batch)
+			batch = batch[:0]
 			return nil
 		}
-		if err := a.client.Del(ctx, batch...).Err(); err != nil {
-			return fmt.Errorf("Redis: delete backup %q failed after %d keys were submitted: %w", backupName, deleted, err)
-		}
-		deleted += len(batch)
-		batch = batch[:0]
-		return nil
-	}
-	for iter.Next(ctx) {
-		batch = append(batch, iter.Val())
-		if len(batch) == cap(batch) {
-			if err := flush(); err != nil {
-				return err
+		for {
+			keys, nextCursor, err := a.client.Scan(ctx, cursor, pattern, 1000).Result()
+			if err != nil {
+				return fmt.Errorf("Redis: scan backup %q for deletion failed after %d keys were deleted: %w", backupName, deleted, err)
+			}
+			foundInPass += len(keys)
+			for _, key := range keys {
+				batch = append(batch, key)
+				if len(batch) == redisBackupDeleteBatchSize {
+					if err := flush(); err != nil {
+						return err
+					}
+				}
+			}
+			cursor = nextCursor
+			if cursor == 0 {
+				break
 			}
 		}
+		if err := flush(); err != nil {
+			return err
+		}
+		if foundInPass == 0 {
+			return nil
+		}
 	}
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("Redis: scan backup %q for deletion failed after %d keys were deleted: %w", backupName, deleted, err)
-	}
-	if err := flush(); err != nil {
-		return err
-	}
-	return nil
 }
-
 func (a *Adapter) GenerateCreateTableDDL(table types.TableSchema) (string, error) {
 	return fmt.Sprintf("-- Redis: 键值存储无需建表 DDL（前缀 %s）", table.Name), nil
 }
