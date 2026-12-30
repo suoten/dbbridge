@@ -492,6 +492,7 @@ func (a *App) RestoreAllTables(req RestoreRequest) RestoreAllResult {
 	status := "success"
 	if r.FailedCount > 0 || r.CancelledCount > 0 { status = "partial" }
 	if r.SuccessCount == 0 && r.FailedCount > 0 { status = "failed" }
+	if len(r.Warnings) > 0 && r.FailedCount == 0 && r.CancelledCount == 0 { status = "warning" }
 	details := fmt.Sprintf("成功 %d，失败 %d，取消 %d", r.SuccessCount, r.FailedCount, r.CancelledCount)
 	if len(r.Warnings) > 0 { details += "；警告: " + strings.Join(r.Warnings, "；") }
 	if len(r.FailedItems) > 0 { details += "；失败明细: " + strings.Join(r.FailedItems, "；") }

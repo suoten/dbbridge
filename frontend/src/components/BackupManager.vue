@@ -445,6 +445,57 @@ onMounted(() => {
   background: var(--color-danger-light);
 }
 
+.bm-audit {
+  border-top: 1px solid var(--color-border);
+  padding: 14px 18px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bm-audit-item {
+  padding: 9px 10px;
+  border: 1px solid var(--color-border-light);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bm-audit-main,
+.bm-audit-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+}
+
+.bm-audit-main strong {
+  font-size: 12px;
+  color: var(--color-text);
+  flex-shrink: 0;
+}
+
+.bm-audit-main span,
+.bm-audit-meta {
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+  overflow-wrap: anywhere;
+}
+
+.bm-audit-result {
+  font-size: 11px;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.bm-audit-result.success { color: var(--color-success); }
+.bm-audit-result.warning,
+.bm-audit-result.partial { color: var(--color-warning); }
+.bm-audit-result.failed { color: var(--color-danger); }
+
 /* Empty */
 .bm-empty {
   padding: 36px 20px;
