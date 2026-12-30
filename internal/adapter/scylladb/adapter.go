@@ -146,7 +146,9 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 			}
 			columns = append(columns, col)
 		}
-		iter.Close()
+		if err := iter.Close(); err != nil {
+			return schema, fmt.Errorf("ScyllaDB: 读取表结构失败: %w", err)
+		}
 		if len(columns) > 0 {
 			break
 		}
@@ -179,14 +181,24 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 					columns = append(columns, col)
 				}
 			}
-			iter2.Close()
+			if err := iter2.Close(); err != nil {
+				return schema, fmt.Errorf("ScyllaDB: 大小写不敏感读取表结构失败: %w", err)
+			}
 			if len(columns) > 0 {
 				break
 			}
 		}
 		if attempt < 2 {
-			a.session.AwaitSchemaAgreement(ctx)
-			time.Sleep(time.Second)
+			if err := a.session.AwaitSchemaAgreement(ctx); err != nil {
+				return schema, fmt.Errorf("ScyllaDB: 等待 Schema 同步失败: %w", err)
+			}
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return schema, ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 	schema.Columns = columns
