@@ -1126,7 +1126,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		return nil
 	}
 
-	for i, row := range rows {
+	for _, row := range rows {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("Redis: 写入已取消（已提交 %d/%d 行）: %w", processed, len(rows), err)
 		}
@@ -1196,7 +1196,6 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 				return err
 			}
 		}
-		_ = i
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("Redis: 写入已取消（已提交 %d/%d 行）: %w", processed, len(rows), err)
