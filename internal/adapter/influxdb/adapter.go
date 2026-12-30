@@ -225,19 +225,20 @@ func (a *Adapter) copyMeasurement(ctx context.Context, sourceName, destinationNa
 			var ts time.Time
 			for k, v := range row {
 				if k == "time" {
-					if t, ok := v.(time.Time); ok {
-						ts = t
+					ts, err = influxTimestamp(v)
+					if err != nil {
+						return copied, fmt.Errorf("InfluxDB: source %q returned invalid timestamp: %w", sourceName, err)
 					}
 				} else if tagCols[k] || isTagColumn(k) {
-					if s, ok := v.(string); ok {
-						tags[k] = s
+					if v != nil {
+						tags[k] = fmt.Sprint(v)
 					}
 				} else {
 					fields[k] = v
 				}
 			}
 			if ts.IsZero() {
-				ts = time.Now()
+				return copied, fmt.Errorf("InfluxDB: source %q row has no timestamp", sourceName)
 			}
 			if err := writeAPI.WritePoint(ctx, write.NewPoint(destinationName, tags, fields, ts)); err != nil {
 				return copied, fmt.Errorf("InfluxDB: write %q point to %q: %w", sourceName, destinationName, err)
@@ -339,9 +340,11 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 	}
 	startTime := "0"
 	if lastKey != nil {
-		if t, ok := lastKey.(time.Time); ok {
-			startTime = t.Format(time.RFC3339Nano)
+		timestamp, err := influxTimestamp(lastKey)
+		if err != nil {
+			return nil, fmt.Errorf("InfluxDB: keyset 游标必须是有效时间戳: %w", err)
 		}
+		startTime = timestamp.Format(time.RFC3339Nano)
 	}
 	query := fmt.Sprintf(`from(bucket: %s)
   |> range(start: %s)
