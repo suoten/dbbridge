@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -176,16 +177,18 @@ func tdengineDescribeLength(value any) (int, bool) {
 	}
 }
 
-func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.TableSchema, error) {
-	schema := types.TableSchema{Name: tableName}
+func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (schema types.TableSchema, retErr error) {
+	schema = types.TableSchema{Name: tableName}
 
-	// TDengine DESCRIBE 返回: field | type | length | note
-	// 不同版本可能返回不同列数，使用动态列扫描提高兼容性
+	// DESCRIBE returns field | type | length | note. Scan dynamically because
+	// supported TDengine versions expose different result column counts.
 	rows, err := a.db.QueryContext(ctx, fmt.Sprintf("DESCRIBE `%s`", escapeIdent(tableName)))
 	if err != nil {
 		return schema, fmt.Errorf("TDengine: describe table failed: %w", err)
 	}
-	defer rows.Close()
+	defer func() {
+		retErr = errors.Join(retErr, rows.Close())
+	}()
 
 	colNames, err := rows.Columns()
 	if err != nil {
@@ -195,7 +198,6 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		return schema, fmt.Errorf("TDengine: DESCRIBE returned %d columns; expected at least field and type", len(colNames))
 	}
 
-	var columns []types.ColumnMeta
 	var pkCols []string
 	for rows.Next() {
 		values := make([]any, len(colNames))
@@ -210,37 +212,34 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		colName := tdengineDescribeText(values[0])
 		dataType := tdengineDescribeText(values[1])
 		if colName == "" || dataType == "" {
-			continue
+			return schema, fmt.Errorf("TDengine: DESCRIBE returned an incomplete column definition")
 		}
 
 		col := types.ColumnMeta{
-			Name:     colName,
-			DataType: dataType,
-			BaseType: strings.ToUpper(dataType),
-			Nullable: true,
+			Name: colName, DataType: dataType,
+			BaseType: strings.ToUpper(dataType), Nullable: true,
 		}
 		if len(values) > 2 {
 			if length, ok := tdengineDescribeLength(values[2]); ok {
 				col.Length = &length
 			}
 		}
-
-		// 第三列可能是 length，第四列可能是 note
 		if len(values) > 3 && strings.EqualFold(tdengineDescribeText(values[3]), "TAG") {
 			col.Comment = "TAG"
 		}
-
 		if strings.Contains(strings.ToLower(dataType), "timestamp") {
 			col.IsPrimaryKey = true
 			col.Nullable = false
 			pkCols = append(pkCols, colName)
 		}
-		columns = append(columns, col)
+		schema.Columns = append(schema.Columns, col)
 	}
 	if err := rows.Err(); err != nil {
 		return schema, fmt.Errorf("TDengine: iterate columns failed: %w", err)
 	}
-	schema.Columns = columns
+	if len(schema.Columns) == 0 {
+		return schema, fmt.Errorf("TDengine: DESCRIBE returned no columns")
+	}
 	if len(pkCols) > 0 {
 		schema.Indexes = append(schema.Indexes, types.IndexMeta{
 			Name: "PRIMARY", Columns: pkCols, IsUnique: true, IsPrimary: true,
