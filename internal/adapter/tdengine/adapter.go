@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -686,6 +687,12 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 }
 
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
+		return nil, fmt.Errorf("TDengine: 分页参数无效: %w", err)
+	}
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("TDengine: get schema failed: %w", err)
@@ -696,6 +703,9 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 }
 
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("TDengine: get schema failed: %w", err)
