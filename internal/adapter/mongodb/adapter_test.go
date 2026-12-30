@@ -3,8 +3,10 @@ package mongodb
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
 func TestMongoIndexDocumentValuePreservesCompoundKeyOrder(t *testing.T) {
@@ -67,5 +69,29 @@ func TestAppendMongoSchemaFieldPreservesFirstSeenOrder(t *testing.T) {
 	}
 	if got := fieldTypes["created_at"]; got != bsonTypeToSQL("2026-12-30") {
 		t.Fatalf("created_at type changed on duplicate: got %q", got)
+	}
+}
+
+func TestBSONDateTimeSchemaType(t *testing.T) {
+	if got := bsonTypeToSQL(primitive.DateTime(0)); got != "DATETIME" {
+		t.Fatalf("BSON Date schema type = %q, want DATETIME", got)
+	}
+}
+
+func TestNormalizeBSONDateTimePreservesMilliseconds(t *testing.T) {
+	wantTime := time.Date(2026, 12, 30, 14, 15, 16, 123000000, time.UTC)
+	got := normalizeBSONValue(primitive.NewDateTimeFromTime(wantTime))
+	want := "2026-12-30 14:15:16.123"
+	if got != want {
+		t.Fatalf("normalized BSON Date = %#v, want %q", got, want)
+	}
+}
+
+func TestNormalizeTimePreservesSubsecondPrecision(t *testing.T) {
+	value := time.Date(2026, 12, 30, 14, 15, 16, 123456789, time.UTC)
+	got := normalizeBSONValue(value)
+	want := "2026-12-30 14:15:16.123456789"
+	if got != want {
+		t.Fatalf("normalized time.Time = %#v, want %q", got, want)
 	}
 }
