@@ -353,8 +353,24 @@ func validateTDengineStagedRestoreCounts(backupBefore, backupAfter, staged int64
 	return nil
 }
 
+const tdengineMaxTableNameBytes = 192
+
+func tdengineBackupIdentifier(tableName, timestamp string) (string, error) {
+	if tableName == "" {
+		return "", fmt.Errorf("TDengine: backup source table name must not be empty")
+	}
+	backupName := fmt.Sprintf("_bak_%s_%s", tableName, timestamp)
+	if size := len([]byte(backupName)); size > tdengineMaxTableNameBytes {
+		return "", fmt.Errorf("TDengine: generated backup table name for %q is %d bytes; maximum is %d bytes", tableName, size, tdengineMaxTableNameBytes)
+	}
+	return backupName, nil
+}
+
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	backupName := fmt.Sprintf("_bak_%s_%s", tableName, formatTDengineBackupTimestamp(time.Now()))
+	backupName, err := tdengineBackupIdentifier(tableName, formatTDengineBackupTimestamp(time.Now()))
+	if err != nil {
+		return "", err
+	}
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(backupName), escapeIdent(tableName))); err != nil {
 		return "", fmt.Errorf("TDengine: create backup for %q failed: %w", tableName, err)
 	}

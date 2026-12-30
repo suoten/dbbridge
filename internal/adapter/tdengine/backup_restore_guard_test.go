@@ -224,3 +224,29 @@ func TestValidateTDengineRestoreSchemaChecksColumnLength(t *testing.T) {
 		t.Fatal("missing BINARY length metadata must be rejected")
 	}
 }
+
+func TestTDengineBackupIdentifierEnforcesByteLimit(t *testing.T) {
+	const timestamp = "20261230_021112_123456789"
+	fixedOverhead := len([]byte("_bak__" + timestamp))
+	maxSourceBytes := tdengineMaxTableNameBytes - fixedOverhead
+
+	atLimit := strings.Repeat("t", maxSourceBytes)
+	name, err := tdengineBackupIdentifier(atLimit, timestamp)
+	if err != nil {
+		t.Fatalf("backup identifier at byte limit rejected: %v", err)
+	}
+	if got := len([]byte(name)); got != tdengineMaxTableNameBytes {
+		t.Fatalf("backup identifier length = %d, want %d", got, tdengineMaxTableNameBytes)
+	}
+
+	tooLong := strings.Repeat("t", maxSourceBytes+1)
+	if _, err := tdengineBackupIdentifier(tooLong, timestamp); err == nil {
+		t.Fatal("backup identifier exceeding TDengine byte limit must be rejected")
+	}
+	if _, err := tdengineBackupIdentifier(strings.Repeat("表", maxSourceBytes/3+1), timestamp); err == nil {
+		t.Fatal("multibyte table name exceeding TDengine byte limit must be rejected")
+	}
+	if _, err := tdengineBackupIdentifier("", timestamp); err == nil {
+		t.Fatal("empty source table name must be rejected")
+	}
+}
