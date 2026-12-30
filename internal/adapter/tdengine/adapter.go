@@ -237,6 +237,21 @@ func validateTDengineRestoredRowCount(expected, actual int64) error {
 	return nil
 }
 
+func validateTDengineRestoreSchema(expected, actual types.TableSchema) error {
+	if len(expected.Columns) == 0 || len(actual.Columns) == 0 {
+		return fmt.Errorf("TDengine: restore schema inspection returned no columns (expected=%d actual=%d)", len(expected.Columns), len(actual.Columns))
+	}
+	if len(expected.Columns) != len(actual.Columns) {
+		return fmt.Errorf("TDengine: restored schema column count mismatch (expected=%d actual=%d)", len(expected.Columns), len(actual.Columns))
+	}
+	for i, want := range expected.Columns {
+		got := actual.Columns[i]
+		if want.Name != got.Name || !strings.EqualFold(strings.TrimSpace(want.DataType), strings.TrimSpace(got.DataType)) || (want.Comment == "TAG") != (got.Comment == "TAG") {
+			return fmt.Errorf("TDengine: restored schema mismatch at column %d (expected %q %q tag=%t, actual %q %q tag=%t)", i, want.Name, want.DataType, want.Comment == "TAG", got.Name, got.DataType, got.Comment == "TAG")
+		}
+	}
+	return nil
+}
 func validateTDengineStagedRestoreCounts(backupBefore, backupAfter, staged int64) error {
 	if backupBefore < 0 || backupAfter < 0 || staged < 0 {
 		return fmt.Errorf("TDengine: restore row counts must not be negative")
@@ -297,6 +312,10 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return cause
 	}
 
+	backupSchema, err := a.GetTableSchema(ctx, backupName)
+	if err != nil {
+		return fmt.Errorf("TDengine: inspect backup schema %q failed; target %q was not changed: %w", backupName, originalName, err)
+	}
 	backupRowsBefore, err := a.GetRowCount(ctx, backupName)
 	if err != nil {
 		return fmt.Errorf("TDengine: count backup %q before staging failed; target %q was not changed: %w", backupName, originalName, err)
@@ -320,6 +339,13 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if err := validateTDengineStagedRestoreCounts(backupRowsBefore, backupRowsAfter, stagedRows); err != nil {
 		return cleanupStaging(fmt.Errorf("%w; target %q was not changed", err, originalName))
 	}
+	stagedSchema, err := a.GetTableSchema(ctx, stagingName)
+	if err != nil {
+		return cleanupStaging(fmt.Errorf("TDengine: inspect staged restore schema %q failed; target %q was not changed: %w", stagingName, originalName, err))
+	}
+	if err := validateTDengineRestoreSchema(backupSchema, stagedSchema); err != nil {
+		return cleanupStaging(fmt.Errorf("%w; target %q was not changed", err, originalName))
+	}
 
 	// A successful CREATE TABLE AS SELECT is not guaranteed after DROP TABLE.
 	// Preserve the current target independently so a failed replacement can be
@@ -335,6 +361,10 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		if err != nil {
 			return cleanupStaging(fmt.Errorf("TDengine: generate target rollback staging name failed; target %q was not changed: %w", originalName, err))
 		}
+		targetSchema, schemaErr := a.GetTableSchema(ctx, originalName)
+		if schemaErr != nil {
+			return cleanupStaging(fmt.Errorf("TDengine: inspect target schema %q before replacement failed; target was not changed: %w", originalName, schemaErr))
+		}
 		targetRows, err = a.GetRowCount(ctx, originalName)
 		if err != nil {
 			return cleanupStaging(fmt.Errorf("TDengine: count target %q before replacement failed; target was not changed: %w", originalName, err))
@@ -343,6 +373,13 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 			// As with every remote DDL, a transport failure cannot establish
 			// whether CREATE committed. Report the possible snapshot name.
 			return cleanupStaging(fmt.Errorf("TDengine: preserve target %q before replacement returned an ambiguous error; target was not changed; rollback snapshot may exist as %q: %w", originalName, rollbackName, err))
+		}
+		rollbackSchema, schemaErr := a.GetTableSchema(ctx, rollbackName)
+		if schemaErr != nil {
+			return fmt.Errorf("TDengine: inspect rollback snapshot schema %q failed; target %q was not changed; snapshot retained: %w", rollbackName, originalName, schemaErr)
+		}
+		if schemaErr := validateTDengineRestoreSchema(targetSchema, rollbackSchema); schemaErr != nil {
+			return fmt.Errorf("%w; target %q was not changed; rollback snapshot retained in %q", schemaErr, originalName, rollbackName)
 		}
 		rollbackRows, countErr := a.GetRowCount(ctx, rollbackName)
 		if countErr != nil {
@@ -364,6 +401,13 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		defer cancel()
 		if _, err := a.db.ExecContext(rollbackCtx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(originalName), escapeIdent(rollbackName))); err != nil {
 			return fmt.Errorf("%w; restoring previous target %q failed: %v; rollback snapshot retained in %q", cause, originalName, err, rollbackName)
+		}
+		restoredSchema, schemaErr := a.GetTableSchema(rollbackCtx, originalName)
+		if schemaErr != nil {
+			return fmt.Errorf("%w; previous target %q was recreated but its schema could not be verified: %v; rollback snapshot retained in %q", cause, originalName, schemaErr, rollbackName)
+		}
+		if schemaErr := validateTDengineRestoreSchema(rollbackSchema, restoredSchema); schemaErr != nil {
+			return fmt.Errorf("%w; previous target %q was recreated but schema verification failed: %v; rollback snapshot retained in %q", cause, originalName, schemaErr, rollbackName)
 		}
 		restoredCount, err := a.GetRowCount(rollbackCtx, originalName)
 		if err != nil {
@@ -390,6 +434,13 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	}
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(originalName), escapeIdent(stagingName))); err != nil {
 		return restoreOriginal(fmt.Errorf("TDengine: recreate target %q failed: %w", originalName, err))
+	}
+	restoredSchema, err := a.GetTableSchema(ctx, originalName)
+	if err != nil {
+		return restoreOriginal(fmt.Errorf("TDengine: inspect recreated target schema %q failed: %w", originalName, err))
+	}
+	if err := validateTDengineRestoreSchema(stagedSchema, restoredSchema); err != nil {
+		return restoreOriginal(err)
 	}
 	restoredRows, err := a.GetRowCount(ctx, originalName)
 	if err != nil {

@@ -121,3 +121,17 @@ func TestTDenginePostCommitCleanupWarningIsClassifiedAsCommitted(t *testing.T) {
 		t.Fatal("wrapped cleanup cause must remain discoverable")
 	}
 }
+
+func TestValidateTDengineRestoreSchema(t *testing.T) {
+	base := types.TableSchema{Columns: []types.ColumnMeta{{Name: "ts", DataType: "TIMESTAMP"}, {Name: "temperature", DataType: "FLOAT"}, {Name: "location", DataType: "BINARY", Comment: "TAG"}}}
+	tests := []struct { name string; actual types.TableSchema; wantErr bool }{
+		{name: "same schema", actual: base},
+		{name: "case insensitive types", actual: types.TableSchema{Columns: []types.ColumnMeta{{Name: "ts", DataType: "timestamp"}, {Name: "temperature", DataType: "float"}, {Name: "location", DataType: "binary", Comment: "TAG"}}}},
+		{name: "column missing", actual: types.TableSchema{Columns: base.Columns[:2]}, wantErr: true},
+		{name: "column order changed", actual: types.TableSchema{Columns: []types.ColumnMeta{{Name: "temperature", DataType: "FLOAT"}, {Name: "ts", DataType: "TIMESTAMP"}, {Name: "location", DataType: "BINARY", Comment: "TAG"}}}, wantErr: true},
+		{name: "type changed", actual: types.TableSchema{Columns: []types.ColumnMeta{{Name: "ts", DataType: "TIMESTAMP"}, {Name: "temperature", DataType: "DOUBLE"}, {Name: "location", DataType: "BINARY", Comment: "TAG"}}}, wantErr: true},
+		{name: "tag marker changed", actual: types.TableSchema{Columns: []types.ColumnMeta{{Name: "ts", DataType: "TIMESTAMP"}, {Name: "temperature", DataType: "FLOAT"}, {Name: "location", DataType: "BINARY"}}}, wantErr: true},
+		{name: "empty schema", actual: types.TableSchema{}, wantErr: true}
+	}
+	for _, tt := range tests { t.Run(tt.name, func(t *testing.T) { err := validateTDengineRestoreSchema(base, tt.actual); if (err != nil) != tt.wantErr { t.Fatalf("validateTDengineRestoreSchema() error = %v, wantErr %v", err, tt.wantErr) } }) }
+}
