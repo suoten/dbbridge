@@ -360,6 +360,28 @@ type redisBackupEntry struct {
 	expiresAtUnix int64
 }
 
+// A single Lua promotion is required to preserve all-or-nothing restore
+// semantics. Bound both sides of the promotion rather than splitting it into
+// multiple scripts that could leave a partially restored keyspace.
+const redisRestoreMaxKeys = 5000
+const redisRestoreMaxPromotionItems = 5000
+
+func validateRedisRestorePromotionSize(backupCount, staleCount int) error {
+	if backupCount <= 0 {
+		return fmt.Errorf("Redis: backup contains no keys; refusing to replace target")
+	}
+	if backupCount > redisRestoreMaxKeys {
+		return fmt.Errorf("Redis: backup contains %d keys, exceeding the atomic restore limit of %d", backupCount, redisRestoreMaxKeys)
+	}
+	if staleCount < 0 || staleCount > redisRestoreMaxKeys {
+		return fmt.Errorf("Redis: target contains an invalid or excessive stale-key count %d (limit %d)", staleCount, redisRestoreMaxKeys)
+	}
+	if backupCount+staleCount > redisRestoreMaxPromotionItems {
+		return fmt.Errorf("Redis: atomic restore would process %d keys (backup %d + stale %d), exceeding the safe limit of %d", backupCount+staleCount, backupCount, staleCount, redisRestoreMaxPromotionItems)
+	}
+	return nil
+}
+
 func (a *Adapter) scanKeys(ctx context.Context, pattern string) ([]string, error) {
 	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
 	var keys []string
@@ -370,6 +392,35 @@ func (a *Adapter) scanKeys(ctx context.Context, pattern string) ([]string, error
 		return nil, fmt.Errorf("Redis: scan %q failed: %w", pattern, err)
 	}
 	return uniqueSortedRedisKeys(keys), nil
+}
+
+// scanKeysLimited bounds restore metadata before staging or promotion. SCAN
+// may return duplicate keys, so enforce the limit on unique names only.
+func (a *Adapter) scanKeysLimited(ctx context.Context, pattern string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("Redis: invalid key scan limit %d", limit)
+	}
+	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
+	seen := make(map[string]struct{}, limit)
+	for iter.Next(ctx) {
+		key := iter.Val()
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		if len(seen) > limit {
+			return nil, fmt.Errorf("Redis: %q contains more than %d unique keys; refusing restore to preserve atomic promotion safety", pattern, limit)
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("Redis: scan %q failed: %w", pattern, err)
+	}
+	keys := make([]string, 0, len(seen))
+	for key := range seen {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys, nil
 }
 
 // uniqueSortedRedisKeys removes duplicates that Redis SCAN may return while
@@ -396,7 +447,7 @@ func redisDumpSHA1(dump string) string {
 }
 
 func (a *Adapter) stageBackupEntries(ctx context.Context, backupName, targetName, stagingPrefix string) (entries []redisBackupEntry, stagingKeys []string, stageErr error) {
-	keys, err := a.scanKeys(ctx, backupName+":*")
+	keys, err := a.scanKeysLimited(ctx, backupName+":*", redisRestoreMaxKeys)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -691,7 +742,7 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 
 	// Snapshot the current target keys. Lua rechecks these exact payloads before
 	// promotion, preventing concurrent writers from being silently overwritten.
-	targetKeys, err := a.scanKeys(ctx, originalName+":*")
+	targetKeys, err := a.scanKeysLimited(ctx, originalName+":*", redisRestoreMaxKeys)
 	if err != nil {
 		if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
 			return fmt.Errorf("Redis: scan target keys before restore failed; live keys were not changed: %w (staging cleanup failed: %v)", err, cleanupErr)
@@ -724,6 +775,12 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 		}
 	}
 	sort.Strings(stale)
+	if err := validateRedisRestorePromotionSize(len(entries), len(stale)); err != nil {
+		if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
+			return fmt.Errorf("%w (staging cleanup failed: %v)", err, cleanupErr)
+		}
+		return err
+	}
 
 	// Every desired target is checked too, including keys absent during SCAN:
 	// if another client creates one before promotion, the restore is rejected.
