@@ -261,7 +261,7 @@ const (
 )
 
 var (
-	backupAuditCredentialPattern = regexp.MustCompile(`(?i)(["']?(?:password|passwd|pwd|token|secret|api[_-]?key)["']?\s*[:=]\s*["']?)[^"'&\s,;]+`)
+	backupAuditCredentialPattern  = regexp.MustCompile(`(?i)(["']?(?:password|passwd|pwd|token|secret|api[_-]?key)["']?\s*[:=]\s*["']?)[^"'&\s,;]+`)
 	backupAuditURLUserInfoPattern = regexp.MustCompile(`(?i)(://[^:/@\s]+:)[^@/\s]+@`)
 )
 
