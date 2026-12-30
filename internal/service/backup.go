@@ -158,7 +158,9 @@ func (s *BackupService) RestoreAllTables(ctx context.Context, config types.Conne
 			markCancelled(backupNames)
 		} else {
 			result.FailedCount = len(backupNames)
-			result.FailedItems = backupNames
+			for _, name := range backupNames {
+				result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: 连接数据库失败: %v", name, err))
+			}
 		}
 		return result
 	}

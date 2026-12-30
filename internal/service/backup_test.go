@@ -10,6 +10,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"dbbridge/internal/adapter/sqlite"
@@ -210,5 +211,64 @@ func TestSQLiteBackupVisibleInTableList(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("备份表 %s 未出现在 GetTables 结果中（备份管理页将看不到它）", backupName)
+	}
+}
+
+
+type blockingRestoreAdapter struct {
+	types.DatabaseAdapter
+	started chan struct{}
+	calls   atomic.Int32
+}
+
+func (a *blockingRestoreAdapter) Connect(context.Context, types.ConnectionConfig) error { return nil }
+func (a *blockingRestoreAdapter) Close() error { return nil }
+func (a *blockingRestoreAdapter) RestoreFromBackup(ctx context.Context, _, _ string) error {
+	a.calls.Add(1)
+	select {
+	case a.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestRestoreAllTablesStopsStartingWorkAfterInFlightCancellation(t *testing.T) {
+	const testType types.DatabaseType = "backup-cancel-test"
+	adapter := &blockingRestoreAdapter{started: make(chan struct{}, 1)}
+	types.RegisterAdapter(testType, func() types.DatabaseAdapter { return adapter })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	names := []string{
+		"_bak_users_20261229_101112",
+		"_bak_orders_20261229_101113",
+	}
+	done := make(chan RestoreResult, 1)
+	go func() {
+		done <- NewBackupService().RestoreAllTables(ctx, types.ConnectionConfig{Type: testType}, names)
+	}()
+
+	select {
+	case <-adapter.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first restore did not start")
+	}
+	cancel()
+
+	select {
+	case result := <-done:
+		if result.FailedCount != 1 || len(result.FailedItems) != 1 {
+			t.Fatalf("in-flight restore should be reported as failed, got count=%d items=%v", result.FailedCount, result.FailedItems)
+		}
+		if result.CancelledCount != 1 || len(result.CancelledItems) != 1 {
+			t.Fatalf("not-yet-started restore should be cancelled, got count=%d items=%v", result.CancelledCount, result.CancelledItems)
+		}
+		if got := adapter.calls.Load(); got != 1 {
+			t.Fatalf("RestoreFromBackup calls = %d, want exactly 1", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("batch restore did not stop after cancellation")
 	}
 }
