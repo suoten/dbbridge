@@ -6,9 +6,9 @@ package mssql
 
 import (
 	"context"
-	"errors"
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
