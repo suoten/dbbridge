@@ -3,6 +3,7 @@ package influxdb
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFluxString(t *testing.T) {
@@ -70,6 +71,33 @@ func TestInfluxRecordString(t *testing.T) {
 			}
 			if err == nil && got != tt.want {
 				t.Fatalf("influxRecordString() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestInfluxTimestamp(t *testing.T) {
+	want := time.Date(2026, 12, 30, 10, 20, 30, 123456789, time.UTC)
+	tests := []struct {
+		name    string
+		value   any
+		want    time.Time
+		wantErr bool
+	}{
+		{name: "native time", value: want, want: want},
+		{name: "RFC3339 nano", value: want.Format(time.RFC3339Nano), want: want},
+		{name: "invalid string", value: "not-a-time", wantErr: true},
+		{name: "unsupported type", value: int64(123), wantErr: true},
+		{name: "nil", value: nil, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := influxTimestamp(tt.value)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("influxTimestamp() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err == nil && !got.Equal(tt.want) {
+				t.Fatalf("influxTimestamp() = %s, want %s", got, tt.want)
 			}
 		})
 	}
