@@ -2,6 +2,8 @@ package history
 
 import (
 	"database/sql"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -93,5 +95,86 @@ func TestBackupAuditRecordsRoundTripWithoutCredentials(t *testing.T) {
 		got[0].BackupName != want.BackupName || got[0].Status != want.Status ||
 		got[0].Details != want.Details || got[0].CreatedAt != want.CreatedAt {
 		t.Fatalf("audit round trip mismatch: got %+v want %+v", got[0], want)
+	}
+}
+
+
+// TestBackupAuditRedactsCredentialsAndBoundsDetails verifies secrets are not persisted.
+func TestBackupAuditRedactsCredentialsAndBoundsDetails(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := initSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	store := &Store{db: db}
+	want := BackupAuditRecord{
+		Action: "restore", DatabaseType: "postgres",
+		Host: "postgres://admin:host-secret@db.internal:5432",
+		Details: "password=plain-secret token: bearer-secret endpoint postgres://user:url-secret@db.internal/db",
+	}
+	if err := store.SaveBackupAudit(want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetBackupAudit(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("records=%d, want 1", len(got))
+	}
+	for _, secret := range []string{"host-secret", "plain-secret", "bearer-secret", "url-secret"} {
+		if strings.Contains(got[0].Host, secret) || strings.Contains(got[0].Details, secret) {
+			t.Errorf("persisted audit contains secret %q: %+v", secret, got[0])
+		}
+	}
+	if !strings.Contains(got[0].Details, "[REDACTED]") {
+		t.Errorf("expected redaction marker in details: %q", got[0].Details)
+	}
+	long := strings.Repeat("x", backupAuditMaxDetails+100)
+	if err := store.SaveBackupAudit(BackupAuditRecord{Action: "restore", Details: long}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetBackupAudit(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len([]rune(got[0].Details)) != backupAuditMaxDetails+1 {
+		t.Errorf("truncated details rune count = %d, want %d", len([]rune(got[0].Details)), backupAuditMaxDetails+1)
+	}
+}
+
+// TestBackupAuditRetentionEnforcesAgeAndHardLimit verifies retention keeps a recent floor,
+// removes older entries, and never grows beyond the configured maximum.
+func TestBackupAuditRetentionEnforcesAgeAndHardLimit(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := initSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	store := &Store{db: db}
+	for i := 0; i < backupAuditMaxRecords+25; i++ {
+		if err := store.SaveBackupAudit(BackupAuditRecord{
+			Action: "restore", Status: "success", Details: fmt.Sprintf("event-%d", i),
+			CreatedAt: "2026-01-01T00:00:00Z",
+		}); err != nil {
+			t.Fatalf("save event %d: %v", i, err)
+		}
+	}
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM backup_audit_records").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count > backupAuditMaxRecords {
+		t.Fatalf("audit count = %d, exceeds hard limit %d", count, backupAuditMaxRecords)
+	}
+	// Even when records are older than the age limit, retain the newest 200.
+	if count < backupAuditMinRecent {
+		t.Fatalf("audit count = %d, want at least %d recent records", count, backupAuditMinRecent)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -252,19 +253,69 @@ type BackupAuditRecord struct {
 	CreatedAt    string `json:"createdAt"`
 }
 
-// SaveBackupAudit persists one backup operation audit event.
+const (
+	backupAuditMaxRecords = 2000
+	backupAuditMinRecent  = 200
+	backupAuditMaxAgeDays = 180
+	backupAuditMaxDetails = 4096
+)
+
+var (
+	backupAuditCredentialPattern = regexp.MustCompile(`(?i)(["']?(?:password|passwd|pwd|token|secret|api[_-]?key)["']?\\s*[:=]\\s*["']?)[^"'&\\s,;]+`)
+	backupAuditURLUserInfoPattern = regexp.MustCompile(`(?i)(://[^:/@\\s]+:)[^@/\\s]+@`)
+)
+
+// redactBackupAuditText removes common credential forms from audit text and bounds its size.
+func redactBackupAuditText(value string) string {
+	value = backupAuditCredentialPattern.ReplaceAllString(value, "${1}[REDACTED]")
+	value = backupAuditURLUserInfoPattern.ReplaceAllString(value, "${1}[REDACTED]@")
+	runes := []rune(value)
+	if len(runes) > backupAuditMaxDetails {
+		value = string(runes[:backupAuditMaxDetails]) + "…"
+	}
+	return value
+}
+
+// SaveBackupAudit persists one backup operation audit event and applies bounded retention.
 func (s *Store) SaveBackupAudit(record BackupAuditRecord) error {
 	if record.CreatedAt == "" {
 		record.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	_, err := s.db.Exec(`
+	record.Host = redactBackupAuditText(record.Host)
+	record.Details = redactBackupAuditText(record.Details)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("开始保存备份操作审计失败: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
 		INSERT INTO backup_audit_records
 		(action, database_type, host, database_name, backup_name, status, details, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	`, record.Action, record.DatabaseType, record.Host, record.Database, record.BackupName,
-		record.Status, record.Details, record.CreatedAt)
-	if err != nil {
+		record.Status, record.Details, record.CreatedAt); err != nil {
 		return fmt.Errorf("保存备份操作审计失败: %w", err)
+	}
+
+	// Always enforce the hard cap. Age-based cleanup retains at least the newest 200
+	// entries so clock skew or imported timestamps cannot erase the recent audit trail.
+	if _, err := tx.Exec(`
+		DELETE FROM backup_audit_records
+		WHERE id NOT IN (
+			SELECT id FROM backup_audit_records ORDER BY id DESC LIMIT ?
+		)
+		OR (
+			datetime(created_at) < datetime('now', ?)
+			AND id NOT IN (
+				SELECT id FROM backup_audit_records ORDER BY id DESC LIMIT ?
+			)
+		)
+	`, backupAuditMaxRecords, fmt.Sprintf("-%d days", backupAuditMaxAgeDays), backupAuditMinRecent); err != nil {
+		return fmt.Errorf("清理过期备份操作审计失败: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交备份操作审计失败: %w", err)
 	}
 	return nil
 }
