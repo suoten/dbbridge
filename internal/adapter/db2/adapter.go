@@ -207,29 +207,33 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		AND i.UNIQUERULE != 'P'
 		ORDER BY i.INDNAME, ic.COLSEQ
 	`, table, schemaName, schemaName)
-	if err == nil {
-		idxMap := make(map[string]*types.IndexMeta)
-		var idxOrder []string
-		for idxRows.Next() {
-			var idxName, colName, uniqueRule string
-			if err := idxRows.Scan(&idxName, &colName, &uniqueRule); err != nil {
-				break
-			}
-			if _, ok := idxMap[idxName]; !ok {
-				idxMap[idxName] = &types.IndexMeta{
-					Name:     idxName,
-					IsUnique: uniqueRule == "U",
-				}
-				idxOrder = append(idxOrder, idxName)
-			}
-			idxMap[idxName].Columns = append(idxMap[idxName].Columns, colName)
-		}
-		idxRows.Close()
-		for _, name := range idxOrder {
-			schema.Indexes = append(schema.Indexes, *idxMap[name])
-		}
+	if err != nil {
+		return schema, fmt.Errorf("IBM Db2: query secondary index metadata failed: %w", err)
 	}
-
+	idxMap := make(map[string]*types.IndexMeta)
+	var idxOrder []string
+	for idxRows.Next() {
+		var idxName, colName, uniqueness string
+		if err := idxRows.Scan(&idxName, &colName, &uniqueness); err != nil {
+			return schema, errors.Join(fmt.Errorf("IBM Db2: scan secondary index metadata failed: %w", err), idxRows.Close())
+		}
+		if _, ok := idxMap[idxName]; !ok {
+			idxMap[idxName] = &types.IndexMeta{
+				Name: idxName, IsUnique: uniqueRule == "U",
+			}
+			idxOrder = append(idxOrder, idxName)
+		}
+		idxMap[idxName].Columns = append(idxMap[idxName].Columns, colName)
+	}
+	if err := idxRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("IBM Db2: iterate secondary index metadata failed: %w", err), idxRows.Close())
+	}
+	if err := idxRows.Close(); err != nil {
+		return schema, fmt.Errorf("IBM Db2: close secondary index metadata failed: %w", err)
+	}
+	for _, name := range idxOrder {
+		schema.Indexes = append(schema.Indexes, *idxMap[name])
+	}
 	// 获取外键
 	fkRows, err := a.db.QueryContext(ctx, `
 		SELECT r.CONSTNAME, k.COLNAME, r.REFTABNAME, rk.COLNAME,
@@ -240,35 +244,40 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		WHERE r.TABNAME = UPPER(?) AND r.TABSCHEMA = CASE WHEN ? = '' THEN CURRENT SCHEMA ELSE UPPER(?) END
 		ORDER BY r.CONSTNAME, k.COLSEQ
 	`, table, schemaName, schemaName)
-	if err == nil {
-		fkMap := make(map[string]*types.ForeignKeyMeta)
-		var fkOrder []string
-		for fkRows.Next() {
-			var cname, colName, refTable, refCol string
-			var onDel, onUpd sql.NullString
-			if err := fkRows.Scan(&cname, &colName, &refTable, &refCol, &onDel, &onUpd); err != nil {
-				break
-			}
-			if _, ok := fkMap[cname]; !ok {
-				fk := &types.ForeignKeyMeta{Name: cname, RefTable: refTable}
-				if onDel.Valid {
-					fk.OnDelete = strings.ToLower(onDel.String)
-				}
-				if onUpd.Valid {
-					fk.OnUpdate = strings.ToLower(onUpd.String)
-				}
-				fkMap[cname] = fk
-				fkOrder = append(fkOrder, cname)
-			}
-			fkMap[cname].Columns = append(fkMap[cname].Columns, colName)
-			fkMap[cname].RefColumns = append(fkMap[cname].RefColumns, refCol)
-		}
-		fkRows.Close()
-		for _, name := range fkOrder {
-			schema.ForeignKeys = append(schema.ForeignKeys, *fkMap[name])
-		}
+	if err != nil {
+		return schema, fmt.Errorf("IBM Db2: query foreign key metadata failed: %w", err)
 	}
-
+	fkMap := make(map[string]*types.ForeignKeyMeta)
+	var fkOrder []string
+	for fkRows.Next() {
+		var cname, colName, refTable, refCol string
+		var onDel, onUpd sql.NullString
+		if err := fkRows.Scan(&cname, &colName, &refTable, &refCol, &onDel, &onUpd); err != nil {
+			return schema, errors.Join(fmt.Errorf("IBM Db2: scan foreign key metadata failed: %w", err), fkRows.Close())
+		}
+		if _, ok := fkMap[cname]; !ok {
+			fk := &types.ForeignKeyMeta{Name: cname, RefTable: refTable}
+			if onDel.Valid {
+				fk.OnDelete = strings.ToLower(onDel.String)
+			}
+			if onUpd.Valid {
+				fk.OnUpdate = strings.ToLower(onUpd.String)
+			}
+			fkMap[cname] = fk
+			fkOrder = append(fkOrder, cname)
+		}
+		fkMap[cname].Columns = append(fkMap[cname].Columns, colName)
+		fkMap[cname].RefColumns = append(fkMap[cname].RefColumns, refCol)
+	}
+	if err := fkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("IBM Db2: iterate foreign key metadata failed: %w", err), fkRows.Close())
+	}
+	if err := fkRows.Close(); err != nil {
+		return schema, fmt.Errorf("IBM Db2: close foreign key metadata failed: %w", err)
+	}
+	for _, name := range fkOrder {
+		schema.ForeignKeys = append(schema.ForeignKeys, *fkMap[name])
+	}
 	// 获取 CHECK 约束
 	checkRows, err := a.db.QueryContext(ctx, `
 		SELECT c.CONSTNAME, c.TEXT
