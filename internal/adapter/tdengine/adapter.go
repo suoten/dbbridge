@@ -119,15 +119,21 @@ func tdengineDescribeText(value any) string {
 
 // tdengineDescribeLength converts the DESCRIBE length field across driver return types.
 func tdengineDescribeLength(value any) (int, bool) {
+	valid := func(length int) (int, bool) {
+		if length < 0 {
+			return 0, false
+		}
+		return length, true
+	}
 	switch length := value.(type) {
 	case int:
-		return length, length >= 0
+		return valid(length)
 	case int8:
-		return int(length), length >= 0
+		return valid(int(length))
 	case int16:
-		return int(length), length >= 0
+		return valid(int(length))
 	case int32:
-		return int(length), length >= 0
+		return valid(int(length))
 	case int64:
 		if length < 0 || int64(int(length)) != length {
 			return 0, false
@@ -154,10 +160,16 @@ func tdengineDescribeLength(value any) (int, bool) {
 		return int(length), true
 	case string:
 		parsed, err := strconv.Atoi(strings.TrimSpace(length))
-		return parsed, err == nil && parsed >= 0
+		if err != nil {
+			return 0, false
+		}
+		return valid(parsed)
 	case []byte:
 		parsed, err := strconv.Atoi(strings.TrimSpace(string(length)))
-		return parsed, err == nil && parsed >= 0
+		if err != nil {
+			return 0, false
+		}
+		return valid(parsed)
 	default:
 		return 0, false
 	}
