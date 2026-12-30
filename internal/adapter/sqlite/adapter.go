@@ -2,8 +2,8 @@
 package sqlite
 
 import (
-	"errors"
 	"context"
+	"errors"
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
