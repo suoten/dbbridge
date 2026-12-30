@@ -81,13 +81,12 @@ func TestNewRedisRestoreStagingPrefix(t *testing.T) {
 	}
 }
 
-
 func TestValidateRedisRestorePromotionSize(t *testing.T) {
 	for _, tt := range []struct {
-		name       string
-		backup     int
-		stale      int
-		wantErr    bool
+		name    string
+		backup  int
+		stale   int
+		wantErr bool
 	}{
 		{name: "single key", backup: 1},
 		{name: "exact combined limit", backup: 2500, stale: 2500},
