@@ -8,6 +8,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -270,5 +271,42 @@ func TestRestoreAllTablesStopsStartingWorkAfterInFlightCancellation(t *testing.T
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("batch restore did not stop after cancellation")
+	}
+}
+
+
+type committedCleanupRestoreAdapter struct {
+	types.DatabaseAdapter
+	calls atomic.Int32
+}
+
+func (a *committedCleanupRestoreAdapter) Connect(context.Context, types.ConnectionConfig) error { return nil }
+func (a *committedCleanupRestoreAdapter) Close() error { return nil }
+func (a *committedCleanupRestoreAdapter) RestoreFromBackup(context.Context, string, string) error {
+	a.calls.Add(1)
+	return &types.RestoreCommittedError{Err: errors.New("foreign key pragma cleanup failed")}
+}
+
+func TestRestoreAllTablesReportsCommittedCleanupAsSuccessWithWarning(t *testing.T) {
+	const testType types.DatabaseType = "backup-committed-warning-test"
+	adapter := &committedCleanupRestoreAdapter{}
+	types.RegisterAdapter(testType, func() types.DatabaseAdapter { return adapter })
+
+	result := NewBackupService().RestoreAllTables(
+		context.Background(),
+		types.ConnectionConfig{Type: testType},
+		[]string{"_bak_users_20261229_101112"},
+	)
+	if result.SuccessCount != 1 || result.FailedCount != 0 {
+		t.Fatalf("committed restore should count as success, got success=%d failed=%d", result.SuccessCount, result.FailedCount)
+	}
+	if len(result.RestoredItems) != 1 || result.RestoredItems[0] != "users" {
+		t.Fatalf("restored items = %v, want [users]", result.RestoredItems)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "foreign key pragma cleanup failed") {
+		t.Fatalf("cleanup warning missing: %v", result.Warnings)
+	}
+	if got := adapter.calls.Load(); got != 1 {
+		t.Fatalf("restore calls = %d, want 1", got)
 	}
 }
