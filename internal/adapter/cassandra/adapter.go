@@ -573,7 +573,7 @@ func convertCassandraValue(val any, cassType string) any {
 }
 
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
-	return a.session.Query(sqlText).Exec()
+	return a.session.Query(sqlText).WithContext(ctx).Exec()
 }
 
 func (a *Adapter) MapType(col types.ColumnMeta) string {
