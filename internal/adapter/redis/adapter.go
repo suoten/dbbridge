@@ -919,6 +919,46 @@ func redisPageBounds(total, offset, limit int) (int, int, error) {
 	return offset, end, nil
 }
 
+// readKeyValue fetches a Redis key's type and complete value. Read failures must
+// be surfaced to callers so migrations never silently copy incomplete values.
+func (a *Adapter) readKeyValue(ctx context.Context, key string) (string, string, error) {
+	keyType, err := a.client.Type(ctx, key).Result()
+	if err != nil {
+		return "", "", err
+	}
+
+	var raw any
+	switch keyType {
+	case "string":
+		raw, err = a.client.Get(ctx, key).Result()
+	case "hash":
+		raw, err = a.client.HGetAll(ctx, key).Result()
+	case "list":
+		raw, err = a.client.LRange(ctx, key, 0, -1).Result()
+	case "set":
+		raw, err = a.client.SMembers(ctx, key).Result()
+	case "zset":
+		raw, err = a.client.ZRangeWithScores(ctx, key, 0, -1).Result()
+	default:
+		return keyType, fmt.Sprintf("(type: %s)", keyType), nil
+	}
+	if err != nil {
+		return keyType, "", err
+	}
+	if keyType == "string" {
+		value, ok := raw.(string)
+		if !ok {
+			return keyType, "", fmt.Errorf("unexpected string value type %T", raw)
+		}
+		return keyType, value, nil
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return keyType, "", fmt.Errorf("encode %s value: %w", keyType, err)
+	}
+	return keyType, string(encoded), nil
+}
+
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
 	// Match SQL pagination semantics for invalid/empty ranges before scanning Redis.
 	if offset < 0 {
@@ -957,46 +997,9 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 
 	var result []types.Row
 	for _, key := range keys {
-		keyType, _ := a.client.Type(ctx, key).Result()
-		var value string
-		switch keyType {
-		case "string":
-			value, _ = a.client.Get(ctx, key).Result()
-		case "hash":
-			// 保留多字段结构：序列化为 JSON
-			hashVal, _ := a.client.HGetAll(ctx, key).Result()
-			if b, err := json.Marshal(hashVal); err == nil {
-				value = string(b)
-			} else {
-				value = fmt.Sprintf("%v", hashVal)
-			}
-		case "list":
-			listVal, _ := a.client.LRange(ctx, key, 0, -1).Result()
-			if b, err := json.Marshal(listVal); err == nil {
-				value = string(b)
-			} else {
-				value = strings.Join(listVal, ",")
-			}
-		case "set":
-			setVal, _ := a.client.SMembers(ctx, key).Result()
-			if b, err := json.Marshal(setVal); err == nil {
-				value = string(b)
-			} else {
-				value = strings.Join(setVal, ",")
-			}
-		case "zset":
-			zsetVal, _ := a.client.ZRangeWithScores(ctx, key, 0, -1).Result()
-			if b, err := json.Marshal(zsetVal); err == nil {
-				value = string(b)
-			} else {
-				zsetStr := make([]string, len(zsetVal))
-				for i, z := range zsetVal {
-					zsetStr[i] = fmt.Sprintf("%v:%v", z.Member, z.Score)
-				}
-				value = strings.Join(zsetStr, ",")
-			}
-		default:
-			value = fmt.Sprintf("(type: %s)", keyType)
+		keyType, value, err := a.readKeyValue(ctx, key)
+		if err != nil {
+			return result, fmt.Errorf("Redis: read key %q: %w", key, err)
 		}
 		result = append(result, types.Row{
 			"key":   key,
@@ -1011,6 +1014,9 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 }
 
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
 	// Redis key 无确定性顺序，先排序再做 keyset 分页
 	pattern := redisPrefixScanPattern(tableName)
 	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
@@ -1049,45 +1055,9 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 
 	var result []types.Row
 	for _, key := range keys {
-		keyType, _ := a.client.Type(ctx, key).Result()
-		var value string
-		switch keyType {
-		case "string":
-			value, _ = a.client.Get(ctx, key).Result()
-		case "hash":
-			hashVal, _ := a.client.HGetAll(ctx, key).Result()
-			if b, err := json.Marshal(hashVal); err == nil {
-				value = string(b)
-			} else {
-				value = fmt.Sprintf("%v", hashVal)
-			}
-		case "list":
-			listVal, _ := a.client.LRange(ctx, key, 0, -1).Result()
-			if b, err := json.Marshal(listVal); err == nil {
-				value = string(b)
-			} else {
-				value = strings.Join(listVal, ",")
-			}
-		case "set":
-			setVal, _ := a.client.SMembers(ctx, key).Result()
-			if b, err := json.Marshal(setVal); err == nil {
-				value = string(b)
-			} else {
-				value = strings.Join(setVal, ",")
-			}
-		case "zset":
-			zsetVal, _ := a.client.ZRangeWithScores(ctx, key, 0, -1).Result()
-			if b, err := json.Marshal(zsetVal); err == nil {
-				value = string(b)
-			} else {
-				zsetStr := make([]string, len(zsetVal))
-				for i, z := range zsetVal {
-					zsetStr[i] = fmt.Sprintf("%v:%v", z.Member, z.Score)
-				}
-				value = strings.Join(zsetStr, ",")
-			}
-		default:
-			value = fmt.Sprintf("(type: %s)", keyType)
+		keyType, value, err := a.readKeyValue(ctx, key)
+		if err != nil {
+			return result, fmt.Errorf("Redis: read key %q: %w", key, err)
 		}
 		result = append(result, types.Row{
 			"key":   key,
