@@ -92,7 +92,6 @@ async function restoreOne(backup: BackupItem) {
         : { type: 'success', text: `已回滚: ${backup.originalName}（从 ${backup.backupName} 恢复）` }
       emit('restored', backup.originalName)
       await loadBackups(true)
-      await loadAudit()
     } else {
       message.value = { type: 'error', text: result.error || '回滚失败' }
     }
@@ -100,6 +99,7 @@ async function restoreOne(backup: BackupItem) {
     message.value = { type: 'error', text: e?.message || String(e) }
   } finally {
     actionLoading.value = null
+    await loadAudit()
   }
 }
 

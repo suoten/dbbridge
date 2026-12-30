@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"strings"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
