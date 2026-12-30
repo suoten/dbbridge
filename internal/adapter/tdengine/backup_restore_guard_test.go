@@ -3,8 +3,8 @@ package tdengine
 import (
 	"errors"
 	"regexp"
-	"testing"
 	"strings"
+	"testing"
 
 	types "dbbridge/pkg"
 )
