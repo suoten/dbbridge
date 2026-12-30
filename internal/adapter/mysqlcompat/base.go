@@ -406,7 +406,10 @@ func (a *Base) BackupTable(ctx context.Context, tableName string) (string, error
 
 // RestoreFromBackup 从备份表恢复（删除当前同名表，将备份表重命名回去）
 func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	exists, _ := a.TableExists(ctx, originalName)
+	exists, err := a.TableExists(ctx, originalName)
+	if err != nil {
+		return fmt.Errorf("%s: 检查恢复目标是否存在失败: %w", a.brand(), err)
+	}
 	if exists {
 		_, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", qualifyTable(originalName)))
 		if err != nil {
