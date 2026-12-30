@@ -287,6 +287,8 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
   |> filter(fn: (r) => r._measurement == %s)
   |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")
   |> drop(columns: ["_start", "_stop", "_measurement"])
+  |> group()
+  |> sort(columns: ["_time"])
   |> limit(n: %d, offset: %d)`, fluxString(a.bucket), fluxString(tableName), limit, offset)
 	result, err := a.client.QueryAPI(a.org).Query(ctx, query)
 	if err != nil {
