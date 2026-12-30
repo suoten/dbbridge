@@ -1,7 +1,6 @@
 package pagination
 
 import (
-	"math"
 	"testing"
 )
 
@@ -19,7 +18,6 @@ func TestOffsetFetchLimit(t *testing.T) {
 		{name: "overflow", offset: maxInt, limit: 1, wantErr: true},
 		{name: "maximum safe sum", offset: maxInt - 1, limit: 1, want: maxInt},
 	}
-	_ = math.MaxInt
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := OffsetFetchLimit(tc.offset, tc.limit)
