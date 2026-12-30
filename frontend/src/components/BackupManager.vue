@@ -336,7 +336,7 @@ onMounted(() => {
     </section>
 
     <!-- 空状态 -->
-    <div class="bm-empty" v-else-if="!loading">
+    <div class="bm-empty" v-if="!hasBackups && !loading">
       <Archive :size="36" class="bm-empty-icon" />
       <p>暂无备份表</p>
       <span>迁移时开启备份后，备份的表会显示在这里</span>
