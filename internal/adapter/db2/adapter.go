@@ -9,8 +9,9 @@ package db2
 
 import (
 	"context"
-	"errors"
+	"crypto/rand"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -18,7 +19,6 @@ import (
 	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
-	"crypto/rand"
 )
 
 // Adapter Db2 database adapter
