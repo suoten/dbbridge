@@ -270,10 +270,9 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
 	backupExists, err := a.TableExists(ctx, backupName)
 	if err != nil { return fmt.Errorf("ScyllaDB: 检查备份表失败: %w", err) }
-	if !backupExists { return fmt.Errorf("ScyllaDB: 备份表 %q 不存在", backupName) }
 	targetExists, err := a.TableExists(ctx, originalName)
 	if err != nil { return fmt.Errorf("ScyllaDB: 检查恢复目标失败: %w", err) }
-	if targetExists { return fmt.Errorf("ScyllaDB: 恢复目标表 %q 已存在，拒绝覆盖", originalName) }
+	if err := validateRestoreTarget(backupExists, targetExists); err != nil { return fmt.Errorf("ScyllaDB: %w", err) }
 	schema, err := a.GetTableSchema(ctx, backupName)
 	if err != nil { return fmt.Errorf("ScyllaDB: 恢复时获取备份表结构失败: %w", err) }
 	schema.Name = originalName
@@ -291,6 +290,16 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 }
 
 // copyTableRows streams rows from source to destination and honors cancellation.
+func validateRestoreTarget(backupExists, targetExists bool) error {
+	if !backupExists {
+		return fmt.Errorf("备份表不存在")
+	}
+	if targetExists {
+		return fmt.Errorf("恢复目标已存在，拒绝覆盖")
+	}
+	return nil
+}
+
 func (a *Adapter) copyTableRows(ctx context.Context, sourceName, destinationName string, columns []string) error {
 	if len(columns) == 0 { return nil }
 	columnList := quoteIdentifiers(columns)
