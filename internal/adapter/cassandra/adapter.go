@@ -395,78 +395,50 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 // 对于大表建议使用 ReadDataKeyset（基于分区键游标分页）。
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
 	totalFetch, err := pagination.OffsetFetchLimit(offset, limit)
-	if err != nil {
-		return nil, fmt.Errorf("Cassandra: invalid pagination: %w", err)
-	}
-	if totalFetch == 0 {
-		return nil, nil
-	}
+	if err != nil { return nil, fmt.Errorf("Cassandra: invalid pagination: %w", err) }
+	if totalFetch == 0 { return nil, nil }
 	actualName := a.resolveTableName(ctx, tableName)
-	// Cassandra has no OFFSET; fetch offset+limit rows and skip locally.
 	query := fmt.Sprintf(`SELECT * FROM "%s" LIMIT %d`, escapeIdent(actualName), totalFetch)
-	iter := a.session.Query(query).Iter()
-	defer iter.Close()
-
+	iter := a.session.Query(query).WithContext(ctx).Iter()
 	var result []types.Row
 	rowData := make(map[string]any)
 	skipped := 0
 	for iter.MapScan(rowData) {
-		if skipped < offset {
-			skipped++
-			rowData = make(map[string]any)
-			continue
-		}
+		if err := ctx.Err(); err != nil { _ = iter.Close(); return nil, err }
+		if skipped < offset { skipped++; rowData = make(map[string]any); continue }
 		row := make(types.Row)
-		for k, v := range rowData {
-			// 保留 []byte 原始类型，不做 string 转换
-			// gocql 对 blob/list 类型返回 []byte，目标库驱动可直接处理
-			row[k] = v
-		}
+		for key, value := range rowData { row[key] = value }
 		result = append(result, row)
-		if len(result) >= limit {
-			break
-		}
+		if len(result) >= limit { break }
 		rowData = make(map[string]any)
 	}
+	if err := iter.Close(); err != nil { return nil, fmt.Errorf("Cassandra: 读取数据失败: %w", err) }
+	if err := ctx.Err(); err != nil { return nil, err }
 	return result, nil
 }
 
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 { return nil, nil }
 	actualName := a.resolveTableName(ctx, tableName)
-	var query string
+	query := fmt.Sprintf(`SELECT * FROM "%s" LIMIT %d`, escapeIdent(actualName), limit)
+	var iter *gocql.Iter
 	if lastKey != nil {
 		query = fmt.Sprintf(`SELECT * FROM "%s" WHERE "%s" > ? LIMIT %d`, escapeIdent(actualName), escapeIdent(keyColumn), limit)
-		iter := a.session.Query(query, lastKey).Iter()
-		defer iter.Close()
-
-		var result []types.Row
-		rowData := make(map[string]any)
-		for iter.MapScan(rowData) {
-			row := make(types.Row)
-			for k, v := range rowData {
-				// 保留 []byte 原始类型，不做 string 转换
-				// gocql 对 blob/list 类型返回 []byte，目标库驱动可直接处理
-				row[k] = v
-			}
-			result = append(result, row)
-			rowData = make(map[string]any)
-		}
-		return result, nil
+		iter = a.session.Query(query, lastKey).WithContext(ctx).Iter()
+	} else {
+		iter = a.session.Query(query).WithContext(ctx).Iter()
 	}
-	query = fmt.Sprintf(`SELECT * FROM "%s" LIMIT %d`, escapeIdent(actualName), limit)
-	iter := a.session.Query(query).Iter()
-	defer iter.Close()
-
 	var result []types.Row
 	rowData := make(map[string]any)
 	for iter.MapScan(rowData) {
+		if err := ctx.Err(); err != nil { _ = iter.Close(); return nil, err }
 		row := make(types.Row)
-		for k, v := range rowData {
-			row[k] = v
-		}
+		for key, value := range rowData { row[key] = value }
 		result = append(result, row)
 		rowData = make(map[string]any)
 	}
+	if err := iter.Close(); err != nil { return nil, fmt.Errorf("Cassandra: keyset 读取失败: %w", err) }
+	if err := ctx.Err(); err != nil { return nil, err }
 	return result, nil
 }
 
