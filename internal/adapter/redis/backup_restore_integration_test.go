@@ -626,3 +626,9 @@ func TestUniqueSortedRedisKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestRedisDumpSHA1(t *testing.T) {
+	if got, want := redisDumpSHA1("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d"; got != want {
+		t.Fatalf("redisDumpSHA1(abc) = %q, want %q", got, want)
+	}
+}
