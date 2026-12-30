@@ -358,7 +358,6 @@ type redisBackupEntry struct {
 	stagingKey    string
 	dump          string
 	ttl           time.Duration
-	expiresAt     time.Time
 	expiresAtUnix int64
 }
 
@@ -424,13 +423,11 @@ func (a *Adapter) stageBackupEntries(ctx context.Context, backupName, targetName
 			return nil, stagingKeys, fmt.Errorf("Redis: backup key %q expired during restore preparation", backupKey)
 		}
 		ttl := time.Duration(0)
-		expiresAt := time.Time{}
 		if snapshot.ttlMillis > 0 {
 			ttl = time.Duration(snapshot.ttlMillis)*time.Millisecond - time.Since(snapshot.capturedAt)
 			if ttl < time.Millisecond {
 				return nil, stagingKeys, fmt.Errorf("Redis: backup key %q expired while preparing restore", backupKey)
 			}
-			expiresAt = time.Now().Add(ttl)
 		}
 		suffix := strings.TrimPrefix(backupKey, backupName+":")
 		targetKey := targetName + ":" + suffix
