@@ -347,7 +347,9 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	if schemaName, _ := types.SplitQualified(tableName); schemaName != "" {
 		qualifiedBackup = schemaName + "." + backupName
 	}
-	return qualifiedfunc (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+	return qualifiedBackup, nil
+}
+func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
 	if backupName == originalName {
 		return fmt.Errorf("IBM Db2: backup table and restore target must be different: %q", originalName)
 	}
@@ -388,8 +390,6 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 			return fmt.Errorf("IBM Db2: restore succeeded, but previous target cleanup failed; previous target remains at %s: %w", rollbackName, err)
 		}
 	}
-	return nil
-}}
 	return nil
 }
 
