@@ -40,10 +40,10 @@ func TestBackupGuardsRejectBusinessTableNames(t *testing.T) {
 }
 
 func TestRestoreFromBackupRollsBackOnForeignKeyViolation(t *testing.T) {
-	// Force database/sql to reuse the pinned restore connection on subsequent operations.
-	a.db.SetMaxOpenConns(1)
 	ctx := context.Background()
 	a := newTestAdapter(t)
+	// Force database/sql to reuse the pinned restore connection on subsequent operations.
+	a.db.SetMaxOpenConns(1)
 
 	for _, stmt := range []string{
 		"CREATE TABLE parent (id INTEGER PRIMARY KEY)",
@@ -102,10 +102,10 @@ func TestRestoreFromBackupRollsBackOnForeignKeyViolation(t *testing.T) {
 }
 
 func TestRestoreFromBackupPreservesForeignKeyRelationships(t *testing.T) {
-	// Force database/sql to reuse the pinned restore connection on subsequent operations.
-	a.db.SetMaxOpenConns(1)
 	ctx := context.Background()
 	a := newTestAdapter(t)
+	// Force database/sql to reuse the pinned restore connection on subsequent operations.
+	a.db.SetMaxOpenConns(1)
 
 	for _, stmt := range []string{
 		"CREATE TABLE parent (id INTEGER PRIMARY KEY)",
