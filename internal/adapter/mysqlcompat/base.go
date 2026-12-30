@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -92,7 +93,7 @@ func (a *Base) GetVersion(ctx context.Context) (string, error) {
 }
 
 // GetTables 获取所有表
-func (a *Base) GetTables(ctx context.Context) ([]types.TableMeta, error) {
+func (a *Base) GetTables(ctx context.Context) (tables []types.TableMeta, retErr error) {
 	rows, err := a.db.QueryContext(ctx, `
 		SELECT TABLE_NAME, TABLE_COMMENT
 		FROM information_schema.TABLES
@@ -103,9 +104,9 @@ func (a *Base) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询表列表失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, rows.Close()) }()
 
-	var tables []types.TableMeta
+	tables = nil
 	for rows.Next() {
 		var name, comment string
 		if err := rows.Scan(&name, &comment); err != nil {
@@ -125,8 +126,8 @@ func (a *Base) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 // GetTableSchema 获取表结构。
 // tableName 支持 "schema.table" 限定名（Schema 映射场景由 orchestrator 传入）；
 // 未配置映射时为普通表名，行为与既往版本一致。
-func (a *Base) GetTableSchema(ctx context.Context, tableName string) (types.TableSchema, error) {
-	schema := types.TableSchema{
+func (a *Base) GetTableSchema(ctx context.Context, tableName string) (schema types.TableSchema, retErr error) {
+	schema = types.TableSchema{
 		Name: tableName,
 	}
 	schemaName, table := types.SplitQualified(tableName)
@@ -169,7 +170,7 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 	if err != nil {
 		return schema, fmt.Errorf("%s: 查询列信息失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, rows.Close()) }()
 
 	var columns []types.ColumnMeta
 	var pkColumns []string
@@ -236,7 +237,7 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 	if err != nil {
 		return schema, fmt.Errorf("%s: 查询索引信息失败: %w", a.brand(), err)
 	}
-	defer indexRows.Close()
+	defer func() { retErr = errors.Join(retErr, indexRows.Close()) }()
 
 	indexMap := make(map[string]*types.IndexMeta)
 	var indexOrder []string
@@ -292,7 +293,7 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 	if err != nil {
 		return schema, fmt.Errorf("%s: 查询外键信息失败: %w", a.brand(), err)
 	}
-	defer fkRows.Close()
+	defer func() { retErr = errors.Join(retErr, fkRows.Close()) }()
 	fkMap := make(map[string]*types.ForeignKeyMeta)
 	var fkOrder []string
 	for fkRows.Next() {
@@ -332,23 +333,22 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 		WHERE cc.CONSTRAINT_SCHEMA = CASE WHEN ? = '' THEN DATABASE() ELSE ? END
 		AND cc.TABLE_NAME = ?
 	`, append(schemaArgs, table)...)
-	if err == nil {
-		for checkRows.Next() {
-			var name, clause string
-			if err := checkRows.Scan(&name, &clause); err != nil {
-				checkRows.Close()
-				return schema, fmt.Errorf("%s: 读取 CHECK 约束失败: %w", a.brand(), err)
-			}
-			schema.Checks = append(schema.Checks, types.CheckMeta{
-				Name:       name,
-				Definition: clause,
-			})
+	if err != nil {
+		return schema, fmt.Errorf("%s: 查询 CHECK 约束失败: %w", a.brand(), err)
+	}
+	defer func() { retErr = errors.Join(retErr, checkRows.Close()) }()
+	for checkRows.Next() {
+		var name, clause string
+		if err := checkRows.Scan(&name, &clause); err != nil {
+			return schema, fmt.Errorf("%s: 读取 CHECK 约束失败: %w", a.brand(), err)
 		}
-		if err := checkRows.Err(); err != nil {
-			checkRows.Close()
-			return schema, fmt.Errorf("%s: 遍历 CHECK 约束失败: %w", a.brand(), err)
-		}
-		checkRows.Close()
+		schema.Checks = append(schema.Checks, types.CheckMeta{
+			Name:       name,
+			Definition: clause,
+		})
+	}
+	if err := checkRows.Err(); err != nil {
+		return schema, fmt.Errorf("%s: 遍历 CHECK 约束失败: %w", a.brand(), err)
 	}
 
 	return schema, nil
