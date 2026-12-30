@@ -316,11 +316,16 @@ export async function GetBackupTables(config: ConnectionConfig): Promise<GetBack
 export async function RestoreTable(req: RestoreRequest): Promise<RestoreTableResult> {
   const app = wailsApp()
   if (app) return app.RestoreTable(req)
-  const data = await postJSON<{ success: boolean; restored?: string }>('/api/backups/restore', {
+  const data = await postJSON<{ success: boolean; restored?: string; warning?: string }>('/api/backups/restore', {
     config: req.connection,
     backupName: req.backupName,
   })
-  return { success: !!data.success, backupName: req.backupName, original: data.restored }
+  return {
+    success: !!data.success,
+    backupName: req.backupName,
+    original: data.restored,
+    warning: data.warning,
+  }
 }
 
 // 绑定层与 Web 端点响应形状一致（{successCount, failedCount, failedItems}）

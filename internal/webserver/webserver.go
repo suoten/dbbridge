@@ -11,6 +11,7 @@ import (
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -676,6 +677,13 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	originalName, err := s.backup.RestoreTable(ctx, req.Config, req.BackupName)
 	if err != nil {
+		var committedErr *types.RestoreCommittedError
+		if errors.As(err, &committedErr) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"success": true, "restored": originalName, "warning": err.Error(),
+			})
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
