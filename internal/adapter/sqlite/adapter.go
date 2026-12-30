@@ -91,18 +91,20 @@ func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: 查询表列表失败: %w", err)
 	}
-	defer rows.Close()
 
 	var tables []types.TableMeta
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			return nil, fmt.Errorf("sqlite: 读取表信息失败: %w", err)
+			return nil, errors.Join(fmt.Errorf("sqlite: 读取表信息失败: %w", err), rows.Close())
 		}
 		tables = append(tables, types.TableMeta{Name: name})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("sqlite: 遍历表列表失败: %w", err)
+		return nil, errors.Join(fmt.Errorf("sqlite: 遍历表列表失败: %w", err), rows.Close())
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("sqlite: 关闭表列表结果失败: %w", err)
 	}
 	return tables, nil
 }
