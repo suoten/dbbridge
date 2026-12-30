@@ -250,26 +250,31 @@ func (a *Adapter) copyCollection(ctx context.Context, sourceName, destinationNam
 	defer closeMongoCursor(cursor)
 
 	batch := make([]any, 0, mongoCopyBatchSize)
+	copied := 0
 	for cursor.Next(ctx) {
 		var document bson.M
 		if err := cursor.Decode(&document); err != nil {
-			return fmt.Errorf("解码源文档失败: %w", err)
+			return fmt.Errorf("解码源文档失败（复制序号 %d；此前完整批次成功写入 %d 个文档）: %w", copied+len(batch)+1, copied, err)
 		}
 		batch = append(batch, document)
 		if len(batch) == mongoCopyBatchSize {
 			if _, err := destination.InsertMany(ctx, batch); err != nil {
-				return fmt.Errorf("写入目标集合失败: %w", err)
+				return fmt.Errorf("写入目标集合失败（本批复制序号 %d-%d，共 %d 个文档；此前完整批次成功写入 %d 个文档；当前 InsertMany 失败批次可能部分写入，不能据此确认实际写入数）: %w",
+					copied+1, copied+len(batch), len(batch), copied, err)
 			}
+			copied += len(batch)
 			batch = batch[:0]
 		}
 	}
 	if err := cursor.Err(); err != nil {
-		return fmt.Errorf("遍历源集合失败: %w", err)
+		return fmt.Errorf("遍历源集合失败（此前完整批次成功写入 %d 个文档；当前批次已读取 %d 个文档）: %w", copied, len(batch), err)
 	}
 	if len(batch) > 0 {
 		if _, err := destination.InsertMany(ctx, batch); err != nil {
-			return fmt.Errorf("写入目标集合失败: %w", err)
+			return fmt.Errorf("写入目标集合失败（最后一批复制序号 %d-%d，共 %d 个文档；此前完整批次成功写入 %d 个文档；当前 InsertMany 失败批次可能部分写入，不能据此确认实际写入数）: %w",
+				copied+1, copied+len(batch), len(batch), copied, err)
 		}
+		copied += len(batch)
 	}
 	if err := copyCollectionIndexes(ctx, source, destination); err != nil {
 		return fmt.Errorf("重建集合索引失败: %w", err)
