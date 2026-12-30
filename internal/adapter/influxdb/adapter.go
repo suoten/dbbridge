@@ -103,6 +103,9 @@ schema.tagKeys(bucket: %s, measurement: %s)`, fluxString(a.bucket), fluxString(t
 			Name: name, DataType: "TAG", BaseType: "VARCHAR", Nullable: false,
 		})
 	}
+	if err := result.Err(); err != nil {
+		return schema, fmt.Errorf("InfluxDB: 遍历 tag keys 失败: %w", err)
+	}
 
 	// 获取 field keys
 	fieldQuery := fmt.Sprintf(`import "influxdata/influxdb/schema"
@@ -121,6 +124,9 @@ schema.fieldKeys(bucket: %s, measurement: %s)`, fluxString(a.bucket), fluxString
 		schema.Columns = append(schema.Columns, types.ColumnMeta{
 			Name: name, DataType: dataType, BaseType: dataType, Nullable: true,
 		})
+	}
+	if err := result2.Err(); err != nil {
+		return schema, fmt.Errorf("InfluxDB: 遍历 field keys 失败: %w", err)
 	}
 
 	// 时间列总是存在
