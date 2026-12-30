@@ -414,27 +414,45 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 		return fmt.Errorf("MySQL-compatible: 检查备份表是否存在失败: %w", err)
 	}
 	if !backupExists {
-		return fmt.Errorf("MySQL-compatible: 备份表 %s 不存在，拒绝删除恢复目标 %s", backupName, originalName)
+		return fmt.Errorf("MySQL-compatible: 备份表 %s 不存在，拒绝恢复目标 %s", backupName, originalName)
 	}
-
-	exists, err := a.TableExists(ctx, originalName)
+	targetExists, err := a.TableExists(ctx, originalName)
 	if err != nil {
 		return fmt.Errorf("%s: 检查恢复目标是否存在失败: %w", a.brand(), err)
 	}
-	if exists {
-		_, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", qualifyTable(originalName)))
-		if err != nil {
-			return fmt.Errorf("%s: 恢复备份时删除当前表失败: %w", a.brand(), err)
+	if !targetExists {
+		if _, err := a.db.ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s", qualifyTable(backupName), qualifyTable(originalName))); err != nil {
+			return fmt.Errorf("%s: 恢复备份失败 (%s→%s): %w", a.brand(), backupName, originalName, err)
 		}
+		return nil
 	}
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s",
-		qualifyTable(backupName), qualifyTable(originalName)))
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return fmt.Errorf("%s: 生成恢复回滚表名失败: %w", a.brand(), err)
+	}
+	schema, _ := types.SplitQualified(originalName)
+	rollbackBare := fmt.Sprintf("_dbbridge_restore_old_%x", suffix[:])
+	rollbackName := rollbackBare
+	if schema != "" { rollbackName = schema + "." + rollbackBare }
+	rollbackExists, err := a.TableExists(ctx, rollbackName)
 	if err != nil {
-		return fmt.Errorf("%s: 恢复备份失败 (%s→%s): %w", a.brand(), backupName, originalName, err)
+		return fmt.Errorf("%s: 检查恢复临时表名失败: %w", a.brand(), err)
+	}
+	if rollbackExists {
+		return fmt.Errorf("%s: 恢复临时表 %s 已存在，拒绝覆盖", a.brand(), rollbackName)
+	}
+	// MySQL-compatible servers execute multi-table RENAME TABLE atomically:
+	// either both names change, or neither does. The old target remains intact
+	// under rollbackName until the new target has been promoted successfully.
+	statement := fmt.Sprintf("RENAME TABLE %s TO %s, %s TO %s", qualifyTable(originalName), qualifyTable(rollbackName), qualifyTable(backupName), qualifyTable(originalName))
+	if _, err := a.db.ExecContext(ctx, statement); err != nil {
+		return fmt.Errorf("%s: 原子切换恢复目标失败；原目标和备份表均应保持原状: %w", a.brand(), err)
+	}
+	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s", qualifyTable(rollbackName))); err != nil {
+		return fmt.Errorf("%s: 恢复已成功，但旧目标表清理失败；旧目标保留在 %s: %w", a.brand(), rollbackName, err)
 	}
 	return nil
 }
-
 // DropBackup 删除备份表
 func (a *Base) DropBackup(ctx context.Context, backupName string) error {
 	_, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", qualifyTable(backupName)))
