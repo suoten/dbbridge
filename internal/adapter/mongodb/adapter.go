@@ -458,43 +458,61 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		return nil
 	}
 	collection := a.db.Collection(tableName)
-	docs := make([]any, 0, len(rows))
-	for _, row := range rows {
-		doc := make(bson.M)
-		for _, col := range columns {
-			if val, ok := row[col]; ok {
-				// _id 列：如果是 24 位 hex 字符串，转回 ObjectID 以保持主键一致性
-				if col == "_id" {
-					if s, ok := val.(string); ok && len(s) == 24 {
-						if oid, err := primitive.ObjectIDFromHex(s); err == nil {
-							doc[col] = oid
+	const batchSize = 500
+	inserted := 0
+	for start := 0; start < len(rows); start += batchSize {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("MongoDB: 写入已取消（已提交 %d/%d 行）: %w", inserted, len(rows), err)
+		}
+		end := min(start+batchSize, len(rows))
+		docs := make([]any, 0, end-start)
+		for rowIndex := start; rowIndex < end; rowIndex++ {
+			row := rows[rowIndex]
+			doc := make(bson.M)
+			for _, col := range columns {
+				if val, ok := row[col]; ok {
+					// _id 列：如果是 24 位 hex 字符串，转回 ObjectID 以保持主键一致性
+					if col == "_id" {
+						if s, ok := val.(string); ok && len(s) == 24 {
+							if oid, err := primitive.ObjectIDFromHex(s); err == nil {
+								doc[col] = oid
+								continue
+							}
+						}
+					}
+					// 尝试将 JSON 字符串还原为嵌套文档（关系型 → MongoDB 场景）
+					if s, ok := val.(string); ok && len(s) > 1 && s[0] == '{' {
+						var m map[string]any
+						if err := json.Unmarshal([]byte(s), &m); err == nil {
+							doc[col] = m
 							continue
 						}
 					}
-				}
-				// 尝试将 JSON 字符串还原为嵌套文档（关系型 → MongoDB 场景）
-				if s, ok := val.(string); ok && len(s) > 1 && s[0] == '{' {
-					var m map[string]any
-					if err := json.Unmarshal([]byte(s), &m); err == nil {
-						doc[col] = m
-						continue
+					// 还原 hex 编码的二进制数据
+					if s, ok := val.(string); ok && strings.HasPrefix(s, "hex:") {
+						if b, err := hex.DecodeString(s[4:]); err == nil {
+							doc[col] = b
+							continue
+						}
 					}
+					doc[col] = val
 				}
-				// 还原 hex 编码的二进制数据
-				if s, ok := val.(string); ok && strings.HasPrefix(s, "hex:") {
-					if b, err := hex.DecodeString(s[4:]); err == nil {
-						doc[col] = b
-						continue
-					}
-				}
-				doc[col] = val
 			}
+			docs = append(docs, doc)
 		}
-		docs = append(docs, doc)
-	}
-	_, err := collection.InsertMany(ctx, docs)
-	if err != nil {
-		return fmt.Errorf("MongoDB: 写入数据失败: %w", err)
+		result, err := collection.InsertMany(ctx, docs)
+		if result != nil {
+			inserted += len(result.InsertedIDs)
+		}
+		if err != nil {
+			return fmt.Errorf("MongoDB: 写入数据失败（当前批次输入行 %d-%d，已确认写入 %d/%d 行；失败批次可能存在部分成功）: %w",
+				start+1, end, inserted, len(rows), err)
+		}
+		if result == nil {
+			inserted += len(docs)
+		} else if len(result.InsertedIDs) == 0 {
+			inserted += len(docs)
+		}
 	}
 	return nil
 }
