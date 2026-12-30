@@ -1,6 +1,9 @@
 package influxdb
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestFluxString(t *testing.T) {
 	tests := []struct {
@@ -19,5 +22,30 @@ func TestFluxString(t *testing.T) {
 				t.Fatalf("fluxString(%q) = %q, want %q", tt.in, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestBuildReadQueryUsesGlobalDeterministicPagination(t *testing.T) {
+	query := buildReadQuery("metrics", "cpu", 25, 50)
+	for _, fragment := range []string{
+		`from(bucket: "metrics")`,
+		`r._measurement == "cpu"`,
+		`|> group()`,
+		`|> sort(columns: ["_time"])`,
+		`|> limit(n: 50, offset: 25)`,
+	} {
+		if !strings.Contains(query, fragment) {
+			t.Errorf("query %q does not contain %q", query, fragment)
+		}
+	}
+}
+
+func TestBuildReadQueryEscapesIdentifiers(t *testing.T) {
+	query := buildReadQuery(`bucket"name`, `measurement\name`, 0, 10)
+	if strings.Contains(query, `bucket"name`) || strings.Contains(query, `measurement\name`) {
+		t.Fatalf("query contains unescaped identifier: %q", query)
+	}
+	if !strings.Contains(query, `bucket\\"name`) || !strings.Contains(query, `measurement\\\\name`) {
+		t.Fatalf("query does not contain escaped identifiers: %q", query)
 	}
 }
