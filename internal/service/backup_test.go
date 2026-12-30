@@ -274,13 +274,14 @@ func TestRestoreAllTablesStopsStartingWorkAfterInFlightCancellation(t *testing.T
 	}
 }
 
-
 type committedCleanupRestoreAdapter struct {
 	types.DatabaseAdapter
 	calls atomic.Int32
 }
 
-func (a *committedCleanupRestoreAdapter) Connect(context.Context, types.ConnectionConfig) error { return nil }
+func (a *committedCleanupRestoreAdapter) Connect(context.Context, types.ConnectionConfig) error {
+	return nil
+}
 func (a *committedCleanupRestoreAdapter) Close() error { return nil }
 func (a *committedCleanupRestoreAdapter) RestoreFromBackup(context.Context, string, string) error {
 	a.calls.Add(1)
