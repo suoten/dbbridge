@@ -18,7 +18,6 @@ import (
 	types "dbbridge/pkg"
 
 	"github.com/go-sql-driver/mysql"
-	_ "github.com/go-sql-driver/mysql"
 )
 
 // Base MySQL 兼容协议适配器基座。
