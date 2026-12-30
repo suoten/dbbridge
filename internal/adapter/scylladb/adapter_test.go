@@ -65,13 +65,19 @@ func TestConvertScyllaValue(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("convertScyllaValue() error = %v, wantErr %v", err, tt.wantErr)
 			}
-			if err != nil { return }
+			if err != nil {
+				return
+			}
 			switch want := tt.want.(type) {
 			case []byte:
 				gotBytes, ok := got.([]byte)
-				if !ok || string(gotBytes) != string(want) { t.Fatalf("got %#v, want %#v", got, want) }
+				if !ok || string(gotBytes) != string(want) {
+					t.Fatalf("got %#v, want %#v", got, want)
+				}
 			default:
-				if got != want { t.Fatalf("got (%T) %#v, want (%T) %#v", got, got, want, want) }
+				if got != want {
+					t.Fatalf("got (%T) %#v, want (%T) %#v", got, got, want, want)
+				}
 			}
 		})
 	}
