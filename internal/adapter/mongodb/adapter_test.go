@@ -95,3 +95,21 @@ func TestNormalizeTimePreservesSubsecondPrecision(t *testing.T) {
 		t.Fatalf("normalized time.Time = %#v, want %q", got, want)
 	}
 }
+
+func TestBSONDecimal128SchemaType(t *testing.T) {
+	if got := bsonTypeToSQL(primitive.Decimal128{}); got != "DECIMAL" {
+		t.Fatalf("BSON Decimal128 schema type = %q, want DECIMAL", got)
+	}
+}
+
+func TestNormalizeBSONDecimal128PreservesPrecision(t *testing.T) {
+	value, err := primitive.ParseDecimal128("12345678901234567890.1234567890123456")
+	if err != nil {
+		t.Fatalf("parse Decimal128: %v", err)
+	}
+	got := normalizeBSONValue(value)
+	want := "12345678901234567890.1234567890123456"
+	if got != want {
+		t.Fatalf("normalized Decimal128 = %#v, want %q", got, want)
+	}
+}
