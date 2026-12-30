@@ -601,38 +601,56 @@ func convertScyllaValue(val any, cassType string) (any, error) {
 		return val, nil
 	}
 	parseError := func(target string, err error) (any, error) {
-		return nil, fmt.Errorf("无法将 %q 转换为 Cassandra 类型 %s (%s): %w", textValue, typ, target, err)
+		return nil, fmt.Errorf("无法将 %q 转换为 ScyllaDB 类型 %s (%s): %w", textValue, typ, target, err)
 	}
 	switch typ {
 	case "float":
 		parsed, err := strconv.ParseFloat(textValue, 32)
-		if err != nil { return parseError("float32", err) }
+		if err != nil {
+			return parseError("float32", err)
+		}
 		return float32(parsed), nil
 	case "double":
 		parsed, err := strconv.ParseFloat(textValue, 64)
-		if err != nil { return parseError("float64", err) }
+		if err != nil {
+			return parseError("float64", err)
+		}
 		return parsed, nil
 	case "tinyint":
 		parsed, err := strconv.ParseInt(textValue, 10, 8)
-		if err != nil { return parseError("int8", err) }
+		if err != nil {
+			return parseError("int8", err)
+		}
 		return int8(parsed), nil
 	case "smallint":
 		parsed, err := strconv.ParseInt(textValue, 10, 16)
-		if err != nil { return parseError("int16", err) }
+		if err != nil {
+			return parseError("int16", err)
+		}
 		return int16(parsed), nil
 	case "int":
 		parsed, err := strconv.ParseInt(textValue, 10, 32)
-		if err != nil { return parseError("int32", err) }
+		if err != nil {
+			return parseError("int32", err)
+		}
 		return int32(parsed), nil
 	case "bigint", "counter":
 		parsed, err := strconv.ParseInt(textValue, 10, 64)
-		if err != nil { return parseError("int64", err) }
+		if err != nil {
+			return parseError("int64", err)
+		}
 		return parsed, nil
 	case "boolean":
-		if textValue == "1" { return true, nil }
-		if textValue == "0" { return false, nil }
+		if textValue == "1" {
+			return true, nil
+		}
+		if textValue == "0" {
+			return false, nil
+		}
 		parsed, err := strconv.ParseBool(textValue)
-		if err != nil { return parseError("boolean", err) }
+		if err != nil {
+			return parseError("boolean", err)
+		}
 		return parsed, nil
 	default:
 		return val, nil
