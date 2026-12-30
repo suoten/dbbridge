@@ -256,125 +256,84 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 // BackupTable 创建备份表并复制数据。
 // Cassandra 不支持 RENAME TABLE 也不支持 CTAS，必须手动建表+逐行复制。
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405"))
-
-	// 获取原表结构
+	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405.000000000"))
+	exists, err := a.TableExists(ctx, backupName)
+	if err != nil { return "", fmt.Errorf("Cassandra: 检查备份表失败: %w", err) }
+	if exists { return "", fmt.Errorf("Cassandra: 备份表 %q 已存在，拒绝覆盖", backupName) }
 	schema, err := a.GetTableSchema(ctx, tableName)
-	if err != nil {
-		return "", fmt.Errorf("Cassandra: 备份时获取表结构失败: %w", err)
-	}
-
-	// 创建备份表
+	if err != nil { return "", fmt.Errorf("Cassandra: 备份时获取表结构失败: %w", err) }
 	schema.Name = backupName
 	ddl, err := a.GenerateCreateTableDDL(schema)
-	if err != nil {
-		return "", fmt.Errorf("Cassandra: 生成备份表DDL失败: %w", err)
-	}
-	if err := a.session.Query(ddl).Exec(); err != nil {
-		return "", fmt.Errorf("Cassandra: 创建备份表失败: %w", err)
-	}
-
-	// 逐行复制数据
-	cols := schemaColumnNames(schema)
-	if len(cols) == 0 {
-		return backupName, nil
-	}
-	colList := quoteIdentifiers(cols)
-	placeholders := make([]string, len(cols))
-	for i := range cols {
-		placeholders[i] = "?"
-	}
-	insertSQL := fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s)`,
-		escapeIdent(backupName), colList, strings.Join(placeholders, ", "))
-
-	iter := a.session.Query(fmt.Sprintf(`SELECT %s FROM "%s"`, colList, escapeIdent(tableName))).Iter()
-
-	rowData := make(map[string]any)
-	for iter.MapScan(rowData) {
-		values := make([]any, len(cols))
-		for i, c := range cols {
-			values[i] = rowData[c]
+	if err != nil { return "", fmt.Errorf("Cassandra: 生成备份表 DDL 失败: %w", err) }
+	if err := a.session.Query(ddl).WithContext(ctx).Exec(); err != nil { return "", fmt.Errorf("Cassandra: 创建备份表失败: %w", err) }
+	if err := a.copyTableRows(ctx, tableName, backupName, schemaColumnNames(schema)); err != nil {
+		if cleanupErr := a.dropTableForCleanup(backupName); cleanupErr != nil {
+			return backupName, fmt.Errorf("Cassandra: 备份复制失败: %w（清理部分备份也失败: %v）", err, cleanupErr)
 		}
-		if err := a.session.Query(insertSQL, values...).Exec(); err != nil {
-			iter.Close()
-			return "", fmt.Errorf("Cassandra: 备份写入数据失败: %w", err)
-		}
-		rowData = make(map[string]any)
+		return "", fmt.Errorf("Cassandra: 备份复制失败: %w", err)
 	}
-	if err := iter.Close(); err != nil {
-		return "", fmt.Errorf("Cassandra: 备份读取数据失败: %w", err)
-	}
-
 	return backupName, nil
 }
 
-// RestoreFromBackup 从备份表恢复。
-// Cassandra 不支持 RENAME TABLE，需要创建新表+复制数据+删除备份表。
+// RestoreFromBackup 只恢复到不存在的目标表；失败时清理不完整目标并保留备份。
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	// 获取备份表结构
+	backupExists, err := a.TableExists(ctx, backupName)
+	if err != nil { return fmt.Errorf("Cassandra: 检查备份表失败: %w", err) }
+	if !backupExists { return fmt.Errorf("Cassandra: 备份表 %q 不存在", backupName) }
+	targetExists, err := a.TableExists(ctx, originalName)
+	if err != nil { return fmt.Errorf("Cassandra: 检查恢复目标失败: %w", err) }
+	if targetExists { return fmt.Errorf("Cassandra: 恢复目标表 %q 已存在，拒绝覆盖", originalName) }
 	schema, err := a.GetTableSchema(ctx, backupName)
-	if err != nil {
-		return fmt.Errorf("Cassandra: 恢复时获取备份表结构失败: %w", err)
-	}
-
-	// 删除原表（如果存在）
-	a.session.Query(fmt.Sprintf(`DROP TABLE IF EXISTS "%s"`, escapeIdent(originalName))).Exec()
-
-	// 创建原表
+	if err != nil { return fmt.Errorf("Cassandra: 恢复时获取备份表结构失败: %w", err) }
 	schema.Name = originalName
 	ddl, err := a.GenerateCreateTableDDL(schema)
-	if err != nil {
-		return fmt.Errorf("Cassandra: 生成恢复表DDL失败: %w", err)
+	if err != nil { return fmt.Errorf("Cassandra: 生成恢复表 DDL 失败: %w", err) }
+	if err := a.session.Query(ddl).WithContext(ctx).Exec(); err != nil { return fmt.Errorf("Cassandra: 创建恢复表失败: %w", err) }
+	if err := a.copyTableRows(ctx, backupName, originalName, schemaColumnNames(schema)); err != nil {
+		if cleanupErr := a.dropTableForCleanup(originalName); cleanupErr != nil {
+			return fmt.Errorf("Cassandra: 恢复失败: %w（清理不完整目标也失败: %v）；备份仍保留", err, cleanupErr)
+		}
+		return fmt.Errorf("Cassandra: 恢复失败: %w；备份仍保留", err)
 	}
-	if err := a.session.Query(ddl).Exec(); err != nil {
-		return fmt.Errorf("Cassandra: 创建恢复表失败: %w", err)
-	}
+	// 恢复成功后也保留备份，清理由调用方显式调用 DropBackup。
+	return nil
+}
 
-	// 逐行复制数据
-	cols := schemaColumnNames(schema)
-	if len(cols) == 0 {
-		return nil
-	}
-	colList := quoteIdentifiers(cols)
-	placeholders := make([]string, len(cols))
-	for i := range cols {
-		placeholders[i] = "?"
-	}
-	insertSQL := fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s)`,
-		escapeIdent(originalName), colList, strings.Join(placeholders, ", "))
-
-	iter := a.session.Query(fmt.Sprintf(`SELECT %s FROM "%s"`, colList, escapeIdent(backupName))).Iter()
-
+// copyTableRows streams rows from source to destination and honors cancellation.
+func (a *Adapter) copyTableRows(ctx context.Context, sourceName, destinationName string, columns []string) error {
+	if len(columns) == 0 { return nil }
+	columnList := quoteIdentifiers(columns)
+	placeholders := make([]string, len(columns))
+	for i := range placeholders { placeholders[i] = "?" }
+	insertSQL := fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s)`, escapeIdent(destinationName), columnList, strings.Join(placeholders, ", "))
+	actualSource := a.resolveTableName(ctx, sourceName)
+	iter := a.session.Query(fmt.Sprintf(`SELECT %s FROM "%s"`, columnList, escapeIdent(actualSource))).WithContext(ctx).Iter()
 	rowData := make(map[string]any)
 	for iter.MapScan(rowData) {
-		values := make([]any, len(cols))
-		for i, c := range cols {
-			values[i] = rowData[c]
-		}
-		if err := a.session.Query(insertSQL, values...).Exec(); err != nil {
-			iter.Close()
-			return fmt.Errorf("Cassandra: 恢复写入数据失败: %w", err)
-		}
+		if err := ctx.Err(); err != nil { _ = iter.Close(); return err }
+		values := make([]any, len(columns))
+		for i, column := range columns { values[i] = rowData[column] }
+		if err := a.session.Query(insertSQL, values...).WithContext(ctx).Exec(); err != nil { _ = iter.Close(); return fmt.Errorf("写入目标表失败: %w", err) }
 		rowData = make(map[string]any)
 	}
-	if err := iter.Close(); err != nil {
-		return fmt.Errorf("Cassandra: 恢复读取数据失败: %w", err)
-	}
-
-	// 删除备份表
-	if err := a.session.Query(fmt.Sprintf(`DROP TABLE IF EXISTS "%s"`, escapeIdent(backupName))).Exec(); err != nil {
-		return fmt.Errorf("Cassandra: 删除备份表失败: %w", err)
-	}
+	if err := iter.Close(); err != nil { return fmt.Errorf("读取源表失败: %w", err) }
+	if err := ctx.Err(); err != nil { return err }
 	return nil
+}
+
+// dropTableForCleanup uses an independent deadline so cancellation does not block cleanup.
+func (a *Adapter) dropTableForCleanup(tableName string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	query := fmt.Sprintf(`DROP TABLE IF EXISTS "%s"`, escapeIdent(tableName))
+	return a.session.Query(query).WithContext(ctx).Exec()
 }
 
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
-	if err := a.session.Query(fmt.Sprintf(`DROP TABLE IF EXISTS "%s"`, escapeIdent(backupName))).Exec(); err != nil {
-		return fmt.Errorf("Cassandra: 删除备份表失败: %w", err)
-	}
+	query := fmt.Sprintf(`DROP TABLE IF EXISTS "%s"`, escapeIdent(backupName))
+	if err := a.session.Query(query).WithContext(ctx).Exec(); err != nil { return fmt.Errorf("Cassandra: 删除备份表失败: %w", err) }
 	return nil
 }
-
 func (a *Adapter) GenerateCreateTableDDL(table types.TableSchema) (string, error) {
 	var sb strings.Builder
 	// 禁止 IF NOT EXISTS：表已存在时静默跳过会掩盖前置判断失效导致数据重复
