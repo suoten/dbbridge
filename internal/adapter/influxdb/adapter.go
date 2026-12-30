@@ -42,14 +42,15 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 	}
 	uri := fmt.Sprintf("http://%s:%d", config.Host, port)
 	client := influxdb2.NewClient(uri, config.Password)
+	// Verify connectivity before publishing the client on the adapter. Close
+	// the temporary client on failure to release its HTTP resources.
+	if _, err := client.Ping(ctx); err != nil {
+		client.Close()
+		return fmt.Errorf("InfluxDB: 连接失败: %w", err)
+	}
 	a.client = client
 	a.org = config.Username
 	a.bucket = config.Database
-	// 验证连接
-	_, err := client.Ping(ctx)
-	if err != nil {
-		return fmt.Errorf("InfluxDB: 连接失败: %w", err)
-	}
 	return nil
 }
 
