@@ -1101,7 +1101,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 	}
 	pipe := a.client.Pipeline()
 	commands := make([]redis.Cmder, 0, redisWritePipelineBatchSize)
-	batchStart := 0
+	commandRows := make([]int, 0, redisWritePipelineBatchSize)
 	processed := 0
 
 	flush := func() error {
@@ -1109,26 +1109,26 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 			return nil
 		}
 		_, execErr := pipe.Exec(ctx)
-		for _, command := range commands {
+		for i, command := range commands {
 			if command.Err() != nil {
-				return fmt.Errorf("Redis: pipeline 写入失败（当前批次起始行 %d，已处理 %d/%d 行）: %w",
-					batchStart+1, processed, len(rows), command.Err())
+				return fmt.Errorf("Redis: pipeline 写入失败（输入第 %d 行，之前已提交 %d 条命令；输入共 %d 行）: %w",
+					commandRows[i], processed, len(rows), command.Err())
 			}
 		}
 		if execErr != nil {
-			return fmt.Errorf("Redis: pipeline 执行失败（当前批次行范围 %d-%d，之前批次可能已提交）: %w",
-				batchStart+1, batchStart+len(commands), execErr)
+			return fmt.Errorf("Redis: pipeline 执行失败（当前批次输入行范围 %d-%d，之前已提交 %d 条命令）: %w",
+				commandRows[0], commandRows[len(commandRows)-1], processed, execErr)
 		}
 		processed += len(commands)
-		batchStart = processed
 		commands = commands[:0]
+		commandRows = commandRows[:0]
 		pipe = a.client.Pipeline()
 		return nil
 	}
 
-	for _, row := range rows {
+	for rowIndex, row := range rows {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("Redis: 写入已取消（已提交 %d/%d 行）: %w", processed, len(rows), err)
+			return fmt.Errorf("Redis: 写入已取消（已提交 %d 条命令（输入共 %d 行））: %w", processed, len(rows), err)
 		}
 		key, _ := row["key"].(string)
 		if key == "" {
@@ -1191,6 +1191,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 			command = pipe.Set(ctx, key, value, 0)
 		}
 		commands = append(commands, command)
+		commandRows = append(commandRows, rowIndex+1)
 		if len(commands) >= redisWritePipelineBatchSize {
 			if err := flush(); err != nil {
 				return err
