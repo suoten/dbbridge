@@ -1775,6 +1775,7 @@ func (a *Base) writeDataCopy(ctx context.Context, tableName string, columns []st
 	if err != nil {
 		return fmt.Errorf("%s: 开启事务失败: %w", a.brand(), err)
 	}
+	defer tx.Rollback()
 	fail := func(err error) error {
 		tx.Rollback()
 		return fmt.Errorf("%s: COPY 写入失败: %w", a.brand(), err)
@@ -1822,6 +1823,7 @@ func (a *Base) writeDataMultiRowInsert(ctx context.Context, tableName string, co
 	if err != nil {
 		return fmt.Errorf("%s: 开启事务失败: %w", a.brand(), err)
 	}
+	defer tx.Rollback()
 
 	for offset := 0; offset < len(processedRows); offset += multiRowBatchSize {
 		end := offset + multiRowBatchSize
@@ -2007,6 +2009,7 @@ func (a *Base) WriteDataUpsert(ctx context.Context, tableName string, pkColumns,
 	if err != nil {
 		return fmt.Errorf("%s: 开启事务失败: %w", a.brand(), err)
 	}
+	defer tx.Rollback()
 
 	for offset := 0; offset < len(processedRows); offset += multiRowBatchSize {
 		end := offset + multiRowBatchSize
