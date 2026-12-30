@@ -178,7 +178,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	}
 	if err := a.copyCollection(ctx, tableName, backupName); err != nil {
 		// 备份不完整时保留源集合，并清理本次创建的部分备份。
-		if dropErr := a.db.Collection(backupName).Drop(ctx); dropErr != nil {
+		if dropErr := dropMongoCollectionForCleanup(a.db.Collection(backupName)); dropErr != nil {
 			return backupName, fmt.Errorf("MongoDB: 备份失败: %w（清理部分备份也失败: %v）", err, dropErr)
 		}
 		return "", fmt.Errorf("MongoDB: 备份集合失败: %w", err)
@@ -206,7 +206,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	}
 	if err := a.copyCollection(ctx, backupName, originalName); err != nil {
 		// 恢复失败时删除不完整目标，始终保留可重试的备份。
-		if dropErr := a.db.Collection(originalName).Drop(ctx); dropErr != nil {
+		if dropErr := dropMongoCollectionForCleanup(a.db.Collection(originalName)); dropErr != nil {
 			return fmt.Errorf("MongoDB: 恢复失败: %w（清理部分目标也失败: %v）；备份仍保留", err, dropErr)
 		}
 		return fmt.Errorf("MongoDB: 恢复失败: %w；备份仍保留", err)
@@ -226,7 +226,7 @@ func (a *Adapter) copyCollection(ctx context.Context, sourceName, destinationNam
 	if err != nil {
 		return fmt.Errorf("读取源集合失败: %w", err)
 	}
-	defer cursor.Close(ctx)
+	defer closeMongoCursor(cursor)
 
 	batch := make([]any, 0, mongoCopyBatchSize)
 	for cursor.Next(ctx) {
@@ -256,12 +256,28 @@ func (a *Adapter) copyCollection(ctx context.Context, sourceName, destinationNam
 	return nil
 }
 
+// closeMongoCursor closes server cursors even when the request context has
+// already been cancelled, preventing early failures from leaking cursor resources.
+func closeMongoCursor(cursor *mongo.Cursor) {
+	if cursor == nil { return }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = cursor.Close(ctx)
+}
+
+// dropMongoCollectionForCleanup removes partial output even if the request context
+// was cancelled while copying.
+func dropMongoCollectionForCleanup(collection *mongo.Collection) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return collection.Drop(ctx)
+}
 func copyCollectionIndexes(ctx context.Context, source, destination *mongo.Collection) error {
 	cursor, err := source.Indexes().List(ctx)
 	if err != nil {
 		return err
 	}
-	defer cursor.Close(ctx)
+	defer closeMongoCursor(cursor)
 	models := make([]mongo.IndexModel, 0)
 	for cursor.Next(ctx) {
 		// bson.D preserves compound-index key order. Decoding through bson.M
