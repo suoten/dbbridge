@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -209,6 +210,12 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 }
 
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
+		return nil, fmt.Errorf("MongoDB: invalid pagination: %w", err)
+	}
+	if limit <= 0 {
+		return nil, nil
+	}
 	collection := a.db.Collection(tableName)
 	opts := options.Find().SetSkip(int64(offset)).SetLimit(int64(limit))
 	cursor, err := collection.Find(ctx, bson.D{}, opts)
@@ -236,6 +243,9 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 }
 
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
 	collection := a.db.Collection(tableName)
 	filter := bson.D{}
 	if lastKey != nil {
