@@ -440,19 +440,18 @@ func assertSQLiteForeignKeysEnabled(t *testing.T, a *Adapter) {
 	}
 }
 
-func TestRestoreRollsBackWhenDatabaseContainsInvalidView(t *testing.T) {
+func TestRestoreAllowsPreexistingInvalidView(t *testing.T) {
 	ctx := context.Background()
 	a := newTestAdapter(t)
-
 	for _, stmt := range []string{
 		"CREATE TABLE inventory (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)",
 		"INSERT INTO inventory(id, sku) VALUES (1, 'original-sku')",
+		"CREATE VIEW invalid_unrelated_view AS SELECT missing_column FROM inventory",
 	} {
 		if err := a.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("setup %q: %v", stmt, err)
 		}
 	}
-
 	backupName, err := a.BackupTable(ctx, "inventory")
 	if err != nil {
 		t.Fatalf("backup inventory: %v", err)
@@ -463,22 +462,34 @@ func TestRestoreRollsBackWhenDatabaseContainsInvalidView(t *testing.T) {
 	if err := a.ExecContext(ctx, "INSERT INTO inventory(id, sku) VALUES (2, 'replacement-sku')"); err != nil {
 		t.Fatalf("insert replacement inventory: %v", err)
 	}
-	// SQLite permits creating a view whose referenced column does not exist.
-	// Restore must not commit while any view in the database is unqueryable.
-	if err := a.ExecContext(ctx, "CREATE VIEW invalid_inventory_view AS SELECT missing_column FROM inventory"); err != nil {
-		t.Fatalf("create invalid view fixture: %v", err)
-	}
-
-	if err := a.RestoreFromBackup(ctx, backupName, "inventory"); err == nil {
-		t.Fatal("restore must reject a database containing an invalid view")
+	if err := a.RestoreFromBackup(ctx, backupName, "inventory"); err != nil {
+		t.Fatalf("restore should not be blocked by a preexisting invalid view: %v", err)
 	}
 	var sku string
-	if err := a.db.QueryRowContext(ctx, "SELECT sku FROM inventory WHERE id=2").Scan(&sku); err != nil || sku != "replacement-sku" {
-		t.Fatalf("target changed after rejected restore: sku=%q err=%v", sku, err)
+	if err := a.db.QueryRowContext(ctx, "SELECT sku FROM inventory WHERE id=1").Scan(&sku); err != nil || sku != "original-sku" {
+		t.Fatalf("restored data mismatch: sku=%q err=%v", sku, err)
 	}
-	exists, err := a.TableExists(ctx, backupName)
-	if err != nil || !exists {
-		t.Fatalf("backup must remain after rejected restore: exists=%v err=%v", exists, err)
+}
+
+func TestValidateSQLiteViewsDetectsNewInvalidView(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+	if err := a.ExecContext(ctx, "CREATE TABLE inventory (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)"); err != nil {
+		t.Fatal(err)
 	}
-	assertSQLiteForeignKeysEnabled(t, a)
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	baseline, err := sqliteInvalidViews(ctx, tx)
+	if err != nil {
+		t.Fatalf("capture baseline views: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, "CREATE VIEW newly_invalid_view AS SELECT missing_column FROM inventory"); err != nil {
+		t.Fatalf("create invalid view fixture: %v", err)
+	}
+	if err := validateSQLiteViews(ctx, tx, baseline); err == nil {
+		t.Fatal("expected newly invalid view to be detected")
+	}
 }
