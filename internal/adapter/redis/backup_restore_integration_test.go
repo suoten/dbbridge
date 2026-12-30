@@ -328,8 +328,8 @@ func TestRedisRestorePromotionRejectsConcurrentTargetMutation(t *testing.T) {
 			err = client.Eval(ctx, redisPromoteRestoreScript,
 				[]string{"stage:1", "orders:1", "backup:1"},
 				1, 0, 1, 0,
-				targetSnapshot.dump, targetSnapshot.expiresAtUnix,
-				backupSnapshot.dump, backupSnapshot.expiresAtUnix,
+				redisDumpSHA1(targetSnapshot.dump), targetSnapshot.expiresAtUnix,
+				redisDumpSHA1(backupSnapshot.dump), backupSnapshot.expiresAtUnix,
 			).Err()
 			if err == nil {
 				t.Fatal("promotion must reject a changed target or backup snapshot")
@@ -429,8 +429,8 @@ func TestRedisRestorePromotionRejectsConcurrentTTLMutation(t *testing.T) {
 			err = client.Eval(ctx, redisPromoteRestoreScript,
 				[]string{"stage:1", "orders:1", "backup:1"},
 				1, 0, 1, 0,
-				targetSnapshot.dump, targetSnapshot.expiresAtUnix,
-				backupSnapshot.dump, backupSnapshot.expiresAtUnix,
+				redisDumpSHA1(targetSnapshot.dump), targetSnapshot.expiresAtUnix,
+				redisDumpSHA1(backupSnapshot.dump), backupSnapshot.expiresAtUnix,
 			).Err()
 			if err == nil {
 				t.Fatal("promotion must reject a changed target or backup TTL")
@@ -482,8 +482,8 @@ func TestRedisRestorePromotionAllowsUnchangedExpiringKeys(t *testing.T) {
 	if err := client.Eval(ctx, redisPromoteRestoreScript,
 		[]string{"stage:1", "orders:1", "backup:1"},
 		1, 0, 1, 30000,
-		targetSnapshot.dump, targetSnapshot.expiresAtUnix,
-		backupSnapshot.dump, backupSnapshot.expiresAtUnix,
+		redisDumpSHA1(targetSnapshot.dump), targetSnapshot.expiresAtUnix,
+		redisDumpSHA1(backupSnapshot.dump), backupSnapshot.expiresAtUnix,
 	).Err(); err != nil {
 		t.Fatalf("unchanged finite TTL snapshots should permit promotion: %v", err)
 	}
