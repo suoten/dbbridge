@@ -100,6 +100,7 @@ func Run(host string, port int, assets embed.FS, version string) {
 	mux.HandleFunc("/api/history", s.handleHistory)
 	mux.HandleFunc("/api/history/delete", s.handleHistoryDelete)
 	mux.HandleFunc("/api/backups", s.handleBackups)
+	mux.HandleFunc("/api/backup-audit", s.handleBackupAudit)
 	mux.HandleFunc("/api/backups/restore", s.handleRestoreBackup)
 	mux.HandleFunc("/api/backups/delete", s.handleDeleteBackup)
 	mux.HandleFunc("/api/convert-sql", s.handleConvertSQL)
@@ -562,6 +563,17 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, records)
 }
 
+func (s *Server) handleBackupAudit(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) { return }
+	if s.store == nil {
+		writeJSON(w, http.StatusOK, []history.BackupAuditRecord{})
+		return
+	}
+	records, err := s.store.GetBackupAudit(100)
+	if err != nil { writeError(w, http.StatusInternalServerError, err.Error()); return }
+	writeJSON(w, http.StatusOK, records)
+}
+
 // handleHistoryDelete 删除单条迁移历史
 func (s *Server) handleHistoryDelete(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
@@ -634,6 +646,18 @@ func (s *Server) progressSnapshot(sinceSeq int64) (running bool, hasInfo bool, i
 	return
 }
 
+func (s *Server) saveBackupAudit(config types.ConnectionConfig, action, backupName, status, details string) {
+	if s.store == nil { return }
+	host := config.Host
+	if config.Type == "sqlite" || config.Type == "access" { host = "(file)" }
+	record := history.BackupAuditRecord{
+		Action: action, DatabaseType: string(config.Type), Host: host, Database: config.Database,
+		BackupName: backupName, Status: status, Details: details,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if err := s.store.SaveBackupAudit(record); err != nil { log.Printf("保存备份操作审计失败: %v", err) }
+}
+
 func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
@@ -672,6 +696,13 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if len(req.BackupNames) > 0 {
 		result := s.backup.RestoreAllTables(ctx, req.Config, req.BackupNames)
+		status := "success"
+		if result.FailedCount > 0 || result.CancelledCount > 0 { status = "partial" }
+		if result.SuccessCount == 0 && result.FailedCount > 0 { status = "failed" }
+		details := fmt.Sprintf("成功 %d，失败 %d，取消 %d", result.SuccessCount, result.FailedCount, result.CancelledCount)
+		if len(result.Warnings) > 0 { details += "；警告: " + strings.Join(result.Warnings, "；") }
+		if len(result.FailedItems) > 0 { details += "；失败明细: " + strings.Join(result.FailedItems, "；") }
+		s.saveBackupAudit(req.Config, "restore_batch", strings.Join(req.BackupNames, ", "), status, details)
 		writeJSON(w, http.StatusOK, result)
 		return
 	}
@@ -679,14 +710,15 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var committedErr *types.RestoreCommittedError
 		if errors.As(err, &committedErr) {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"success": true, "restored": originalName, "warning": err.Error(),
-			})
+			s.saveBackupAudit(req.Config, "restore", req.BackupName, "warning", err.Error())
+			writeJSON(w, http.StatusOK, map[string]any{"success": true, "restored": originalName, "warning": err.Error()})
 			return
 		}
+		s.saveBackupAudit(req.Config, "restore", req.BackupName, "failed", err.Error())
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.saveBackupAudit(req.Config, "restore", req.BackupName, "success", "恢复完成")
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "restored": originalName})
 }
 
@@ -704,9 +736,11 @@ func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	if err := s.backup.DeleteBackup(ctx, req.Config, req.BackupName); err != nil {
+		s.saveBackupAudit(req.Config, "delete_backup", req.BackupName, "failed", err.Error())
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.saveBackupAudit(req.Config, "delete_backup", req.BackupName, "success", "备份已删除")
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 

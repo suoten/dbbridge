@@ -70,3 +70,28 @@ func TestInitSchemaUpgradesLegacyHistoryTable(t *testing.T) {
 		t.Fatalf("tables_cancelled column count = %d, want 1", count)
 	}
 }
+
+
+func TestBackupAuditRecordsRoundTripWithoutCredentials(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil { t.Fatal(err) }
+	defer db.Close()
+	if err := initSchema(db); err != nil { t.Fatal(err) }
+	store := &Store{db: db}
+	want := BackupAuditRecord{
+		Action: "restore", DatabaseType: "postgres", Host: "db.internal:5432",
+		Database: "production", BackupName: "_bak_orders_20261229_101112",
+		Status: "warning", Details: "restore committed; connection cleanup warning",
+		CreatedAt: "2026-12-30T01:02:03Z",
+	}
+	if err := store.SaveBackupAudit(want); err != nil { t.Fatal(err) }
+	got, err := store.GetBackupAudit(10)
+	if err != nil { t.Fatal(err) }
+	if len(got) != 1 { t.Fatalf("records=%d, want 1", len(got)) }
+	if got[0].Action != want.Action || got[0].DatabaseType != want.DatabaseType ||
+		got[0].Host != want.Host || got[0].Database != want.Database ||
+		got[0].BackupName != want.BackupName || got[0].Status != want.Status ||
+		got[0].Details != want.Details || got[0].CreatedAt != want.CreatedAt {
+		t.Fatalf("audit round trip mismatch: got %+v want %+v", got[0], want)
+	}
+}

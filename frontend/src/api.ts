@@ -52,6 +52,18 @@ export interface GetBackupTablesResult {
   error?: string
 }
 
+export interface BackupAuditRecord {
+  id: number
+  action: string
+  databaseType: string
+  host: string
+  database: string
+  backupName: string
+  status: string
+  details?: string
+  createdAt: string
+}
+
 export interface RestoreRequest {
   connection: ConnectionConfig
   backupName?: string
@@ -306,6 +318,12 @@ export async function OpenInFolder(path: string): Promise<SimpleResult> {
 // ====================================================================
 
 // Web 端点请求体为 {config}，响应为 {backups}；对齐成绑定层的 {success, tables}
+export async function GetBackupAudit(): Promise<BackupAuditRecord[]> {
+  const app = wailsApp()
+  if (app) return app.GetBackupAudit()
+  return getJSON<BackupAuditRecord[]>('/api/backup-audit')
+}
+
 export async function GetBackupTables(config: ConnectionConfig): Promise<GetBackupTablesResult> {
   const app = wailsApp()
   if (app) return app.GetBackupTables(config)

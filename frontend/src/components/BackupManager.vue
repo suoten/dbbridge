@@ -2,6 +2,7 @@
 import { ref, computed, onMounted } from 'vue'
 import {
   Archive,
+  History,
   RotateCcw,
   Trash2,
   RefreshCw,
@@ -30,6 +31,7 @@ interface BackupItem {
 }
 
 const backups = ref<BackupItem[]>([])
+const auditRecords = ref<api.BackupAuditRecord[]>([])
 const loading = ref(false)
 const actionLoading = ref<string | null>(null) // 正在操作的备份表名
 const message = ref<{ type: 'success' | 'error' | 'info'; text: string } | null>(null)
@@ -59,6 +61,14 @@ async function loadBackups(keepMsg = false) {
   }
 }
 
+async function loadAudit() {
+  try {
+    auditRecords.value = await api.GetBackupAudit()
+  } catch {
+    auditRecords.value = []
+  }
+}
+
 function selectAll() {
   backups.value.forEach(b => (b.selected = true))
 }
@@ -82,6 +92,7 @@ async function restoreOne(backup: BackupItem) {
         : { type: 'success', text: `已回滚: ${backup.originalName}（从 ${backup.backupName} 恢复）` }
       emit('restored', backup.originalName)
       await loadBackups(true)
+      await loadAudit()
     } else {
       message.value = { type: 'error', text: result.error || '回滚失败' }
     }
@@ -249,6 +260,22 @@ onMounted(() => {
         </div>
       </div>
     </div>
+
+    <!-- 最近的备份操作审计 -->
+    <section v-if="auditRecords.length" class="bm-audit">
+      <div class="bm-title"><History :size="16" /><span>最近操作记录</span></div>
+      <div v-for="record in auditRecords.slice(0, 10)" :key="record.id" class="bm-audit-item">
+        <div class="bm-audit-main">
+          <strong>{{ record.action === 'delete_backup' ? '删除备份' : record.action === 'restore_batch' ? '批量恢复' : '恢复备份' }}</strong>
+          <span>{{ record.backupName }}</span>
+        </div>
+        <div class="bm-audit-meta">
+          <span>{{ record.databaseType }} · {{ record.host }} · {{ record.database }}</span>
+          <span>{{ new Date(record.createdAt).toLocaleString() }}</span>
+        </div>
+        <div class="bm-audit-result" :class="record.status">{{ record.status === 'success' ? '成功' : record.status === 'warning' ? '成功（有警告）' : record.status === 'partial' ? '部分完成' : '失败' }}<span v-if="record.details"> · {{ record.details }}</span></div>
+      </div>
+    </section>
 
     <!-- 空状态 -->
     <div class="bm-empty" v-else-if="!loading">

@@ -99,6 +99,18 @@ func initSchema(db *sql.DB) error {
 		created_at TEXT NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS idx_migration_created ON migration_records(created_at DESC);
+	CREATE TABLE IF NOT EXISTS backup_audit_records (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		action TEXT NOT NULL,
+		database_type TEXT NOT NULL,
+		host TEXT NOT NULL,
+		database_name TEXT NOT NULL,
+		backup_name TEXT NOT NULL,
+		status TEXT NOT NULL,
+		details TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_backup_audit_created ON backup_audit_records(created_at DESC);
 	`
 	if _, err := db.Exec(schema); err != nil {
 		return err
@@ -225,4 +237,63 @@ func (s *Store) DeleteRecord(id int64) error {
 // Close 关闭存储
 func (s *Store) Close() error {
 	return s.db.Close()
+}
+
+
+// BackupAuditRecord records a backup restore or deletion without storing credentials.
+type BackupAuditRecord struct {
+	ID           int64  `json:"id"`
+	Action       string `json:"action"`
+	DatabaseType string `json:"databaseType"`
+	Host         string `json:"host"`
+	Database     string `json:"database"`
+	BackupName   string `json:"backupName"`
+	Status       string `json:"status"`
+	Details      string `json:"details,omitempty"`
+	CreatedAt    string `json:"createdAt"`
+}
+
+// SaveBackupAudit persists one backup operation audit event.
+func (s *Store) SaveBackupAudit(record BackupAuditRecord) error {
+	if record.CreatedAt == "" {
+		record.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO backup_audit_records
+		(action, database_type, host, database_name, backup_name, status, details, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, record.Action, record.DatabaseType, record.Host, record.Database, record.BackupName,
+		record.Status, record.Details, record.CreatedAt)
+	if err != nil {
+		return fmt.Errorf("保存备份操作审计失败: %w", err)
+	}
+	return nil
+}
+
+// GetBackupAudit returns the newest audit events, bounded to prevent unbounded UI responses.
+func (s *Store) GetBackupAudit(limit int) ([]BackupAuditRecord, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.db.Query(`
+		SELECT id, action, database_type, host, database_name, backup_name, status, details, created_at
+		FROM backup_audit_records ORDER BY id DESC LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("读取备份操作审计失败: %w", err)
+	}
+	defer rows.Close()
+	records := make([]BackupAuditRecord, 0)
+	for rows.Next() {
+		var record BackupAuditRecord
+		if err := rows.Scan(&record.ID, &record.Action, &record.DatabaseType, &record.Host,
+			&record.Database, &record.BackupName, &record.Status, &record.Details, &record.CreatedAt); err != nil {
+			return nil, fmt.Errorf("读取备份操作审计失败: %w", err)
+		}
+		records = append(records, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历备份操作审计失败: %w", err)
+	}
+	return records, nil
 }
