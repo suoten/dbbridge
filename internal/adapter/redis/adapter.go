@@ -397,47 +397,58 @@ func redisDumpSHA1(dump string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (a *Adapter) readBackupEntries(ctx context.Context, backupName, targetName string) ([]redisBackupEntry, error) {
+func (a *Adapter) stageBackupEntries(ctx context.Context, backupName, targetName, stagingPrefix string) (entries []redisBackupEntry, stagingKeys []string, stageErr error) {
 	keys, err := a.scanKeys(ctx, backupName+":*")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(keys) == 0 {
-		return nil, fmt.Errorf("Redis: backup %q contains no keys; refusing to replace target", backupName)
+		return nil, nil, fmt.Errorf("Redis: backup %q contains no keys; refusing to replace target", backupName)
 	}
-	entries := make([]redisBackupEntry, 0, len(keys))
+	stagingKeys = make([]string, 0, len(keys))
+	entries = make([]redisBackupEntry, 0, len(keys))
+	defer func() {
+		if stageErr == nil || len(stagingKeys) == 0 {
+			return
+		}
+		if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
+			stageErr = fmt.Errorf("%w (staging cleanup failed: %v)", stageErr, cleanupErr)
+		}
+	}()
 	for _, backupKey := range keys {
 		snapshot, snapshotErr := snapshotRedisKeyState(ctx, a.client, backupKey)
 		if snapshotErr != nil {
-			return nil, fmt.Errorf("Redis: snapshot backup key %q failed: %w", backupKey, snapshotErr)
+			return nil, stagingKeys, fmt.Errorf("Redis: snapshot backup key %q failed: %w", backupKey, snapshotErr)
 		}
 		if snapshot.expiresAtUnix == -2 {
-			return nil, fmt.Errorf("Redis: backup key %q expired during restore preparation", backupKey)
+			return nil, stagingKeys, fmt.Errorf("Redis: backup key %q expired during restore preparation", backupKey)
 		}
-		dump := snapshot.dump
 		ttl := time.Duration(0)
 		expiresAt := time.Time{}
 		if snapshot.ttlMillis > 0 {
 			ttl = time.Duration(snapshot.ttlMillis)*time.Millisecond - time.Since(snapshot.capturedAt)
 			if ttl < time.Millisecond {
-				return nil, fmt.Errorf("Redis: backup key %q expired while preparing restore", backupKey)
+				return nil, stagingKeys, fmt.Errorf("Redis: backup key %q expired while preparing restore", backupKey)
 			}
 			expiresAt = time.Now().Add(ttl)
 		}
 		suffix := strings.TrimPrefix(backupKey, backupName+":")
+		targetKey := targetName + ":" + suffix
+		stagingKey := stagingPrefix + ":" + suffix
+		if err := a.client.Restore(ctx, stagingKey, 0, snapshot.dump).Err(); err != nil {
+			return nil, stagingKeys, fmt.Errorf("Redis: stage restore key %q failed; live keys were not changed: %w", targetKey, err)
+		}
+		stagingKeys = append(stagingKeys, stagingKey)
 		entries = append(entries, redisBackupEntry{
-			backupKey:     backupKey,
-			targetKey:     targetName + ":" + suffix,
-			dump:          dump,
-			dumpHash:      redisDumpSHA1(dump),
-			ttl:           ttl,
-			expiresAt:     expiresAt,
-			expiresAtUnix: snapshot.expiresAtUnix,
+			backupKey: backupKey, targetKey: targetKey, stagingKey: stagingKey,
+			dumpHash: redisDumpSHA1(snapshot.dump), ttl: ttl,
+			expiresAt: expiresAt, expiresAtUnix: snapshot.expiresAtUnix,
 		})
+		// Do not retain snapshot.dump: Redis staging now owns this payload.
+		snapshot.dump = ""
 	}
-	return entries, nil
+	return entries, stagingKeys, nil
 }
-
 // formatRedisBackupTimestamp uses an explicit nanosecond field. Go's time
 // layout syntax does not recognize fractional seconds after an underscore.
 func formatRedisBackupTimestamp(now time.Time) string {
@@ -674,38 +685,11 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 	if backupName == originalName || strings.HasPrefix(backupName, originalName+":") || strings.HasPrefix(originalName, backupName+":") {
 		return fmt.Errorf("Redis: backup prefix %q overlaps target prefix %q", backupName, originalName)
 	}
-	// Read and validate every backup payload before touching the live keyspace.
-	entries, err := a.readBackupEntries(ctx, backupName, originalName)
+	// Stream each backup payload directly into a private staging key. Only
+	// metadata and digests remain in Go memory until atomic promotion.
+	entries, stagingKeys, err := a.stageBackupEntries(ctx, backupName, originalName, stagingPrefix)
 	if err != nil {
 		return err
-	}
-
-	// Prepare every staged key without an expiration. The original TTL is
-	// applied during promotion so a short-lived key cannot expire mid-restore.
-	stagingKeys := make([]string, 0, len(entries))
-	for i := range entries {
-		entries[i].stagingKey = stagingPrefix + ":" + strings.TrimPrefix(entries[i].targetKey, originalName+":")
-		if !entries[i].expiresAt.IsZero() {
-			entries[i].ttl = time.Until(entries[i].expiresAt)
-			if entries[i].ttl < time.Millisecond {
-				if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
-					return fmt.Errorf("Redis: backup key %q expired while staging restore; staging cleanup failed: %v", entries[i].backupKey, cleanupErr)
-				}
-				return fmt.Errorf("Redis: backup key %q expired while staging restore", entries[i].backupKey)
-			}
-		}
-		if err := a.client.Restore(ctx, entries[i].stagingKey, 0, entries[i].dump).Err(); err != nil {
-			if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
-				return fmt.Errorf("Redis: stage restore key %q failed; live keys were not changed: %w (staging cleanup failed: %v)", entries[i].targetKey, err, cleanupErr)
-			}
-			return fmt.Errorf("Redis: stage restore key %q failed; live keys were not changed: %w", entries[i].targetKey, err)
-		}
-		// Track only keys this attempt successfully created. If RESTORE failed
-		// because a staging name already existed, cleanup must not delete it.
-		stagingKeys = append(stagingKeys, entries[i].stagingKey)
-		// The staged Redis key now owns the payload; retain only its digest
-		// for the final optimistic concurrency check.
-		entries[i].dump = ""
 	}
 
 	// Snapshot the current target keys. Lua rechecks these exact payloads before
