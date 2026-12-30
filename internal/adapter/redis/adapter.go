@@ -899,6 +899,21 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 	return fmt.Sprintf("-- Redis: 删除前缀 %s:* 的所有键", tableName), nil
 }
 
+// redisPageBounds computes a safe slice range for offset pagination.
+func redisPageBounds(total, offset, limit int) (int, int, error) {
+	if offset < 0 {
+		return 0, 0, fmt.Errorf("Redis: offset must not be negative: %d", offset)
+	}
+	if limit <= 0 || offset >= total {
+		return min(offset, total), min(offset, total), nil
+	}
+	end := total
+	if limit < total-offset {
+		end = offset + limit
+	}
+	return offset, end, nil
+}
+
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
 	// Match SQL pagination semantics for invalid/empty ranges before scanning Redis.
 	if offset < 0 {
@@ -926,15 +941,14 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 		return nil, fmt.Errorf("Redis: 扫描数据失败: %w", err)
 	}
 
-	// Clamp before addition so a very large limit cannot overflow int.
-	if offset >= len(allKeys) {
+	start, end, err := redisPageBounds(len(allKeys), offset, limit)
+	if err != nil {
+		return nil, err
+	}
+	if start == end {
 		return nil, nil
 	}
-	end := len(allKeys)
-	if remaining := len(allKeys) - offset; limit < remaining {
-		end = offset + limit
-	}
-	keys := allKeys[offset:end]
+	keys := allKeys[start:end]
 
 	var result []types.Row
 	for _, key := range keys {
