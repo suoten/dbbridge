@@ -301,27 +301,69 @@ func validateRestoreTarget(backupExists, targetExists bool) error {
 }
 
 func (a *Adapter) copyTableRows(ctx context.Context, sourceName, destinationName string, columns []string) error {
-	if len(columns) == 0 { return nil }
+	if len(columns) == 0 {
+		return nil
+	}
 	columnList := quoteIdentifiers(columns)
 	placeholders := make([]string, len(columns))
-	for i := range placeholders { placeholders[i] = "?" }
-	insertSQL := fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s)`, escapeIdent(destinationName), columnList, strings.Join(placeholders, ", "))
+	for i := range placeholders {
+		placeholders[i] = "?"
+	}
+	insertSQL := fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s)`,
+		escapeIdent(destinationName), columnList, strings.Join(placeholders, ", "))
 	actualSource := a.resolveTableName(ctx, sourceName)
 	iter := a.session.Query(fmt.Sprintf(`SELECT %s FROM "%s"`, columnList, escapeIdent(actualSource))).WithContext(ctx).Iter()
+
+	batch := a.session.NewBatch(gocql.UnloggedBatch)
+	batchRows := 0
+	totalRows := 0
+	flush := func() error {
+		if batchRows == 0 {
+			return nil
+		}
+		if err := a.session.ExecuteBatch(batch.WithContext(ctx)); err != nil {
+			return fmt.Errorf("写入目标表失败（本批 %d 行，累计已提交 %d 行）: %w", batchRows, totalRows, err)
+		}
+		batch = a.session.NewBatch(gocql.UnloggedBatch)
+		batchRows = 0
+		totalRows += maxScyllaDBBatchSize
+		return nil
+	}
+
 	rowData := make(map[string]any)
 	for iter.MapScan(rowData) {
-		if err := ctx.Err(); err != nil { _ = iter.Close(); return err }
+		if err := ctx.Err(); err != nil {
+			_ = iter.Close()
+			return err
+		}
 		values := make([]any, len(columns))
-		for i, column := range columns { values[i] = rowData[column] }
-		if err := a.session.Query(insertSQL, values...).WithContext(ctx).Exec(); err != nil { _ = iter.Close(); return fmt.Errorf("写入目标表失败: %w", err) }
+		for i, column := range columns {
+			values[i] = rowData[column]
+		}
+		batch.Query(insertSQL, values...)
+		batchRows++
+		if batchRows >= maxScyllaDBBatchSize {
+			if err := flush(); err != nil {
+				_ = iter.Close()
+				return err
+			}
+		}
 		rowData = make(map[string]any)
 	}
-	if err := iter.Close(); err != nil { return fmt.Errorf("读取源表失败: %w", err) }
-	if err := ctx.Err(); err != nil { return err }
+	if err := iter.Close(); err != nil {
+		return fmt.Errorf("读取源表失败: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if batchRows > 0 {
+		if err := a.session.ExecuteBatch(batch.WithContext(ctx)); err != nil {
+			return fmt.Errorf("写入目标表失败（最后一批 %d 行，累计已提交 %d 行）: %w", batchRows, totalRows, err)
+		}
+		totalRows += batchRows
+	}
 	return nil
 }
-
-// dropTableForCleanup uses an independent deadline so cancellation does not block cleanup.
 func (a *Adapter) dropTableForCleanup(tableName string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -430,44 +472,60 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 	return result, nil
 }
 
+const maxScyllaDBBatchSize = 100
+
 func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []string, rows []types.Row) error {
 	if len(rows) == 0 {
 		return nil
 	}
+	if len(columns) == 0 {
+		return fmt.Errorf("ScyllaDB: 写入列不能为空")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	schema, err := a.GetTableSchema(ctx, tableName)
+	if err != nil {
+		return fmt.Errorf("ScyllaDB: 获取目标表结构失败: %w", err)
+	}
+	colTypes := make(map[string]string, len(schema.Columns))
+	for _, column := range schema.Columns {
+		colTypes[strings.ToLower(column.Name)] = strings.ToLower(column.DataType)
+	}
+
 	placeholders := make([]string, len(columns))
-	for i := range columns {
+	for i := range placeholders {
 		placeholders[i] = "?"
 	}
 	query := fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s)`,
 		escapeIdent(tableName), quoteIdentifiers(columns), strings.Join(placeholders, ", "))
 
-	// 获取目标表 schema，用于值类型转换（gocql 要求值类型与列类型严格匹配）
-	schema, _ := a.GetTableSchema(ctx, tableName)
-	colTypes := make(map[string]string, len(schema.Columns))
-	for _, c := range schema.Columns {
-		colTypes[strings.ToLower(c.Name)] = strings.ToLower(c.DataType)
-	}
-
-	batch := a.session.NewBatch(gocql.UnloggedBatch)
-	for _, row := range rows {
-		values := make([]any, len(columns))
-		for i, col := range columns {
-			if val, ok := row[col]; ok {
-				values[i] = convertScyllaValue(val, colTypes[strings.ToLower(col)])
-			} else {
-				values[i] = nil
-			}
+	for start := 0; start < len(rows); start += maxScyllaDBBatchSize {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("ScyllaDB: 写入已取消（已提交 %d/%d 行）: %w", start, len(rows), err)
 		}
-		batch.Query(query, values...)
-	}
-	if err := a.session.ExecuteBatch(batch); err != nil {
-		return fmt.Errorf("ScyllaDB: 写入数据失败: %w", err)
+		end := start + maxScyllaDBBatchSize
+		if end > len(rows) {
+			end = len(rows)
+		}
+		batch := a.session.NewBatch(gocql.UnloggedBatch)
+		for _, row := range rows[start:end] {
+			values := make([]any, len(columns))
+			for i, column := range columns {
+				if value, ok := row[column]; ok {
+					values[i] = convertScyllaValue(value, colTypes[strings.ToLower(column)])
+				}
+			}
+			batch.Query(query, values...)
+		}
+		if err := a.session.ExecuteBatch(batch.WithContext(ctx)); err != nil {
+			return fmt.Errorf("ScyllaDB: 写入批次失败（行范围 %d-%d，共 %d 行；此前批次可能已提交）: %w",
+				start+1, end, end-start, err)
+		}
 	}
 	return nil
 }
-
-// convertScyllaValue 将值转换为 ScyllaDB 列类型兼容的 Go 类型。
-// gocql 驱动要求值类型与列类型严格匹配，string 无法写入 double/float/int 列。
 func convertScyllaValue(val any, cassType string) any {
 	if val == nil {
 		return nil
