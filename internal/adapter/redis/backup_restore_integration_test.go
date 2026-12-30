@@ -1,8 +1,8 @@
 package redis
 
 import (
-	"fmt"
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
