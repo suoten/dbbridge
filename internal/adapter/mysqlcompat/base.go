@@ -726,12 +726,12 @@ func (a *Base) MapType(col types.ColumnMeta) string {
 // 直接 string(b) 会破坏 BLOB 中的非 UTF-8 字节（NULL 字节、二进制数据）。
 // 安全方案：对 TEXT 类列转 string（便于 NormalizeTimeValue 等字符串处理），
 // 对 BLOB/BINARY 列保留 []byte 原样传递给目标库驱动。
-func (a *Base) scanRows(ctx context.Context, query string, args []any, cols []string) ([]types.Row, error) {
+func (a *Base) scanRows(ctx context.Context, query string, args []any, cols []string) (result []types.Row, retErr error) {
 	rows, err := a.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询数据失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, rows.Close()) }()
 
 	// 获取列类型信息，区分文本和二进制列
 	colTypes, err := rows.ColumnTypes()
@@ -750,7 +750,7 @@ func (a *Base) scanRows(ctx context.Context, query string, args []any, cols []st
 			strings.Contains(typeStr, "VARBINARY")
 	}
 
-	var result []types.Row
+	result = nil
 	for rows.Next() {
 		values := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
