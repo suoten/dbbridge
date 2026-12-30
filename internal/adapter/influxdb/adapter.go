@@ -103,7 +103,8 @@ schema.measurements(bucket: %s)`, fluxString(a.bucket))
 	return tables, nil
 }
 
-// GetTableSchema 获取 measurement 的结构（tag keys + fifunc (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (schema types.TableSchema, retErr error) {
+// GetTableSchema 获取 measurement 的结构（tag keys + fields）
+func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (schema types.TableSchema, retErr error) {
 	schema = types.TableSchema{Name: tableName}
 
 	// 获取 tag keys
