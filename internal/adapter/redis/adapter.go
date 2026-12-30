@@ -1134,44 +1134,57 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 			command = pipe.Set(ctx, key, value, 0)
 		case "hash":
 			var fields map[string]string
-			if err := json.Unmarshal([]byte(value), &fields); err == nil && len(fields) > 0 {
-				args := make([]any, 0, len(fields)*2)
-				for field, fieldValue := range fields {
-					args = append(args, field, fieldValue)
-				}
-				command = pipe.HSet(ctx, key, args...)
-			} else {
-				command = pipe.HSet(ctx, key, "value", value)
+			if err := json.Unmarshal([]byte(value), &fields); err != nil {
+				return fmt.Errorf("Redis: 输入第 %d 行 hash 值不是有效 JSON 对象: %w", rowIndex+1, err)
 			}
+			if len(fields) == 0 {
+				return fmt.Errorf("Redis: 输入第 %d 行 hash 值为空，拒绝写入空 hash", rowIndex+1)
+			}
+			fieldNames := make([]string, 0, len(fields))
+			for field := range fields {
+				fieldNames = append(fieldNames, field)
+			}
+			sort.Strings(fieldNames)
+			args := make([]any, 0, len(fields)*2)
+			for _, field := range fieldNames {
+				args = append(args, field, fields[field])
+			}
+			command = pipe.HSet(ctx, key, args...)
 		case "list":
 			var values []string
-			if err := json.Unmarshal([]byte(value), &values); err == nil && len(values) > 0 {
-				args := make([]any, len(values))
-				for j, item := range values {
-					args[j] = item
-				}
-				command = pipe.RPush(ctx, key, args...)
-			} else {
-				command = pipe.RPush(ctx, key, value)
+			if err := json.Unmarshal([]byte(value), &values); err != nil {
+				return fmt.Errorf("Redis: 输入第 %d 行 list 值不是有效 JSON 数组: %w", rowIndex+1, err)
 			}
+			if len(values) == 0 {
+				return fmt.Errorf("Redis: 输入第 %d 行 list 值为空，拒绝写入空 list", rowIndex+1)
+			}
+			args := make([]any, len(values))
+			for j, item := range values {
+				args[j] = item
+			}
+			command = pipe.RPush(ctx, key, args...)
 		case "set":
 			var values []string
-			if err := json.Unmarshal([]byte(value), &values); err == nil && len(values) > 0 {
-				args := make([]any, len(values))
-				for j, item := range values {
-					args[j] = item
-				}
-				command = pipe.SAdd(ctx, key, args...)
-			} else {
-				command = pipe.SAdd(ctx, key, value)
+			if err := json.Unmarshal([]byte(value), &values); err != nil {
+				return fmt.Errorf("Redis: 输入第 %d 行 set 值不是有效 JSON 数组: %w", rowIndex+1, err)
 			}
+			if len(values) == 0 {
+				return fmt.Errorf("Redis: 输入第 %d 行 set 值为空，拒绝写入空 set", rowIndex+1)
+			}
+			args := make([]any, len(values))
+			for j, item := range values {
+				args[j] = item
+			}
+			command = pipe.SAdd(ctx, key, args...)
 		case "zset":
 			var values []redis.Z
-			if err := json.Unmarshal([]byte(value), &values); err == nil && len(values) > 0 {
-				command = pipe.ZAdd(ctx, key, values...)
-			} else {
-				command = pipe.Set(ctx, key, value, 0)
+			if err := json.Unmarshal([]byte(value), &values); err != nil {
+				return fmt.Errorf("Redis: 输入第 %d 行 zset 值不是有效 JSON 数组: %w", rowIndex+1, err)
 			}
+			if len(values) == 0 {
+				return fmt.Errorf("Redis: 输入第 %d 行 zset 值为空，拒绝写入空 zset", rowIndex+1)
+			}
+			command = pipe.ZAdd(ctx, key, values...)
 		default:
 			command = pipe.Set(ctx, key, value, 0)
 		}
