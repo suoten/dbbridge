@@ -250,3 +250,25 @@ func TestTDengineBackupIdentifierEnforcesByteLimit(t *testing.T) {
 		t.Fatal("empty source table name must be rejected")
 	}
 }
+
+func TestValidateTDengineBackupCounts(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		before, after, backup int64
+		wantErr bool
+	}{
+		{name: "matching counts", before: 12, after: 12, backup: 12},
+		{name: "empty table", before: 0, after: 0, backup: 0},
+		{name: "source gained rows", before: 12, after: 13, backup: 12, wantErr: true},
+		{name: "source lost rows", before: 12, after: 11, backup: 12, wantErr: true},
+		{name: "backup incomplete", before: 12, after: 12, backup: 10, wantErr: true},
+		{name: "negative source count", before: -1, after: -1, backup: -1, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateTDengineBackupCounts(tt.before, tt.after, tt.backup)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validateTDengineBackupCounts() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}

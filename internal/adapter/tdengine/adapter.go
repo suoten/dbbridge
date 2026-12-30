@@ -340,6 +340,20 @@ func validateTDengineRestoreSchema(expected, actual types.TableSchema) error {
 	}
 	return nil
 }
+
+func validateTDengineBackupCounts(sourceBefore, sourceAfter, backup int64) error {
+	if sourceBefore < 0 || sourceAfter < 0 || backup < 0 {
+		return fmt.Errorf("TDengine: backup row counts must not be negative")
+	}
+	if sourceBefore != sourceAfter {
+		return fmt.Errorf("TDengine: source changed during backup (before=%d after=%d)", sourceBefore, sourceAfter)
+	}
+	if backup != sourceBefore {
+		return fmt.Errorf("TDengine: backup row count mismatch (source=%d backup=%d)", sourceBefore, backup)
+	}
+	return nil
+}
+
 func validateTDengineStagedRestoreCounts(backupBefore, backupAfter, staged int64) error {
 	if backupBefore < 0 || backupAfter < 0 || staged < 0 {
 		return fmt.Errorf("TDengine: restore row counts must not be negative")
@@ -371,8 +385,55 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	if err != nil {
 		return "", err
 	}
+
+	sourceSchemaBefore, err := a.GetTableSchema(ctx, tableName)
+	if err != nil {
+		return "", fmt.Errorf("TDengine: inspect source table %q before backup failed: %w", tableName, err)
+	}
+	sourceRowsBefore, err := a.GetRowCount(ctx, tableName)
+	if err != nil {
+		return "", fmt.Errorf("TDengine: count source table %q before backup failed: %w", tableName, err)
+	}
+
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(backupName), escapeIdent(tableName))); err != nil {
-		return "", fmt.Errorf("TDengine: create backup for %q failed: %w", tableName, err)
+		// A transport failure may be returned after the server committed the
+		// CREATE. Do not DROP a name whose ownership is uncertain.
+		return "", fmt.Errorf("TDengine: create backup for %q returned an ambiguous error; backup table may exist as %q: %w", tableName, backupName, err)
+	}
+
+	cleanupBackup := func(cause error) error {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, cleanupErr := a.db.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(backupName))); cleanupErr != nil {
+			return fmt.Errorf("%w; unverified backup %q cleanup failed and may remain: %v", cause, backupName, cleanupErr)
+		}
+		return cause
+	}
+
+	sourceSchemaAfter, err := a.GetTableSchema(ctx, tableName)
+	if err != nil {
+		return "", cleanupBackup(fmt.Errorf("TDengine: inspect source table %q after backup failed: %w", tableName, err))
+	}
+	if err := validateTDengineRestoreSchema(sourceSchemaBefore, sourceSchemaAfter); err != nil {
+		return "", cleanupBackup(fmt.Errorf("TDengine: source table %q schema changed during backup: %w", tableName, err))
+	}
+	sourceRowsAfter, err := a.GetRowCount(ctx, tableName)
+	if err != nil {
+		return "", cleanupBackup(fmt.Errorf("TDengine: recount source table %q after backup failed: %w", tableName, err))
+	}
+	backupSchema, err := a.GetTableSchema(ctx, backupName)
+	if err != nil {
+		return "", cleanupBackup(fmt.Errorf("TDengine: inspect created backup %q failed: %w", backupName, err))
+	}
+	if err := validateTDengineRestoreSchema(sourceSchemaBefore, backupSchema); err != nil {
+		return "", cleanupBackup(fmt.Errorf("TDengine: created backup %q schema verification failed: %w", backupName, err))
+	}
+	backupRows, err := a.GetRowCount(ctx, backupName)
+	if err != nil {
+		return "", cleanupBackup(fmt.Errorf("TDengine: count created backup %q failed: %w", backupName, err))
+	}
+	if err := validateTDengineStagedRestoreCounts(sourceRowsBefore, sourceRowsAfter, backupRows); err != nil {
+		return "", cleanupBackup(fmt.Errorf("TDengine: backup %q verification failed: %w", backupName, err))
 	}
 	return backupName, nil
 }
