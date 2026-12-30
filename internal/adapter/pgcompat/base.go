@@ -550,7 +550,7 @@ ORDER BY kcu.ordinal_position
 		for defRows.Next() {
 			var name, method, def string
 			if err := defRows.Scan(&name, &method, &def); err != nil {
-			return schema, fmt.Errorf("%s: 读取索引定义失败: %w", a.brand(), err)
+				return schema, fmt.Errorf("%s: 读取索引定义失败: %w", a.brand(), err)
 			}
 			defs[name] = [2]string{method, def}
 		}
