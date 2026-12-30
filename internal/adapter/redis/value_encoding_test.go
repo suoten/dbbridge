@@ -21,24 +21,25 @@ func TestEncodeRedisValue(t *testing.T) {
 		{name: "invalid string runtime type", kind: "string", value: 42, wantErr: true},
 		{name: "unsupported JSON value", kind: "hash", value: make(chan int), wantErr: true},
 	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := encodeRedisValue(tt.kind, tt.value)
-				if (err != nil) != tt.wantErr {
-					t.Fatalf("encodeRedisValue() error = %v, wantErr %v", err, tt.wantErr)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("encodeRedisValue() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err != nil {
+				return
+			}
+			if got != tt.want {
+				t.Fatalf("encodeRedisValue() = %q, want %q", got, tt.want)
+			}
+			if tt.kind != "string" {
+				var decoded any
+				if err := json.Unmarshal([]byte(got), &decoded); err != nil {
+					t.Fatalf("encoded value is not valid JSON: %v", err)
 				}
-				if err != nil {
-					return
-				}
-				if got != tt.want {
-					t.Fatalf("encodeRedisValue() = %q, want %q", got, tt.want)
-				}
-				if tt.kind != "string" {
-					var decoded any
-					if err := json.Unmarshal([]byte(got), &decoded); err != nil {
-						t.Fatalf("encoded value is not valid JSON: %v", err)
-					}
-				}
-			})
+			}
+		})
 	}
 }
