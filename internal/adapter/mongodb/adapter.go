@@ -501,18 +501,14 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 			docs = append(docs, doc)
 		}
 		result, err := collection.InsertMany(ctx, docs)
-		if result != nil {
-			inserted += len(result.InsertedIDs)
-		}
 		if err != nil {
-			return fmt.Errorf("MongoDB: 写入数据失败（当前批次输入行 %d-%d，已确认写入 %d/%d 行；失败批次可能存在部分成功）: %w",
+			if result != nil {
+				inserted += len(result.InsertedIDs)
+			}
+			return fmt.Errorf("MongoDB: 写入数据失败（当前批次输入行 %d-%d，至少已确认写入 %d/%d 行；失败批次可能存在部分成功）: %w",
 				start+1, end, inserted, len(rows), err)
 		}
-		if result == nil {
-			inserted += len(docs)
-		} else if len(result.InsertedIDs) == 0 {
-			inserted += len(docs)
-		}
+		inserted += len(docs)
 	}
 	return nil
 }
