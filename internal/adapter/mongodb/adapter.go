@@ -56,6 +56,13 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		return fmt.Errorf("MongoDB: 连接失败: %w", err)
 	}
 	if err := client.Ping(ctx, nil); err != nil {
+		// Ping failure must not leave the newly created client's monitoring
+		// goroutines and connections running in the background.
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if cleanupErr := client.Disconnect(cleanupCtx); cleanupErr != nil {
+			return fmt.Errorf("MongoDB: ping 失败: %w（断开失败: %v）", err, cleanupErr)
+		}
 		return fmt.Errorf("MongoDB: ping 失败: %w", err)
 	}
 	a.client = client
