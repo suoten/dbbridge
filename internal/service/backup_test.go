@@ -312,7 +312,6 @@ func TestRestoreAllTablesReportsCommittedCleanupAsSuccessWithWarning(t *testing.
 	}
 }
 
-
 func TestRestoreTableReportsCommittedCleanupWithOriginalName(t *testing.T) {
 	const testType types.DatabaseType = "backup-single-committed-warning-test"
 	adapter := &committedCleanupRestoreAdapter{}
