@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"dbbridge/internal/pagination"
+	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
