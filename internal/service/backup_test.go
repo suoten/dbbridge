@@ -11,8 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"time"
 	"testing"
+	"time"
 
 	"dbbridge/internal/adapter/sqlite"
 	types "dbbridge/pkg"
