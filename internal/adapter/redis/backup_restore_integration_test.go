@@ -632,3 +632,71 @@ func TestRedisDumpSHA1(t *testing.T) {
 		t.Fatalf("redisDumpSHA1(abc) = %q, want %q", got, want)
 	}
 }
+
+func TestRedisRestoreRejectsOversizedKeyspacesWithoutMutation(t *testing.T) {
+	addr := os.Getenv("DBBRIDGE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set DBBRIDGE_TEST_REDIS_ADDR to run the Redis server integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer client.Close()
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect to Redis: %v", err)
+	}
+
+	for _, scenario := range []string{"oversized-backup", "oversized-target"} {
+		t.Run(scenario, func(t *testing.T) {
+			if err := client.FlushDB(ctx).Err(); err != nil {
+				t.Fatal(err)
+			}
+			backupName := "_bak_orders_20261230_101112_123456789"
+			pipe := client.Pipeline()
+			if scenario == "oversized-backup" {
+				for n := 0; n <= redisRestoreMaxKeys; n++ {
+					pipe.Set(ctx, fmt.Sprintf("%s:key-%05d", backupName, n), "backup", 0)
+				}
+				pipe.Set(ctx, "orders:live", "keep-live", 0)
+			} else {
+				pipe.Set(ctx, backupName+":key-00000", "backup", 0)
+				for n := 0; n <= redisRestoreMaxKeys; n++ {
+					pipe.Set(ctx, fmt.Sprintf("orders:key-%05d", n), "live", 0)
+				}
+			}
+			if _, err := pipe.Exec(ctx); err != nil {
+				t.Fatalf("seed oversized %s keyspace: %v", scenario, err)
+			}
+			adapter := &Adapter{client: client}
+			err := adapter.restoreFromBackupWithPrefix(ctx, backupName, "orders", "_dbbridge_restore_limit_test")
+			if err == nil {
+				t.Fatal("restore should reject keyspaces exceeding the atomic promotion limit")
+			}
+			if scenario == "oversized-backup" {
+				if got, getErr := client.Get(ctx, "orders:live").Result(); getErr != nil || got != "keep-live" {
+					t.Fatalf("live target changed after oversized backup rejection: value=%q err=%v", got, getErr)
+				}
+				if count, countErr := client.Exists(ctx, backupName+":key-00000", backupName+":key-05000").Result(); countErr != nil || count != 2 {
+					t.Fatalf("backup keys changed after oversized backup rejection: count=%d err=%v", count, countErr)
+				}
+			} else {
+				if got, getErr := client.Get(ctx, "orders:key-00000").Result(); getErr != nil || got != "live" {
+					t.Fatalf("live target changed after oversized target rejection: value=%q err=%v", got, getErr)
+				}
+				if got, getErr := client.Get(ctx, backupName+":key-00000").Result(); getErr != nil || got != "backup" {
+					t.Fatalf("backup changed after oversized target rejection: value=%q err=%v", got, getErr)
+				}
+			}
+			stagingKeys, scanErr := client.Keys(ctx, "_dbbridge_restore_limit_test:*").Result()
+			if scanErr != nil {
+				t.Fatalf("check staging cleanup: %v", scanErr)
+			}
+			if len(stagingKeys) != 0 {
+				t.Fatalf("oversized restore left staging keys behind: %v", stagingKeys)
+			}
+		})
+	}
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatalf("cleanup isolated Redis database: %v", err)
+	}
+}

@@ -80,3 +80,28 @@ func TestNewRedisRestoreStagingPrefix(t *testing.T) {
 		t.Fatalf("staging prefix collision: %q", first)
 	}
 }
+
+
+func TestValidateRedisRestorePromotionSize(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		backup     int
+		stale      int
+		wantErr    bool
+	}{
+		{name: "single key", backup: 1},
+		{name: "exact combined limit", backup: 2500, stale: 2500},
+		{name: "backup count over limit", backup: redisRestoreMaxKeys + 1, wantErr: true},
+		{name: "stale count over limit", backup: 1, stale: redisRestoreMaxKeys + 1, wantErr: true},
+		{name: "combined count over limit", backup: 3000, stale: 2001, wantErr: true},
+		{name: "empty backup", backup: 0, wantErr: true},
+		{name: "negative stale count", backup: 1, stale: -1, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateRedisRestorePromotionSize(tt.backup, tt.stale)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validateRedisRestorePromotionSize(%d, %d) error = %v, wantErr %v", tt.backup, tt.stale, err, tt.wantErr)
+			}
+		})
+	}
+}
