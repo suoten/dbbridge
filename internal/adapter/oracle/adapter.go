@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -642,6 +643,12 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 // 三层嵌套：最内层取数据 + ROWNUM，中间层限制上限，最外层过滤偏移并去掉 rn 列。
 // 最外层显式列出列名（不含 rn），确保 rows.Scan 列数与 schema 一致。
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
+		return nil, fmt.Errorf("Oracle: 分页参数无效: %w", err)
+	}
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("Oracle: 获取表结构失败: %w", err)
@@ -667,6 +674,9 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 // ReadDataKeyset 基于单列主键的游标分页读取
 // Oracle 11g 不支持 FETCH FIRST，使用 ROWNUM 限制行数。
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("Oracle: 获取表结构失败: %w", err)
@@ -1165,6 +1175,9 @@ func oraIdent(name string) string {
 // ROWID 是 Oracle 内置的物理行标识符，即使无主键也可做 O(1) 游标分页。
 // 返回的每行包含 _physrowid 列存储 ROWID 字符串，编排器用它推进游标并在写入前移除。
 func (a *Adapter) ReadDataByPhysicalRowID(ctx context.Context, tableName string, lastRowID any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("Oracle: 获取表结构失败: %w", err)
