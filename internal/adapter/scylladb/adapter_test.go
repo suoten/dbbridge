@@ -40,3 +40,39 @@ func TestQuoteCQLIdentifier(t *testing.T) {
 		}
 	}
 }
+
+func TestConvertScyllaValue(t *testing.T) {
+	tests := []struct {
+		name string
+		value any
+		typ string
+		want any
+		wantErr bool
+	}{
+		{name: "float uses float32", value: "1.25", typ: "float", want: float32(1.25)},
+		{name: "double uses float64", value: "1.25", typ: "double", want: float64(1.25)},
+		{name: "int32 bounds", value: "2147483647", typ: "int", want: int32(2147483647)},
+		{name: "int overflow", value: "2147483648", typ: "int", wantErr: true},
+		{name: "tinyint bounds", value: "128", typ: "tinyint", wantErr: true},
+		{name: "boolean numeric", value: "1", typ: "boolean", want: true},
+		{name: "boolean invalid", value: "yes", typ: "boolean", wantErr: true},
+		{name: "blob remains bytes", value: []byte{0, 255, 1}, typ: "blob", want: []byte{0, 255, 1}},
+		{name: "nil preserved", value: nil, typ: "int", want: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := convertScyllaValue(tt.value, tt.typ)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("convertScyllaValue() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err != nil { return }
+			switch want := tt.want.(type) {
+			case []byte:
+				gotBytes, ok := got.([]byte)
+				if !ok || string(gotBytes) != string(want) { t.Fatalf("got %#v, want %#v", got, want) }
+			default:
+				if got != want { t.Fatalf("got (%T) %#v, want (%T) %#v", got, got, want, want) }
+			}
+		})
+	}
+}
