@@ -354,12 +354,11 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	if err != nil {
 		return schema, fmt.Errorf("MSSQL: 查询索引信息失败: %w", err)
 	}
-	defer idxRows.Close()
 	for idxRows.Next() {
 		var idxName, colsStr string
 		var isUnique bool
 		if err := idxRows.Scan(&idxName, &isUnique, &colsStr); err != nil {
-			return schema, fmt.Errorf("MSSQL: 读取索引信息失败: %w", err)
+			return schema, errors.Join(fmt.Errorf("MSSQL: 读取索引信息失败: %w", err), idxRows.Close())
 		}
 		var cols []string
 		for _, c := range strings.Split(colsStr, ", ") {
@@ -373,6 +372,12 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 			Columns:  cols,
 			IsUnique: isUnique,
 		})
+	}
+	if err := idxRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("MSSQL: 遍历索引信息失败: %w", err), idxRows.Close())
+	}
+	if err := idxRows.Close(); err != nil {
+		return schema, fmt.Errorf("MSSQL: 关闭索引信息结果失败: %w", err)
 	}
 
 	// 获取外键
@@ -405,11 +410,10 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	if err != nil {
 		return schema, fmt.Errorf("MSSQL: 查询外键信息失败: %w", err)
 	}
-	defer fkRows.Close()
 	for fkRows.Next() {
 		var constraintName, colsStr, refTable, refColsStr, onDelete, onUpdate string
 		if err := fkRows.Scan(&constraintName, &colsStr, &refTable, &refColsStr, &onDelete, &onUpdate); err != nil {
-			return schema, fmt.Errorf("MSSQL: 读取外键信息失败: %w", err)
+			return schema, errors.Join(fmt.Errorf("MSSQL: 读取外键信息失败: %w", err), fkRows.Close())
 		}
 		fk := types.ForeignKeyMeta{
 			Name:     constraintName,
@@ -430,6 +434,12 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 			}
 		}
 		schema.ForeignKeys = append(schema.ForeignKeys, fk)
+	}
+	if err := fkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("MSSQL: 遍历外键信息失败: %w", err), fkRows.Close())
+	}
+	if err := fkRows.Close(); err != nil {
+		return schema, fmt.Errorf("MSSQL: 关闭外键信息结果失败: %w", err)
 	}
 
 	// 获取 CHECK 约束（sys.tables.name 只存储裸表名，传入限定名时须用 table 变量）
