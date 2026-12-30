@@ -355,6 +355,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return cleanupStaging(fmt.Errorf("TDengine: check target %q before replacement failed; target was not changed: %w", originalName, err))
 	}
 	var rollbackName string
+	var rollbackSchema types.TableSchema
 	var targetRows int64
 	if targetExists {
 		rollbackName, err = newTDengineRestoreStagingName()
