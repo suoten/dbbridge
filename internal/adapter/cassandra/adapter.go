@@ -125,7 +125,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		FROM system_schema.columns
 		WHERE keyspace_name = ? AND table_name = ?
 		ORDER BY position
-		`, a.keyspace, actualName).Iter()
+		`, a.keyspace, actualName).WithContext(ctx).Iter()
 
 		columns = nil
 		pkCols = nil
@@ -159,7 +159,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 				SELECT table_name, column_name, kind, type, position
 				FROM system_schema.columns
 				WHERE keyspace_name = ?
-			`, a.keyspace).Iter()
+			`, a.keyspace).WithContext(ctx).Iter()
 			for {
 				var tbl, colName, kind, dataType string
 				var position int
@@ -213,7 +213,7 @@ func (a *Adapter) resolveTableName(ctx context.Context, tableName string) string
 	if err := a.session.Query(`
 		SELECT COUNT(*) FROM system_schema.tables
 		WHERE keyspace_name = ? AND table_name = ?
-	`, a.keyspace, tableName).Scan(&count); err == nil && count > 0 {
+	`, a.keyspace, tableName).WithContext(ctx).Scan(&count); err == nil && count > 0 {
 		return tableName
 	}
 	// 精确匹配失败，尝试大小写不敏感查找
@@ -221,7 +221,7 @@ func (a *Adapter) resolveTableName(ctx context.Context, tableName string) string
 	iter := a.session.Query(`
 		SELECT table_name FROM system_schema.tables
 		WHERE keyspace_name = ?
-	`, a.keyspace).Iter()
+	`, a.keyspace).WithContext(ctx).Iter()
 	defer iter.Close()
 	var name string
 	for iter.Scan(&name) {
