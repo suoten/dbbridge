@@ -315,11 +315,16 @@ func (a *Base) GetTableSchema(ctx context.Context, tableName string) (schema typ
 		WHERE c.relname = $1 AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
 		AND c.relkind IN ('r', 'p')
 	`, table, schemaName).Scan(&relOid, &relKind, &partKey)
-	if err == nil && relKind == "p" && partKey != "" {
-		schema.PartitionBy = partKey
-		if children, cerr := a.partitionDescendants(ctx, table, relOid); cerr == nil {
-			schema.Partitions = children
+	if err == nil && relKind == "p" {
+		if partKey == "" {
+			return schema, fmt.Errorf("%s: 分区父表 %q 未返回分区键定义", a.brand(), tableName)
 		}
+		schema.PartitionBy = partKey
+		children, cerr := a.partitionDescendants(ctx, table, relOid)
+		if cerr != nil {
+			return schema, fmt.Errorf("%s: 读取分区父表 %q 的后代失败: %w", a.brand(), tableName, cerr)
+		}
+		schema.Partitions = children
 	}
 
 	// 获取列信息
@@ -675,7 +680,7 @@ func (a *Base) partitionDescendants(ctx context.Context, rootName string, rootOi
 	return a.partitionDescendantsWith(ctx, a.db, rootName, rootOid)
 }
 
-func (a *Base) partitionDescendantsWith(ctx context.Context, queryer partitionQueryer, rootName string, rootOid int64) ([]types.PartitionMeta, error) {
+func (a *Base) partitionDescendantsWith(ctx context.Context, queryer partitionQueryer, rootName string, rootOid int64) (out []types.PartitionMeta, retErr error) {
 	rows, err := queryer.QueryContext(ctx, `
 		WITH RECURSIVE parts AS (
 			SELECT i.inhrelid AS oid, i.inhparent AS parent_oid, 1 AS depth
@@ -697,10 +702,10 @@ func (a *Base) partitionDescendantsWith(ctx context.Context, queryer partitionQu
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询分区后代失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, rows.Close()) }()
 
 	nameByOid := map[int64]string{rootOid: rootName}
-	var out []types.PartitionMeta
+	out = nil
 	for rows.Next() {
 		var oid, parentOid, depth int64
 		var m types.PartitionMeta
