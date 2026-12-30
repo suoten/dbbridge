@@ -540,6 +540,7 @@ ORDER BY kcu.ordinal_position
 		AND NOT ix.indisprimary
 	`, table, schemaName)
 	if err == nil {
+		defer func() { retErr = errors.Join(retErr, defRows.Close()) }()
 		defs := map[string][2]string{}
 		for defRows.Next() {
 			var name, method, def string
@@ -551,7 +552,6 @@ ORDER BY kcu.ordinal_position
 		if err := defRows.Err(); err != nil {
 			return schema, fmt.Errorf("%s: 遍历索引定义失败: %w", a.brand(), err)
 		}
-		defer func() { retErr = errors.Join(retErr, defRows.Close()) }()
 		for i := range schema.Indexes {
 			if d, ok := defs[schema.Indexes[i].Name]; ok {
 				schema.Indexes[i].Type = strings.ToUpper(d[0])
