@@ -382,7 +382,7 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 	if err != nil {
 		return nil, fmt.Errorf("MongoDB: 查询数据失败: %w", err)
 	}
-	defer cursor.Close(ctx)
+	defer closeMongoCursor(cursor)
 
 	var result []types.Row
 	for cursor.Next(ctx) {
@@ -416,7 +416,7 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 	if err != nil {
 		return nil, fmt.Errorf("MongoDB: 查询数据失败: %w", err)
 	}
-	defer cursor.Close(ctx)
+	defer closeMongoCursor(cursor)
 
 	var result []types.Row
 	for cursor.Next(ctx) {
