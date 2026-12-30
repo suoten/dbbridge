@@ -103,6 +103,19 @@ func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	return tables, nil
 }
 
+// tdengineDescribeText normalizes textual DESCRIBE values across driver versions.
+// Some drivers expose VARCHAR metadata as string while others return []byte.
+func tdengineDescribeText(value any) string {
+	switch text := value.(type) {
+	case string:
+		return strings.TrimSpace(text)
+	case []byte:
+		return strings.TrimSpace(string(text))
+	default:
+		return ""
+	}
+}
+
 func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.TableSchema, error) {
 	schema := types.TableSchema{Name: tableName}
 
@@ -131,8 +144,8 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 			return schema, fmt.Errorf("TDengine: scan column failed: %w", err)
 		}
 
-		colName, _ := values[0].(string)
-		dataType, _ := values[1].(string)
+		colName := tdengineDescribeText(values[0])
+		dataType := tdengineDescribeText(values[1])
 		if colName == "" || dataType == "" {
 			continue
 		}
@@ -145,10 +158,8 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		}
 
 		// 第三列可能是 length，第四列可能是 note
-		if len(values) > 3 {
-			if note, ok := values[3].(string); ok && note == "TAG" {
-				col.Comment = "TAG"
-			}
+		if len(values) > 3 && strings.EqualFold(tdengineDescribeText(values[3]), "TAG") {
+			col.Comment = "TAG"
 		}
 
 		if strings.Contains(strings.ToLower(dataType), "timestamp") {

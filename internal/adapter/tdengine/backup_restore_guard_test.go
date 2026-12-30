@@ -4,6 +4,7 @@ import (
 	"errors"
 	"regexp"
 	"testing"
+	"strings"
 
 	types "dbbridge/pkg"
 )
@@ -148,5 +149,30 @@ func TestValidateTDengineRestoreSchema(t *testing.T) {
 				t.Fatalf("validateTDengineRestoreSchema() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestTDengineDescribeText(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		value any
+		want string
+	}{
+		{name: "string", value: " FLOAT ", want: "FLOAT"},
+		{name: "bytes", value: []byte(" BINARY "), want: "BINARY"},
+		{name: "nil", value: nil, want: ""},
+		{name: "unsupported", value: 42, want: ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tdengineDescribeText(tt.value); got != tt.want {
+				t.Fatalf("tdengineDescribeText(%#v) = %q, want %q", tt.value, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestTDengineDescribeTagMarkerAcceptsDriverByteValues(t *testing.T) {
+	if got := tdengineDescribeText([]byte(" tag ")); !strings.EqualFold(got, "TAG") {
+		t.Fatalf("byte-backed TAG marker normalized to %q", got)
 	}
 }
