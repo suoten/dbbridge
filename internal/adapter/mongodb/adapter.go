@@ -107,13 +107,13 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	if err != nil {
 		return schema, fmt.Errorf("MongoDB: 查询集合失败: %w", err)
 	}
-	defer cursor.Close(ctx)
+	defer closeMongoCursor(cursor)
 
 	fieldTypes := map[string]string{}
 	for cursor.Next(ctx) {
 		var doc bson.M
 		if err := cursor.Decode(&doc); err != nil {
-			continue
+			return schema, fmt.Errorf("MongoDB: 解码 schema 采样文档失败: %w", err)
 		}
 		for k, v := range doc {
 			if k == "_id" {
@@ -124,6 +124,10 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 				fieldTypes[k] = bsonTypeToSQL(v)
 			}
 		}
+	}
+
+	if err := cursor.Err(); err != nil {
+		return schema, fmt.Errorf("MongoDB: 遍历 schema 采样文档失败: %w", err)
 	}
 
 	// 转换为列信息
