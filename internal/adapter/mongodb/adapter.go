@@ -549,6 +549,8 @@ func bsonTypeToSQL(v any) string {
 		return "BIGINT"
 	case float64:
 		return "DOUBLE"
+	case primitive.Decimal128:
+		return "DECIMAL"
 	case bool:
 		return "BOOLEAN"
 	case string:
@@ -575,6 +577,10 @@ func normalizeBSONValue(v any) any {
 	switch val := v.(type) {
 	case primitive.ObjectID:
 		return val.Hex()
+	case primitive.Decimal128:
+		// Decimal128.String preserves the exact decimal representation; do not
+		// convert through float64, which would lose significant digits.
+		return val.String()
 	case bson.M:
 		// 递归转换嵌套文档为 map[string]any
 		result := make(map[string]any, len(val))
