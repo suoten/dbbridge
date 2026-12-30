@@ -439,3 +439,49 @@ func assertSQLiteForeignKeysEnabled(t *testing.T, a *Adapter) {
 		t.Fatalf("SQLite foreign_keys = %d after restore; want 1", enabled)
 	}
 }
+
+func TestRestoreRollsBackWhenBackupBreaksDependentView(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+
+	for _, stmt := range []string{
+		"CREATE TABLE inventory (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)",
+		"CREATE VIEW inventory_view AS SELECT id, sku FROM inventory",
+		"INSERT INTO inventory(id, sku) VALUES (1, 'original-sku')",
+	} {
+		if err := a.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	backupName, err := a.BackupTable(ctx, "inventory")
+	if err != nil {
+		t.Fatalf("backup inventory: %v", err)
+	}
+	if err := a.ExecContext(ctx, "ALTER TABLE "+escapeIdent(backupName)+" RENAME COLUMN sku TO legacy_sku"); err != nil {
+		t.Fatalf("corrupt backup schema: %v", err)
+	}
+	if err := a.ExecContext(ctx, "CREATE TABLE inventory (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)"); err != nil {
+		t.Fatalf("recreate target inventory: %v", err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO inventory(id, sku) VALUES (2, 'replacement-sku')"); err != nil {
+		t.Fatalf("insert replacement inventory: %v", err)
+	}
+
+	if err := a.RestoreFromBackup(ctx, backupName, "inventory"); err == nil {
+		t.Fatal("restore must reject a backup that makes a dependent view invalid")
+	}
+	var sku string
+	if err := a.db.QueryRowContext(ctx, "SELECT sku FROM inventory WHERE id=2").Scan(&sku); err != nil || sku != "replacement-sku" {
+		t.Fatalf("target changed after rejected restore: sku=%q err=%v", sku, err)
+	}
+	var viewSKU string
+	if err := a.db.QueryRowContext(ctx, "SELECT sku FROM inventory_view WHERE id=1").Scan(&viewSKU); err != nil || viewSKU != "original-sku" {
+		t.Fatalf("dependent view became invalid after rollback: sku=%q err=%v", viewSKU, err)
+	}
+	exists, err := a.TableExists(ctx, backupName)
+	if err != nil || !exists {
+		t.Fatalf("backup must remain after rejected restore: exists=%v err=%v", exists, err)
+	}
+	assertSQLiteForeignKeysEnabled(t, a)
+}

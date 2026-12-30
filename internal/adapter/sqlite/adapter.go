@@ -558,10 +558,51 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return rollback(fmt.Errorf("sqlite: 恢复会产生外键冲突，已回滚: %s", violation))
 	}
 
+	// SQLite integrity_check and foreign_key_check do not validate view SQL.
+	// A restored table can therefore leave a view present but unqueryable when
+	// its columns changed. Validate every view before committing the DDL.
+	if err := validateSQLiteViews(ctx, tx); err != nil {
+		return rollback(fmt.Errorf("sqlite: 恢复后视图验证失败，已回滚: %w", err))
+	}
+
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("sqlite: 提交恢复事务失败: %w", err)
 	}
 	committed = true
+	return nil
+}
+
+
+func validateSQLiteViews(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, "SELECT name FROM sqlite_master WHERE type='view' ORDER BY name")
+	if err != nil {
+		return fmt.Errorf("读取视图列表失败: %w", err)
+	}
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("读取视图名称失败: %w", err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("遍历视图列表失败: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("关闭视图列表失败: %w", err)
+	}
+	for _, name := range names {
+		viewRows, err := tx.QueryContext(ctx, fmt.Sprintf("SELECT * FROM %s LIMIT 0", escapeIdent(name)))
+		if err != nil {
+			return fmt.Errorf("视图 %q 无法解析: %w", name, err)
+		}
+		if err := viewRows.Close(); err != nil {
+			return fmt.Errorf("关闭视图 %q 验证结果失败: %w", name, err)
+		}
+	}
 	return nil
 }
 
