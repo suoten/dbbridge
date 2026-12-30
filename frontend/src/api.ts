@@ -318,10 +318,20 @@ export async function OpenInFolder(path: string): Promise<SimpleResult> {
 // ====================================================================
 
 // Web 端点请求体为 {config}，响应为 {backups}；对齐成绑定层的 {success, tables}
-export async function GetBackupAudit(): Promise<BackupAuditRecord[]> {
+export async function GetBackupAudit(action = '', status = ''): Promise<BackupAuditRecord[]> {
   const app = wailsApp()
-  if (app) return app.GetBackupAudit()
-  return getJSON<BackupAuditRecord[]>('/api/backup-audit')
+  if (app) return app.GetBackupAuditFiltered(action, status)
+  const params = new URLSearchParams()
+  if (action) params.set('action', action)
+  if (status) params.set('status', status)
+  params.set('limit', '100')
+  return getJSON<BackupAuditRecord[]>(`/api/backup-audit?${params.toString()}`)
+}
+
+export async function ClearBackupAudit(): Promise<SimpleResult> {
+  const app = wailsApp()
+  if (app) return app.ClearBackupAudit()
+  return postJSON<SimpleResult>('/api/backup-audit/clear', {})
 }
 
 export async function GetBackupTables(config: ConnectionConfig): Promise<GetBackupTablesResult> {

@@ -441,15 +441,33 @@ func (a *App) saveBackupAudit(config types.ConnectionConfig, action, backupName,
 
 // GetBackupAudit returns recent backup operation history.
 func (a *App) GetBackupAudit() []history.BackupAuditRecord {
+	return a.GetBackupAuditFiltered("", "")
+}
+
+// GetBackupAuditFiltered returns backup audit records filtered by operation and result.
+func (a *App) GetBackupAuditFiltered(action, status string) []history.BackupAuditRecord {
 	if a.store == nil {
 		return []history.BackupAuditRecord{}
 	}
-	records, err := a.store.GetBackupAudit(100)
+	records, err := a.store.QueryBackupAudit(action, status, 100)
 	if err != nil {
-		if a.ctx != nil { wailsRuntime.LogErrorf(a.ctx, "读取备份操作审计失败: %v", err) }
+		if a.ctx != nil {
+			wailsRuntime.LogErrorf(a.ctx, "读取备份操作审计失败: %v", err)
+		}
 		return []history.BackupAuditRecord{}
 	}
 	return records
+}
+
+// ClearBackupAudit deletes audit history after the UI's explicit confirmation.
+func (a *App) ClearBackupAudit() SimpleResult {
+	if a.store == nil {
+		return SimpleResult{Success: false, Error: "备份审计存储不可用"}
+	}
+	if err := a.store.DeleteAllBackupAudit(); err != nil {
+		return SimpleResult{Success: false, Error: err.Error()}
+	}
+	return SimpleResult{Success: true}
 }
 
 // RestoreTable 从备份恢复单张表

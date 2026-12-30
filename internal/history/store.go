@@ -322,13 +322,21 @@ func (s *Store) SaveBackupAudit(record BackupAuditRecord) error {
 
 // GetBackupAudit returns the newest audit events, bounded to prevent unbounded UI responses.
 func (s *Store) GetBackupAudit(limit int) ([]BackupAuditRecord, error) {
+	return s.QueryBackupAudit("", "", limit)
+}
+
+// QueryBackupAudit filters audit records using exact action/status matches.
+func (s *Store) QueryBackupAudit(action, status string, limit int) ([]BackupAuditRecord, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.Query(`
+	query := `
 		SELECT id, action, database_type, host, database_name, backup_name, status, details, created_at
-		FROM backup_audit_records ORDER BY id DESC LIMIT ?
-	`, limit)
+		FROM backup_audit_records
+		WHERE (? = '' OR action = ?) AND (? = '' OR status = ?)
+		ORDER BY id DESC LIMIT ?
+	`
+	rows, err := s.db.Query(query, action, action, status, status, limit)
 	if err != nil {
 		return nil, fmt.Errorf("读取备份操作审计失败: %w", err)
 	}
@@ -346,4 +354,20 @@ func (s *Store) GetBackupAudit(limit int) ([]BackupAuditRecord, error) {
 		return nil, fmt.Errorf("遍历备份操作审计失败: %w", err)
 	}
 	return records, nil
+}
+
+// DeleteAllBackupAudit removes audit records only after an explicit user request.
+func (s *Store) DeleteAllBackupAudit() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("开始清理备份操作审计失败: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM backup_audit_records"); err != nil {
+		return fmt.Errorf("清理备份操作审计失败: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交备份操作审计清理失败: %w", err)
+	}
+	return nil
 }

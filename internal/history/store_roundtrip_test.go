@@ -208,3 +208,34 @@ func TestBackupAuditRetentionEnforcesAgeAndHardLimit(t *testing.T) {
 		}
 	})
 }
+
+
+// TestBackupAuditQueryFiltersAndClear verifies exact filters and explicit clearing.
+func TestBackupAuditQueryFiltersAndClear(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil { t.Fatal(err) }
+	defer db.Close()
+	if err := initSchema(db); err != nil { t.Fatal(err) }
+	store := &Store{db: db}
+	for _, record := range []BackupAuditRecord{
+		{Action: "restore", Status: "success", BackupName: "backup-a"},
+		{Action: "restore", Status: "failed", BackupName: "backup-b"},
+		{Action: "delete_backup", Status: "success", BackupName: "backup-c"},
+	} {
+		if err := store.SaveBackupAudit(record); err != nil { t.Fatal(err) }
+	}
+	filtered, err := store.QueryBackupAudit("restore", "failed", 50)
+	if err != nil { t.Fatal(err) }
+	if len(filtered) != 1 || filtered[0].BackupName != "backup-b" {
+		t.Fatalf("filtered records = %+v, want only backup-b", filtered)
+	}
+	filtered, err = store.QueryBackupAudit("delete_backup", "", 50)
+	if err != nil { t.Fatal(err) }
+	if len(filtered) != 1 || filtered[0].BackupName != "backup-c" {
+		t.Fatalf("action-filtered records = %+v, want only backup-c", filtered)
+	}
+	if err := store.DeleteAllBackupAudit(); err != nil { t.Fatal(err) }
+	remaining, err := store.GetBackupAudit(50)
+	if err != nil { t.Fatal(err) }
+	if len(remaining) != 0 { t.Fatalf("records after clear = %d, want 0", len(remaining)) }
+}

@@ -32,6 +32,10 @@ interface BackupItem {
 
 const backups = ref<BackupItem[]>([])
 const auditRecords = ref<api.BackupAuditRecord[]>([])
+const auditAction = ref('')
+const auditStatus = ref('')
+const auditLoading = ref(false)
+const auditMessage = ref('')
 const loading = ref(false)
 const actionLoading = ref<string | null>(null) // 正在操作的备份表名
 const message = ref<{ type: 'success' | 'error' | 'info'; text: string } | null>(null)
@@ -62,10 +66,33 @@ async function loadBackups(keepMsg = false) {
 }
 
 async function loadAudit() {
+  auditLoading.value = true
+  auditMessage.value = ''
   try {
-    auditRecords.value = await api.GetBackupAudit()
-  } catch {
+    auditRecords.value = await api.GetBackupAudit(auditAction.value, auditStatus.value)
+  } catch (e: any) {
+    auditMessage.value = e?.message || '读取审计记录失败'
+  } finally {
+    auditLoading.value = false
+  }
+}
+
+async function clearAudit() {
+  if (!auditRecords.value.length) return
+  if (!window.confirm('确定清空全部备份操作审计记录吗？此操作不可撤销。')) return
+  auditLoading.value = true
+  auditMessage.value = ''
+  try {
+    const result = await api.ClearBackupAudit()
+    if (!result.success) throw new Error(result.error || '清空审计记录失败')
     auditRecords.value = []
+    auditAction.value = ''
+    auditStatus.value = ''
+    auditMessage.value = '审计记录已清空'
+  } catch (e: any) {
+    auditMessage.value = e?.message || '清空审计记录失败'
+  } finally {
+    auditLoading.value = false
   }
 }
 
@@ -263,10 +290,39 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 最近的备份操作审计 -->
-    <section v-if="auditRecords.length" class="bm-audit">
-      <div class="bm-title"><History :size="16" /><span>最近操作记录</span></div>
-      <div v-for="record in auditRecords.slice(0, 10)" :key="record.id" class="bm-audit-item">
+    <!-- 备份操作审计 -->
+    <section class="bm-audit">
+      <div class="bm-audit-heading">
+        <div class="bm-title"><History :size="16" /><span>备份操作记录</span><span class="bm-count">{{ auditRecords.length }} 条</span></div>
+        <div class="bm-audit-actions">
+          <button class="btn btn-ghost btn-sm" @click="loadAudit" :disabled="auditLoading">
+            <Loader2 v-if="auditLoading" :size="13" class="animate-spin" />
+            <RefreshCw v-else :size="13" />刷新
+          </button>
+          <button class="btn btn-ghost btn-sm bm-delete-btn" @click="clearAudit" :disabled="auditLoading || !auditRecords.length">
+            <Trash2 :size="13" />清空
+          </button>
+        </div>
+      </div>
+      <div class="bm-audit-filters">
+        <select v-model="auditAction" @change="loadAudit" aria-label="按操作类型筛选">
+          <option value="">全部操作</option>
+          <option value="restore">恢复备份</option>
+          <option value="restore_batch">批量恢复</option>
+          <option value="delete_backup">删除备份</option>
+        </select>
+        <select v-model="auditStatus" @change="loadAudit" aria-label="按操作结果筛选">
+          <option value="">全部结果</option>
+          <option value="success">成功</option>
+          <option value="warning">成功（有警告）</option>
+          <option value="partial">部分完成</option>
+          <option value="failed">失败</option>
+        </select>
+      </div>
+      <p v-if="auditMessage" class="bm-audit-message">{{ auditMessage }}</p>
+      <div v-if="auditLoading && !auditRecords.length" class="bm-audit-empty">正在加载操作记录…</div>
+      <div v-else-if="!auditRecords.length" class="bm-audit-empty">没有符合条件的操作记录</div>
+      <div v-for="record in auditRecords" :key="record.id" class="bm-audit-item">
         <div class="bm-audit-main">
           <strong>{{ record.action === 'delete_backup' ? '删除备份' : record.action === 'restore_batch' ? '批量恢复' : '恢复备份' }}</strong>
           <span>{{ record.backupName }}</span>
@@ -452,6 +508,35 @@ onMounted(() => {
   flex-direction: column;
   gap: 10px;
 }
+
+.bm-audit-heading,
+.bm-audit-actions,
+.bm-audit-filters {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bm-audit-filters select {
+  min-width: 130px;
+  padding: 6px 9px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: 12px;
+}
+
+.bm-audit-empty,
+.bm-audit-message {
+  padding: 8px 2px;
+  font-size: 12px;
+  color: var(--color-text-tertiary);
+}
+
+.bm-audit-message { color: var(--color-info); }
 
 .bm-audit-item {
   padding: 9px 10px;

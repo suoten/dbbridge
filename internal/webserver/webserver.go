@@ -101,6 +101,7 @@ func Run(host string, port int, assets embed.FS, version string) {
 	mux.HandleFunc("/api/history/delete", s.handleHistoryDelete)
 	mux.HandleFunc("/api/backups", s.handleBackups)
 	mux.HandleFunc("/api/backup-audit", s.handleBackupAudit)
+	mux.HandleFunc("/api/backup-audit/clear", s.handleBackupAuditClear)
 	mux.HandleFunc("/api/backups/restore", s.handleRestoreBackup)
 	mux.HandleFunc("/api/backups/delete", s.handleDeleteBackup)
 	mux.HandleFunc("/api/convert-sql", s.handleConvertSQL)
@@ -571,12 +572,32 @@ func (s *Server) handleBackupAudit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, []history.BackupAuditRecord{})
 		return
 	}
-	records, err := s.store.GetBackupAudit(100)
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	records, err := s.store.QueryBackupAudit(
+		r.URL.Query().Get("action"),
+		r.URL.Query().Get("status"),
+		limit,
+	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, records)
+}
+
+func (s *Server) handleBackupAuditClear(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusInternalServerError, "备份审计存储不可用")
+		return
+	}
+	if err := s.store.DeleteAllBackupAudit(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
 // handleHistoryDelete 删除单条迁移历史
