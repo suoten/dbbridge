@@ -277,8 +277,6 @@ Type=simple
 User=${APP_USER}
 Group=${APP_USER}
 WorkingDirectory=${WORK_DIR}
-User=${APP_USER}
-Group=${APP_USER}
 Environment=XDG_CONFIG_HOME=${DATA_DIR}
 ExecStart=${APP_BIN} --web --host 127.0.0.1 --port ${WEB_PORT}
 ExecStop=/bin/kill -TERM \$MAINPID
@@ -316,17 +314,31 @@ EOF
 # 启动服务
 start_service() {
     info "启动 DBBridge 服务..."
-    systemctl start dbbridge 2>/dev/null || {
-        warn "systemd 启动失败，尝试直接运行..."
-        nohup "$APP_BIN" --web --host 127.0.0.1 --port "$WEB_PORT" >> "$LOG_FILE" 2>&1 &
-        echo $! > "$PID_FILE"
-    }
-    sleep 2
-    if systemctl is-active --quiet dbbridge 2>/dev/null || [[ -f "$PID_FILE" ]]; then
-        info "DBBridge 服务已启动"
-    else
-        warn "服务可能未正常启动，请检查日志: $LOG_FILE"
+    if ! systemctl start dbbridge; then
+        journalctl -u dbbridge -n 30 --no-pager 2>/dev/null || true
+        fatal "systemd 启动失败。为避免绕过 dbbridge 专用服务账号，已禁止以 root 身份直接运行程序。请检查服务日志后重试。"
     fi
+
+    local health_url="http://127.0.0.1:${WEB_PORT}/api/health"
+    local health_body=""
+    local attempt
+    for attempt in $(seq 1 15); do
+        if systemctl is-active --quiet dbbridge; then
+            if command -v curl >/dev/null 2>&1; then
+                health_body="$(curl --fail --silent --max-time 1 "$health_url" 2>/dev/null || true)"
+            elif command -v wget >/dev/null 2>&1; then
+                health_body="$(wget -qO- --timeout=1 "$health_url" 2>/dev/null || true)"
+            fi
+            if [[ "$health_body" =~ "status"[[:space:]]*:[[:space:]]*"ok" ]]; then
+                info "DBBridge 服务已启动并通过 HTTP 健康检查"
+                return 0
+            fi
+        fi
+        sleep 1
+    done
+
+    journalctl -u dbbridge -n 30 --no-pager 2>/dev/null || true
+    fatal "DBBridge 未能通过 HTTP 健康检查。服务未被降级为 root 进程，请检查日志: $LOG_FILE"
 }
 
 
