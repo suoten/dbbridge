@@ -531,7 +531,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 
 func oracleRollbackTableName(originalName string) string {
 	sum := sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(originalName))))
-	return fmt.Sprintf("DBB_RB_%x", sum[:8])
+	return fmt.Sprintf("DBB_RC_%x", sum[:8])
 }
 
 // DropBackup 删除备份表
