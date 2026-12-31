@@ -31,6 +31,10 @@ func (a *committedRestoreWarningAdapter) DropBackup(context.Context, string) err
 	return nil
 }
 
+func (a *committedRestoreWarningAdapter) GetTables(context.Context) ([]types.TableMeta, error) {
+	return []types.TableMeta{{Name: "_bak_users_20261229_101112"}}, nil
+}
+
 func (a *committedRestoreWarningAdapter) RestoreFromBackup(context.Context, string, string) error {
 	return &types.RestoreCommittedError{Err: errors.New("post-commit connection cleanup failed")}
 }
@@ -140,5 +144,42 @@ func TestHandleDeleteBackupReportsCommittedDeletionAsSuccess(t *testing.T) {
 	}
 	if !strings.Contains(result.Warning, "post-delete connection cleanup failed") {
 		t.Fatalf("post-delete warning missing: %q", result.Warning)
+	}
+}
+
+func TestHandleBackupsReturnsListWithCleanupWarning(t *testing.T) {
+	const dbType types.DatabaseType = "web-backup-list-cleanup-warning-test"
+	adapter := &committedRestoreWarningAdapter{
+		closeErr: errors.New("post-query connection cleanup failed"),
+	}
+	types.RegisterAdapter(dbType, func() types.DatabaseAdapter { return adapter })
+
+	body, err := json.Marshal(map[string]any{
+		"config": map[string]any{"type": dbType},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/backups", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	server := &Server{backup: service.NewBackupService()}
+
+	server.handleBackups(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var result struct {
+		Backups []service.BackupTableItem `json:"backups"`
+		Warning string                   `json:"warning"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(result.Backups) != 1 || result.Backups[0].BackupName != "_bak_users_20261229_101112" {
+		t.Fatalf("backups = %+v, want the users backup retained", result.Backups)
+	}
+	if !strings.Contains(result.Warning, "post-query connection cleanup failed") {
+		t.Fatalf("post-query warning missing: %q", result.Warning)
 	}
 }
