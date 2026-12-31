@@ -67,11 +67,7 @@ func (s *BackupService) GetBackupTables(ctx context.Context, config types.Connec
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if closeErr := adapter.Close(); closeErr != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("关闭批量恢复数据库连接失败: %v", closeErr))
-		}
-	}()
+	defer adapter.Close()
 
 	if err := adapter.Connect(ctx, config); err != nil {
 		return nil, err
@@ -174,7 +170,11 @@ func (s *BackupService) RestoreAllTables(ctx context.Context, config types.Conne
 		}
 		return result
 	}
-	defer adapter.Close()
+	defer func() {
+		if closeErr := adapter.Close(); closeErr != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("关闭批量恢复数据库连接失败: %v", closeErr))
+		}
+	}()
 
 	if err := adapter.Connect(ctx, config); err != nil {
 		if ctx.Err() != nil {
