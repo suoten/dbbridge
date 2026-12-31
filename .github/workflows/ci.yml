@@ -149,7 +149,7 @@ jobs:
         shell: bash
         run: |
           # Windows checkout may use CRLF; normalize line endings before comparing gofmt output.
-          for file in "main.go" "internal/webserver/webserver.go" "internal/webserver/security_test.go"; do
+          for file in "main.go" "internal/webserver/webserver.go" "internal/webserver/security_test.go" "internal/webserver/backup_restore_test.go"; do
             normalized="$(mktemp)"
             tr -d '\r' < "$file" > "$normalized"
             diff="$(gofmt -d "$normalized")"
