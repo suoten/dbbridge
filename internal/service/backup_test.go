@@ -276,15 +276,20 @@ func TestRestoreAllTablesStopsStartingWorkAfterInFlightCancellation(t *testing.T
 
 type committedCleanupRestoreAdapter struct {
 	types.DatabaseAdapter
-	calls atomic.Int32
+	calls      atomic.Int32
+	closeErr   error
+	restoreOK  bool
 }
 
 func (a *committedCleanupRestoreAdapter) Connect(context.Context, types.ConnectionConfig) error {
 	return nil
 }
-func (a *committedCleanupRestoreAdapter) Close() error { return nil }
+func (a *committedCleanupRestoreAdapter) Close() error { return a.closeErr }
 func (a *committedCleanupRestoreAdapter) RestoreFromBackup(context.Context, string, string) error {
 	a.calls.Add(1)
+	if a.restoreOK {
+		return nil
+	}
 	return &types.RestoreCommittedError{Err: errors.New("foreign key pragma cleanup failed")}
 }
 
@@ -331,5 +336,51 @@ func TestRestoreTableReportsCommittedCleanupWithOriginalName(t *testing.T) {
 	}
 	if got := adapter.calls.Load(); got != 1 {
 		t.Fatalf("restore calls = %d, want 1", got)
+	}
+}
+
+func TestRestoreTableReportsConnectionCloseFailureAfterCommit(t *testing.T) {
+	const testType types.DatabaseType = "backup-close-warning-test"
+	adapter := &committedCleanupRestoreAdapter{
+		restoreOK: true,
+		closeErr:  errors.New("database connection close failed"),
+	}
+	types.RegisterAdapter(testType, func() types.DatabaseAdapter { return adapter })
+
+	originalName, err := NewBackupService().RestoreTable(
+		context.Background(),
+		types.ConnectionConfig{Type: testType},
+		"_bak_users_20261229_101112",
+	)
+	var committedErr *types.RestoreCommittedError
+	if !errors.As(err, &committedErr) {
+		t.Fatalf("expected committed cleanup warning, got original=%q err=%v", originalName, err)
+	}
+	if originalName != "users" {
+		t.Fatalf("original name = %q, want users", originalName)
+	}
+	if !strings.Contains(err.Error(), "database connection close failed") {
+		t.Fatalf("connection close failure missing from error: %v", err)
+	}
+}
+
+func TestRestoreAllTablesReportsConnectionCloseFailureAsWarning(t *testing.T) {
+	const testType types.DatabaseType = "backup-batch-close-warning-test"
+	adapter := &committedCleanupRestoreAdapter{
+		restoreOK: true,
+		closeErr:  errors.New("database connection close failed"),
+	}
+	types.RegisterAdapter(testType, func() types.DatabaseAdapter { return adapter })
+
+	result := NewBackupService().RestoreAllTables(
+		context.Background(),
+		types.ConnectionConfig{Type: testType},
+		[]string{"_bak_users_20261229_101112"},
+	)
+	if result.SuccessCount != 1 || result.FailedCount != 0 {
+		t.Fatalf("restore should remain successful, got success=%d failed=%d", result.SuccessCount, result.FailedCount)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "database connection close failed") {
+		t.Fatalf("connection close warning missing: %v", result.Warnings)
 	}
 }
