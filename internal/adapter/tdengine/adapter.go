@@ -550,7 +550,21 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		if countErr != nil {
 			return fmt.Errorf("TDengine: verify rollback snapshot %q failed; target %q was not changed; snapshot retained: %w", rollbackName, originalName, countErr)
 		}
-		if err := validateTDengineRestoredRowCount(targetRows, rollbackRows); err != nil {
+		// Re-read the live target after the snapshot copy. Comparing only the
+		// snapshot against a count captured before CREATE TABLE AS SELECT can
+		// miss writes that arrive while the copy is running.
+		targetSchemaAfterSnapshot, schemaErr := a.GetTableSchema(ctx, originalName)
+		if schemaErr != nil {
+			return fmt.Errorf("TDengine: re-inspect target schema %q after rollback snapshot failed; target was not changed; snapshot retained: %w", originalName, rollbackName, schemaErr)
+		}
+		if schemaErr := validateTDengineRestoreSchema(targetSchema, targetSchemaAfterSnapshot); schemaErr != nil {
+			return fmt.Errorf("%w; target %q was not changed; rollback snapshot retained in %q", schemaErr, originalName, rollbackName)
+		}
+		targetRowsAfterSnapshot, countErr := a.GetRowCount(ctx, originalName)
+		if countErr != nil {
+			return fmt.Errorf("TDengine: recount target %q after rollback snapshot failed; target was not changed; snapshot retained: %w", originalName, rollbackName, countErr)
+		}
+		if err := validateTDengineBackupCounts(targetRows, targetRowsAfterSnapshot, rollbackRows); err != nil {
 			return fmt.Errorf("%w; target %q was not changed; rollback snapshot retained in %q", err, originalName, rollbackName)
 		}
 	}
