@@ -89,7 +89,9 @@ func TestMySQLRestoreSerializesConcurrentTargetAccess(t *testing.T) {
 	}
 
 	result := make(chan error, 1)
-	go func() { result <- adapter.RestoreFromBackup(ctx, backup, table) }()
+	go func() {
+		result <- adapter.RestoreFromBackup(ctx, backup, table)
+	}()
 	select {
 	case err := <-result:
 		t.Fatalf("restore completed while another session held its target lock: %v", err)
