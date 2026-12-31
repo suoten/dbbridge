@@ -55,6 +55,9 @@ async function loadBackups(keepMsg = false) {
         originalName: t.originalName,
         selected: false,
       }))
+      if (result.warning) {
+        message.value = { type: 'info', text: `备份列表已读取，但后续清理出现警告: ${result.warning}` }
+      }
     } else {
       message.value = { type: 'error', text: result.error || '加载备份列表失败' }
     }
