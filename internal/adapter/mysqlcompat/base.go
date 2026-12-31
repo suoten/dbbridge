@@ -389,18 +389,33 @@ func (a *Base) TableExists(ctx context.Context, tableName string) (bool, error) 
 // BackupTable 将表重命名为备份表名（支持 "schema.table" 限定名，
 // 备份表落在同一 Schema 下，返回限定名便于后续恢复/删除定位）
 func (a *Base) BackupTable(ctx context.Context, tableName string) (string, error) {
-	schemaName, table := types.SplitQualified(tableName)
-	backupName := fmt.Sprintf("_bak_%s_%s", table, time.Now().Format("20060102_150405"))
+	schemaName, _ := types.SplitQualified(tableName)
+	backupName, err := newBackupTableName()
+	if err != nil {
+		return "", fmt.Errorf("%s: 生成备份表名失败: %w", a.brand(), err)
+	}
 	qualifiedBackup := backupName
 	if schemaName != "" {
 		qualifiedBackup = schemaName + "." + backupName
 	}
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s",
+	// A random, fixed-length name avoids same-second collisions and keeps
+	// the identifier within MySQL-compatible servers' 64-character limit.
+	// RENAME TABLE itself arbitrates concurrent attempts atomically: if the
+	// generated name is already occupied, the rename fails without replacing it.
+	_, err = a.db.ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s",
 		qualifyTable(tableName), qualifyTable(qualifiedBackup)))
 	if err != nil {
 		return "", fmt.Errorf("%s: 备份表失败 (%s→%s): %w", a.brand(), tableName, qualifiedBackup, err)
 	}
 	return qualifiedBackup, nil
+}
+
+func newBackupTableName() (string, error) {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("_dbb_bak_%x", suffix[:]), nil
 }
 
 // RestoreFromBackup 从备份表恢复（删除当前同名表，将备份表重命名回去）
