@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go&logoColor=white" alt="Go">
+  <img src="https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white" alt="Go">
   <img src="https://img.shields.io/badge/Vue-3.5+-42b883?logo=vue.js&logoColor=white" alt="Vue">
   <img src="https://img.shields.io/badge/Wails-2.x-f6ad55?logo=go&logoColor=white" alt="Wails">
   <img src="https://img.shields.io/badge/License-AGPLv3-blue.svg" alt="License">
@@ -202,7 +202,7 @@ POST /api/connstr                连接串生成 {ConnectionConfig}
 
 ### 方式一：Windows 用户（最简单）
 
-1. 从 [Releases](https://github.com/suoten/dbbridge/releases) 下载 `dbbridge-2.0.0-windows-amd64.zip`
+1. 从 [Releases](https://github.com/suoten/dbbridge/releases) 下载最新版本的 `windows-amd64` 安装包
 2. 解压后双击 `dbbridge.exe`
 3. 填写源库和目标库的连接信息
 4. 点击"开始迁移"——完成！
@@ -224,14 +224,13 @@ POST /api/connstr                连接串生成 {ConnectionConfig}
 **最简单的方式**——下载发布包，解压，运行 install.sh：
 
 ```bash
-# 1. 下载发布包（x86_64 服务器）
-wget https://github.com/suoten/dbbridge/releases/latest/download/dbbridge-2.0.0-linux-amd64.zip
+# 1. 在浏览器打开 Releases 页面，下载与你的 CPU 架构匹配的 Linux 包：
+#    dbbridge-<版本号>-linux-amd64.zip 或 dbbridge-<版本号>-linux-arm64.zip
+# https://github.com/suoten/dbbridge/releases
 
-# ARM64 服务器（鲲鹏/飞腾/Kylin）:
-# wget https://github.com/suoten/dbbridge/releases/latest/download/dbbridge-2.0.0-linux-arm64.zip
-
-# 2. 解压
-unzip dbbridge-2.0.0-linux-amd64.zip
+# 2. 解压（将文件名替换为实际下载的版本）
+unzip dbbridge-<版本号>-linux-amd64.zip
+cd dbbridge-<版本号>-linux-amd64
 
 # 3. 运行安装脚本
 sudo bash install.sh
@@ -346,45 +345,33 @@ location / {
 
 ---
 
-## 🖥️ 打包发布（make-release.ps1）
+## 🖥️ 自动化跨平台发布
 
-如果你是开发者，需要自行打包发布多平台版本，使用 `make-release.ps1` 一键搞定：
+正式版本通过 GitHub Actions 自动构建并发布。维护者在确认目标提交的 CI 全部通过、版本号和变更日志无误后，推送形如 `vX.Y.Z` 的 Git 标签：
 
-```powershell
-# 默认版本号 2.0.0
-powershell -ExecutionPolicy Bypass -File make-release.ps1
-
-# 指定版本号
-powershell -ExecutionPolicy Bypass -File make-release.ps1 -Version 2.0.0
+```bash
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
-脚本会自动完成：
-1. **构建前端**（Vue3 → `frontend/dist/`）
-2. **编译多平台二进制**
-   - Linux amd64/arm64：`CGO_ENABLED=0` 纯 Go 交叉编译（headless Web 模式，无需 GCC）
-   - Windows amd64：`wails build`（完整桌面应用，含 WebView2 前端资源）
-3. **打包发布 zip**
-   - Linux 包：二进制 + install.sh + uninstall.sh + baota-proxy.sh + baota-nginx.conf + README.md
-   - Windows 包：DBBridge.exe + README.md + appicon.png
-4. **生成 SHA256 校验文件**
+发布工作流会构建并上传以下资产：
 
-产物在 `release/` 目录下：
-```
-release/
-├── dbbridge-2.0.0-linux-amd64.zip
-├── dbbridge-2.0.0-linux-arm64.zip
-├── dbbridge-2.0.0-windows-amd64.zip
-└── checksums.txt
-```
+| 平台/用途 | 发布文件 |
+|---|---|
+| Linux x86_64 服务器 | `dbbridge-vX.Y.Z-linux-amd64.zip` |
+| Linux ARM64 服务器 | `dbbridge-vX.Y.Z-linux-arm64.zip` |
+| Windows x64 桌面应用 | `dbbridge-vX.Y.Z-windows-amd64.zip` |
+| macOS Universal 桌面应用 | `dbbridge-vX.Y.Z-macos-universal.zip` |
+| 完整性校验 | `checksums.txt`（SHA256） |
 
-> **为什么 Linux 不需要 CGO？** DBBridge 使用 `modernc.org/sqlite`（纯 Go 实现的 SQLite），
-> 不依赖任何 C 库，因此 Linux 版可以 `CGO_ENABLED=0` 交叉编译，无需安装 GCC。
->
-> **Windows 版为什么用 wails build？** Wails 桌面应用依赖 WebView2 运行时，
-> `wails build` 会生成包含前端资源的完整桌面应用。用户机器需要安装 WebView2 运行时
-> （Windows 10/11 通常已内置，若未安装可从[微软官网](https://developer.microsoft.com/microsoft-edge/webview2/)下载）。
+所有平台构建成功后才会创建/更新 GitHub Release。任何一个平台构建失败，发布步骤都会被阻止。macOS 包当前是未签名构建；首次打开时如遇 Gatekeeper 提示，请按 macOS 安全设置允许或使用已签名/公证版本（签名与公证尚未纳入自动发布）。
+
+本地开发者仍可在 Windows 环境使用 `make-release.ps1` 构建 Linux amd64/arm64 服务器包和 Windows 桌面包；该脚本不生成 macOS 包，也不负责上传 GitHub Release。正式四平台发布请使用上述标签工作流。
+
+> Linux 服务器包使用 `CGO_ENABLED=0` 构建，SQLite 使用纯 Go 实现；安装包内含二进制、安装/卸载脚本及宝塔 Nginx 辅助文件。
 
 ---
+
 
 ## 🔧 从源码构建（开发模式）
 
@@ -394,9 +381,9 @@ release/
 
 | 工具 | 版本 | 说明 |
 |------|------|------|
-| **Go** | 1.21+ | 后端语言 |
-| **Node.js** | 18+ | 前端构建 |
-| **Wails CLI** | v2.10+ | 桌面框架（开发模式用） |
+| **Go** | 1.25+ | 后端语言 |
+| **Node.js** | 22+ | 前端构建 |
+| **Wails CLI** | v2.15.0 | 桌面框架（开发模式用） |
 
 > **无需 GCC/CMake** — DBBridge 使用纯 Go SQLite，不需要 CGO 编译。
 
@@ -408,7 +395,7 @@ git clone https://github.com/suoten/dbbridge.git
 cd dbbridge
 
 # 2. 安装 Wails CLI
-go install github.com/wailsapp/wails/v2/cmd/wails@latest
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
 
 # 3. 开发模式（热重载）
 wails dev
@@ -640,9 +627,7 @@ xattr -cr /Applications/DBBridge.app
 
 ```bash
 # 正确流程
-wget <download-url>/dbbridge-2.0.0-linux-amd64.zip
-unzip dbbridge-2.0.0-linux-amd64.zip
-cd dbbridge-2.0.0-linux-amd64
+从 GitHub Releases 下载与你架构匹配的 Linux ZIP 包，解压后进入解压目录
 sudo bash install.sh
 ```
 
@@ -730,7 +715,7 @@ wails dev
 wails build
 
 # 打包多平台发布包（Windows PowerShell）
-powershell -ExecutionPolicy Bypass -File make-release.ps1 -Version 2.0.0
+powershell -ExecutionPolicy Bypass -File make-release.ps1 -Version <版本号>
 ```
 
 ---

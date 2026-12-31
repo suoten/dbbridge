@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go&logoColor=white" alt="Go">
+  <img src="https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white" alt="Go">
   <img src="https://img.shields.io/badge/Vue-3.5+-42b883?logo=vue.js&logoColor=white" alt="Vue">
   <img src="https://img.shields.io/badge/Wails-2.x-f6ad55?logo=Wails" alt="Wails">
   <img src="https://img.shields.io/badge/License-AGPLv3-blue.svg" alt="License">
@@ -222,16 +222,10 @@ POST /api/connstr                Connection string generation {ConnectionConfig}
 **Simplest way** — download the release package, extract, run install.sh:
 
 ```bash
-# 1. Download release package (x86_64 server)
-wget https://github.com/suoten/dbbridge/releases/latest/download/dbbridge-2.5.4-linux-amd64.zip
-
-# ARM64 servers (Kunpeng/Phytium/Kylin):
-# wget https://github.com/suoten/dbbridge/releases/latest/download/dbbridge-2.5.4-linux-arm64.zip
-
-# 2. Extract
-unzip dbbridge-2.5.4-linux-amd64.zip
-
-# 3. Run install script
+# Download the matching linux-amd64 or linux-arm64 ZIP from:
+# https://github.com/suoten/dbbridge/releases
+# Extract the downloaded file, then:
+cd dbbridge-<version>-linux-amd64
 sudo bash install.sh
 ```
 
@@ -331,45 +325,33 @@ location / {
 
 ---
 
-## 🖥️ Packaging (make-release.ps1)
+## 🖥️ Automated Cross-Platform Releases
 
-If you're a developer building multi-platform releases yourself, `make-release.ps1` does it in one shot:
+Official releases are built and published by GitHub Actions. After confirming that CI passes for the target commit and reviewing the version/changelog, a maintainer pushes a version tag:
 
-```powershell
-# Default version 2.0.0
-powershell -ExecutionPolicy Bypass -File make-release.ps1
-
-# Custom version
-powershell -ExecutionPolicy Bypass -File make-release.ps1 -Version 2.0.0
+```bash
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
-The script automatically:
-1. **Builds the frontend** (Vue3 → `frontend/dist/`)
-2. **Compiles multi-platform binaries**
-   - Linux amd64/arm64: `CGO_ENABLED=0` pure-Go cross compile (headless Web mode, no GCC needed)
-   - Windows amd64: `wails build` (full desktop app with WebView2 frontend assets)
-3. **Packages release zips**
-   - Linux: binary + install.sh + uninstall.sh + baota-proxy.sh + baota-nginx.conf + README
-   - Windows: DBBridge.exe + README + appicon.png
-4. **Generates SHA256 checksum file**
+The release workflow builds and uploads:
 
-Artifacts land in `release/`:
-```
-release/
-├── dbbridge-x.y.z-linux-amd64.zip
-├── dbbridge-x.y.z-linux-arm64.zip
-├── dbbridge-x.y.z-windows-amd64.zip
-└── checksums.txt
-```
+| Platform / purpose | Release asset |
+|---|---|
+| Linux x86_64 server | `dbbridge-vX.Y.Z-linux-amd64.zip` |
+| Linux ARM64 server | `dbbridge-vX.Y.Z-linux-arm64.zip` |
+| Windows x64 desktop app | `dbbridge-vX.Y.Z-windows-amd64.zip` |
+| macOS Universal desktop app | `dbbridge-vX.Y.Z-macos-universal.zip` |
+| Integrity verification | `checksums.txt` (SHA256) |
 
-> **Why no CGO on Linux?** DBBridge uses `modernc.org/sqlite` (pure-Go SQLite) with no C dependencies,
-> so Linux builds cross-compile with `CGO_ENABLED=0`, no GCC required.
->
-> **Why wails build on Windows?** The Wails desktop app depends on the WebView2 runtime;
-> `wails build` produces the complete desktop app with embedded frontend assets. Users need WebView2 runtime
-> (usually preinstalled on Windows 10/11; downloadable from [Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/) if missing).
+The GitHub Release is published only after all platform builds succeed. A failure on any platform blocks publication. The macOS package is currently unsigned; Gatekeeper may require users to approve the app in macOS security settings. Code signing and notarization are not yet part of the automated release process.
+
+For local development on Windows, `make-release.ps1` can still build Linux amd64/arm64 server packages and the Windows desktop package. It does not build macOS or upload GitHub Releases. Use the tag-triggered workflow for official four-platform releases.
+
+> Linux server packages use `CGO_ENABLED=0` and the pure-Go SQLite implementation. Each package includes the binary, install/uninstall scripts, and Baota Nginx helper files.
 
 ---
+
 
 ## 🔧 Building from Source (Development)
 
@@ -379,9 +361,9 @@ To compile from source (developers or security review):
 
 | Tool | Version | Notes |
 |------|---------|-------|
-| **Go** | 1.21+ | Backend language |
-| **Node.js** | 18+ | Frontend build |
-| **Wails CLI** | v2.10+ | Desktop framework (dev mode) |
+| **Go** | 1.25+ | Backend language |
+| **Node.js** | 22+ | Frontend build |
+| **Wails CLI** | v2.15.0 | Desktop framework (dev mode) |
 
 > **No GCC/CMake needed** — DBBridge uses pure-Go SQLite, no CGO compilation.
 
@@ -393,7 +375,7 @@ git clone https://github.com/suoten/dbbridge.git
 cd dbbridge
 
 # 2. Install Wails CLI
-go install github.com/wailsapp/wails/v2/cmd/wails@latest
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
 
 # 3. Dev mode (hot reload)
 wails dev
@@ -719,7 +701,7 @@ wails dev
 wails build
 
 # Package multi-platform releases (Windows PowerShell)
-powershell -ExecutionPolicy Bypass -File make-release.ps1 -Version 2.0.0
+powershell -ExecutionPolicy Bypass -File make-release.ps1 -Version <version>
 ```
 
 ---

@@ -42,7 +42,6 @@ jobs:
       - name: Build and package Linux binary
         env:
           VERSION: ${{ github.ref_name }}
-          BUILD_TIME: ${{ github.event.head_commit.timestamp || '' }}
           GIT_COMMIT: ${{ github.sha }}
           GOOS: linux
           GOARCH: ${{ matrix.arch }}
@@ -52,6 +51,7 @@ jobs:
           set -euo pipefail
           package_dir="$RUNNER_TEMP/package"
           mkdir -p "$package_dir"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           go build -ldflags "-s -w -X main.Version=$VERSION -X main.BuildTime=$BUILD_TIME -X main.GitCommit=$GIT_COMMIT" -o "$package_dir/dbbridge" .
           cp README.md "$package_dir/README.md"
           cp deploy/install.sh "$package_dir/install.sh"
@@ -95,15 +95,24 @@ jobs:
       - name: Install Wails CLI
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
 
+      - name: Set Windows app version metadata
+        env:
+          VERSION: ${{ github.ref_name }}
+        shell: pwsh
+        run: |
+          $config = Get-Content wails.json -Raw | ConvertFrom-Json
+          $config.info.productVersion = $env:VERSION.TrimStart("v")
+          $config | ConvertTo-Json -Depth 100 | Set-Content wails.json -Encoding utf8NoBOM
+
       - name: Build and package Windows desktop app
         env:
           VERSION: ${{ github.ref_name }}
-          BUILD_TIME: ${{ github.event.head_commit.timestamp || '' }}
           GIT_COMMIT: ${{ github.sha }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $ldflags = "-s -w -X main.Version=$env:VERSION -X main.BuildTime=$env:BUILD_TIME -X main.GitCommit=$env:GIT_COMMIT"
+          $buildTime = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $ldflags = "-s -w -X main.Version=$env:VERSION -X main.BuildTime=$buildTime -X main.GitCommit=$env:GIT_COMMIT"
           wails build -platform windows/amd64 -clean -ldflags $ldflags
           $exe = "build/bin/DBBridge.exe"
           if (-not (Test-Path $exe)) { throw "Wails did not produce $exe" }
@@ -147,12 +156,17 @@ jobs:
       - name: Install Wails CLI
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
 
+      - name: Set macOS app version metadata
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: node -e 'const fs=require("fs"); const p=JSON.parse(fs.readFileSync("wails.json","utf8")); p.info.productVersion=process.env.VERSION.replace(/^v/,""); fs.writeFileSync("wails.json", JSON.stringify(p,null,2)+"\\n");'
+
       - name: Build macOS Universal App
         env:
           VERSION: ${{ github.ref_name }}
-          BUILD_TIME: ${{ github.event.head_commit.timestamp || '' }}
           GIT_COMMIT: ${{ github.sha }}
         run: |
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           wails build -platform darwin/universal -clean -ldflags "-s -w -X main.Version=$VERSION -X main.BuildTime=$BUILD_TIME -X main.GitCommit=$GIT_COMMIT"
           test -d build/bin/DBBridge.app
           ditto -c -k --sequesterRsrc --keepParent build/bin/DBBridge.app "$RUNNER_TEMP/dbbridge-$VERSION-macos-universal.zip"
