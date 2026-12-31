@@ -45,3 +45,18 @@ func TestSourceRowCountReturnsSuccessfulCountWithoutWarning(t *testing.T) {
 		t.Fatalf("Warnings = %#v, want none", report.Warnings)
 	}
 }
+
+func TestSourceRowCountDoesNotReportCancellationAsStatisticsWarning(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	source := &rowCountWarningSource{err: context.Canceled}
+	report := &types.MigrationReport{}
+	o := &Orchestrator{sourceAdapter: source, activeReport: report}
+
+	if got := o.sourceRowCount(ctx, "orders"); got != 0 {
+		t.Fatalf("sourceRowCount() = %d, want 0 after cancellation", got)
+	}
+	if len(report.Warnings) != 0 {
+		t.Fatalf("Warnings = %#v, want none for cancellation", report.Warnings)
+	}
+}

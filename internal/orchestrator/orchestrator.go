@@ -939,6 +939,9 @@ type indexedTable struct {
 func (o *Orchestrator) sourceRowCount(ctx context.Context, tableName string) int64 {
 	count, err := o.sourceAdapter.GetRowCount(ctx, tableName)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0
+		}
 		message := fmt.Sprintf("获取源表行数失败，迁移仍将继续但进度估算不可用: %v", err)
 		o.recordMigrationWarning(tableName, message)
 		o.log("WARN", tableName, message)
