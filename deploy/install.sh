@@ -281,6 +281,11 @@ if ! "$STAGED_BIN" --version >/dev/null 2>&1; then
 fi
 mv -f "$STAGED_BIN" "${INSTALL_DIR}/dbbridge"
 
+# Install the paired uninstaller and shared safety library into the managed
+# directory so the documented /opt/dbbridge/uninstall.sh entry point works.
+install -m 0755 "${SCRIPT_DIR}/uninstall.sh" "${INSTALL_DIR}/uninstall.sh"
+install -m 0644 "${SCRIPT_DIR}/safety.sh" "${INSTALL_DIR}/safety.sh"
+
 # 复制宝塔反向代理脚本
 if [ -f "${SCRIPT_DIR}/baota-proxy.sh" ]; then
   cp "${SCRIPT_DIR}/baota-proxy.sh" "${INSTALL_DIR}/"
