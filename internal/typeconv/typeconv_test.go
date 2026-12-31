@@ -229,4 +229,70 @@ func TestToMSSQLToSizeNVarChar(t *testing.T) {
 	}
 }
 
+func TestToIoTDB(t *testing.T) {
+	cases := []struct {
+		kind Kind
+		want string
+	}{
+		{KindTinyInt, "INT32"},
+		{KindInt, "INT32"},
+		{KindBigInt, "INT64"},
+		{KindDecimal, "DOUBLE"},
+		{KindFloat, "FLOAT"},
+		{KindDouble, "DOUBLE"},
+		{KindBool, "BOOLEAN"},
+		{KindVarChar, "STRING"},
+		{KindText, "TEXT"},
+		{KindBlob, "BLOB"},
+		{KindDate, "DATE"},
+		{KindTime, "STRING"},
+		{KindDateTime, "TIMESTAMP"},
+		{KindTimestamp, "TIMESTAMP"},
+		{KindJSON, "TEXT"},
+		{KindUUID, "STRING"},
+	}
+	for _, c := range cases {
+		if got := ToIoTDB(c.kind, types.ColumnMeta{}); got != c.want {
+			t.Errorf("ToIoTDB(%s) = %q, want %q", c.kind, got, c.want)
+		}
+	}
+}
+
+func TestToMySQLTemporalPrecision(t *testing.T) {
+	p3, p6, p9 := 3, 6, 9
+	cases := []struct {
+		name string
+		kind Kind
+		col  types.ColumnMeta
+		want string
+	}{
+		{"TIMESTAMP无精度保持原样", KindTimestamp, types.ColumnMeta{}, "TIMESTAMP"},
+		{"DATETIME无精度保持原样", KindDateTime, types.ColumnMeta{}, "DATETIME"},
+		{"TIME无精度保持原样", KindTime, types.ColumnMeta{}, "TIME"},
+		{"TIMESTAMP毫秒", KindTimestamp, types.ColumnMeta{TimePrecision: &p3}, "TIMESTAMP(3)"},
+		{"DATETIME微秒", KindDateTime, types.ColumnMeta{TimePrecision: &p6}, "DATETIME(6)"},
+		{"TIME毫秒", KindTime, types.ColumnMeta{TimePrecision: &p3}, "TIME(3)"},
+		{"超过MySQL上限时MapType安全截断", KindTimestamp, types.ColumnMeta{TimePrecision: &p9}, "TIMESTAMP(6)"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := ToMySQL(c.kind, c.col); got != c.want {
+				t.Errorf("ToMySQL(%s) = %q, want %q", c.kind, got, c.want)
+			}
+		})
+	}
+
+	// TimePrecision 是目标扩展字段；其他目标仍按原类型映射，不因字段存在而改变。
+	col := types.ColumnMeta{TimePrecision: &p3}
+	if got := ToPostgres(KindTimestamp, col); got != "TIMESTAMP" {
+		t.Errorf("ToPostgres(TIMESTAMP) = %q, want TIMESTAMP", got)
+	}
+	if got := ToMSSQL(KindTimestamp, col); got != "DATETIME2" {
+		t.Errorf("ToMSSQL(TIMESTAMP) = %q, want DATETIME2", got)
+	}
+	if got := ToSQLite(KindTimestamp, col); got != "TEXT" {
+		t.Errorf("ToSQLite(TIMESTAMP) = %q, want TEXT", got)
+	}
+}
+
 func intPtr(i int) *int { return &i }

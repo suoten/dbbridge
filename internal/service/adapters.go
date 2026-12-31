@@ -14,6 +14,7 @@ import (
 	_ "dbbridge/internal/adapter/dameng"
 	_ "dbbridge/internal/adapter/db2"
 	_ "dbbridge/internal/adapter/influxdb"
+	_ "dbbridge/internal/adapter/iotdb"
 	_ "dbbridge/internal/adapter/kingbase"
 	_ "dbbridge/internal/adapter/mariadb"
 	_ "dbbridge/internal/adapter/mongodb"

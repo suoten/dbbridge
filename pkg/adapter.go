@@ -33,7 +33,8 @@ type DatabaseAdapter interface {
 	GenerateDropTableDDL(tableName string) (string, error)
 
 	// 备份与恢复
-	// BackupTable 将 tableName 重命名为备份名，返回备份表名
+	// BackupTable 将 tableName 重命名为备份名，返回备份表名。
+	// 若备份表已创建但后续步骤失败，允许返回非空 backupName 与 error；调用方应保留并记录该恢复点。
 	BackupTable(ctx context.Context, tableName string) (backupName string, err error)
 	// RestoreFromBackup 将备份表恢复为原表名（会删除当前同名表）
 	RestoreFromBackup(ctx context.Context, backupName, originalName string) error
@@ -63,6 +64,14 @@ type DatabaseAdapter interface {
 	GenerateTriggerDDL(trigger TriggerMeta, targetDialect DatabaseType) (string, error)
 	// GenerateRoutineDDL 将源方言的存储过程/函数转为目标方言的 DDL
 	GenerateRoutineDDL(routine RoutineMeta, targetDialect DatabaseType) (string, error)
+}
+
+// SourceTableValidator 可选能力：在创建目标结构/写入数据前校验源表的数据约束。
+//
+// 例如 IoTDB 允许 TAG 为 NULL，但适配器拒绝空 TAG 行。数据迁移前先做整表校验，
+// 可以在未创建目标表、未写入任何行时失败，避免游标分页跳过空值行后“成功”漏数。
+type SourceTableValidator interface {
+	ValidateSourceTable(ctx context.Context, tableName string) error
 }
 
 // ForeignKeyDDLGenerator 可选能力：延后添加外键约束。

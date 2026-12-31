@@ -356,6 +356,15 @@ func dialectHints(target types.DatabaseType) []GuideItem {
 				Message:    "SQLite 使用类型亲和性：DATETIME/JSON 等落为 TEXT，无真正的日期类型",
 				Suggestion: "日期比较按字符串规则执行，业务代码需统一写入格式（工具已统一为标准 datetime 文本）"},
 		}
+	case target == types.IoTDB:
+		return []GuideItem{
+			{Category: "dialect", Severity: "info",
+				Message:    "IoTDB 目标使用 TIME/TAG/FIELD 表模型：需要 TIMESTAMP/DATETIME 列作为 TIME，其余源主键列转为 STRING TAG，非主键列映射为 FIELD",
+				Suggestion: "源表没有时间列或包含生成列时无法直接迁移；其余主键列的类型会以 STRING TAG 保存"},
+			{Category: "dialect", Severity: "warning",
+				Message:    "IoTDB 服务端时间精度决定 TIME 列和 TIMESTAMP 字段的小数秒位数；源时间精度更高时迁移会在写入前拒绝",
+				Suggestion: "确认 IoTDB 服务端 timestamp_precision 不低于源数据精度"},
+		}
 	}
 	return nil
 }

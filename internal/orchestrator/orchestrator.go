@@ -244,6 +244,43 @@ func isFKDDLGenerator(a types.DatabaseAdapter) bool {
 	return ok
 }
 
+func hasTimePrecisionColumns(schema types.TableSchema) bool {
+	for _, col := range schema.Columns {
+		if col.TimePrecision != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureTargetTimePrecision 在写入前核对目标已有列的小数秒精度。
+// 仅当双方都提供了精度信息时比较（例如 MySQL 目标解析 COLUMN_TYPE，IoTDB 源读取服务端精度）。
+func ensureTargetTimePrecision(source, target types.TableSchema) error {
+	for _, sourceCol := range source.Columns {
+		if sourceCol.TimePrecision == nil {
+			continue
+		}
+		targetCol, ok := findColumnMetaByName(target, sourceCol.Name)
+		if !ok || targetCol.TimePrecision == nil {
+			continue
+		}
+		if *targetCol.TimePrecision < *sourceCol.TimePrecision {
+			return fmt.Errorf("目标表 %s 的列 %s 小数秒精度不足（目标 %d 位，源列要求 %d 位），无法无损迁移，已拒绝写入",
+				source.Name, targetCol.Name, *targetCol.TimePrecision, *sourceCol.TimePrecision)
+		}
+	}
+	return nil
+}
+
+func findColumnMetaByName(schema types.TableSchema, name string) (types.ColumnMeta, bool) {
+	for _, col := range schema.Columns {
+		if strings.EqualFold(col.Name, name) {
+			return col, true
+		}
+	}
+	return types.ColumnMeta{}, false
+}
+
 // applyFKs 数据迁移完成后统一补建延后的外键约束。
 // 单独报告错误（FKErrors）而不让整个迁移失败：外键缺失影响一致性但不丢数据，
 // 用户可依据报告手动修复（如孤儿行导致约束失败）。
@@ -602,6 +639,19 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	o.mu.Unlock()
 	o.log("INFO", "", fmt.Sprintf("待迁移表数: %d, 并发数: %d", len(tables), o.workerCount()))
 
+	// 源表数据约束预检：例如 IoTDB 适配器拒绝 NULL TAG，必须在任何目标结构/数据写入前
+	// 整体检查，避免游标分页跳过空值行后只迁出部分数据却报告成功。
+	if !o.config.StructureOnly {
+		if validator, ok := o.sourceAdapter.(types.SourceTableValidator); ok {
+			o.log("INFO", "", fmt.Sprintf("正在校验源表数据约束（%d 张表）...", len(tables)))
+			for _, name := range tables {
+				if err := validator.ValidateSourceTable(runCtx, name); err != nil {
+					return report, fmt.Errorf("源表 %s 校验失败: %w", name, err)
+				}
+			}
+		}
+	}
+
 	// 1.6 迁移枚举类型：表列引用的枚举必须先于建表存在（PG 系）。
 	// 仅迁数据模式不建表，无需处理。
 	if !o.config.DataOnly {
@@ -895,7 +945,7 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		report.TablesSuccess, report.TablesFailed, report.Duration))
 
 	if len(report.Backups) > 0 {
-		o.log("INFO", "", fmt.Sprintf("已备份 %d 张表，备份表名格式: _bak_原表名_时间戳", len(report.Backups)))
+		o.log("INFO", "", fmt.Sprintf("已备份 %d 张表（备份表名以 _bak_ 开头）", len(report.Backups)))
 	}
 
 	return report, nil
@@ -987,17 +1037,22 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 				// 备份模式：将目标表重命名为备份表名
 				o.log("INFO", tableName, "目标库存在同名表，正在备份...")
 				backupName, err := o.targetAdapter.BackupTable(ctx, targetName)
+				if backupName != "" {
+					o.mu.Lock()
+					o.backups = append(o.backups, types.BackupInfo{
+						OriginalTable: tableName,
+						BackupTable:   backupName,
+						CreatedAt:     time.Now().Format("2006-01-02 15:04:05"),
+					})
+					o.mu.Unlock()
+				}
 				if err != nil {
+					if backupName != "" {
+						o.log("WARN", tableName, fmt.Sprintf("备份目标表失败，但备份表 %s 仍存在，可作为恢复点", backupName))
+					}
 					return 0, fmt.Errorf("备份目标表失败: %w", err)
 				}
 				o.log("INFO", tableName, fmt.Sprintf("已备份为 %s", backupName))
-				o.mu.Lock()
-				o.backups = append(o.backups, types.BackupInfo{
-					OriginalTable: tableName,
-					BackupTable:   backupName,
-					CreatedAt:     time.Now().Format("2006-01-02 15:04:05"),
-				})
-				o.mu.Unlock()
 				// 分区父表：BackupTable 已随层级改名 attached 分区；
 				// 旧版本平铺迁移遗留的游离同名子表在此兜底改名让位
 				o.backupStalePartitionChildren(ctx, tableName)
@@ -1086,6 +1141,17 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			schema, err = o.targetAdapter.GetTableSchema(ctx, targetName)
 			if err != nil {
 				return 0, fmt.Errorf("获取目标表结构失败: %w", err)
+			}
+		}
+		// 仅迁数据模式复用已有目标表：若源列携带小数秒精度，写入前核对目标列精度，
+		// 精度不足时直接拒绝，避免 MySQL 等目标静默截断小数秒或触发主键冲突。
+		if o.config.DataOnly && hasTimePrecisionColumns(schema) {
+			targetSchema, err := o.targetAdapter.GetTableSchema(ctx, targetName)
+			if err != nil {
+				return 0, fmt.Errorf("获取目标表结构失败: %w", err)
+			}
+			if err := ensureTargetTimePrecision(schema, targetSchema); err != nil {
+				return 0, err
 			}
 		}
 

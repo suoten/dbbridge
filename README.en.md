@@ -94,14 +94,16 @@ Ever run into these scenarios?
 | **ScyllaDB** | ✅ | ✅ |
 | **InfluxDB** | ✅ | ✅ |
 | **TDengine** | ✅ | ✅ |
+| **Apache IoTDB** (2.0.x table model) | ✅ | ✅ |
 
 #### Phase 4: Desktop/File Databases
 | Database | As Source | As Target |
 |----------|:---------:|:---------:|
 | **Microsoft Access** (.mdb/.accdb) | ✅ (Windows only) | ✅ (Windows only) |
 
-> All 23+ databases above support **any-to-any migration** (N × N combinations).
+> All 24 databases above support **any-to-any migration** (N × N combinations).
 > NoSQL/time-series databases (MongoDB/Redis/Cassandra/ScyllaDB/InfluxDB/TDengine) interoperate with relational databases via semantic mapping.
+> Apache IoTDB 2.0 table model also interoperates with relational databases through semantic mapping and supports both source and target roles.
 > Microsoft Access is Windows-only (requires Microsoft Access Database Engine ODBC driver); Linux/macOS users should export .mdb/.accdb to SQLite or MySQL first.
 
 ### 🛡️ Safe & Reliable
@@ -740,6 +742,7 @@ This project is licensed under [AGPLv3](LICENSE).
 - [go-sql-driver/mysql](https://github.com/go-sql-driver/mysql) — MySQL driver
 - [jackc/pgx](https://github.com/jackc/pgx) / [lib/pq](https://github.com/lib/pq) — PostgreSQL drivers
 - [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) — Pure-Go SQLite
+- [apache/iotdb-client-go](https://github.com/apache/iotdb-client-go) — Apache IoTDB Go Native API
 
 ---
 

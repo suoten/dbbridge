@@ -3,7 +3,7 @@
 param([switch]$Down)
 
 if ($Down) {
-    docker rm -f dbbridge-it-mysql dbbridge-it-pg dbbridge-it-mssql dbbridge-it-oracle 2>$null | Out-Null
+    docker rm -f dbbridge-it-mysql dbbridge-it-pg dbbridge-it-mssql dbbridge-it-oracle dbbridge-it-iotdb 2>$null | Out-Null
     Write-Host "集成测试容器已移除"
     return
 }
@@ -36,9 +36,23 @@ docker run -d --name dbbridge-it-oracle `
     -e ORACLE_PASSWORD=Oracle123 `
     -p 15321:1521 gvenzl/oracle-free:23.9-slim-faststart
 
+# Apache IoTDB 2.0.10（表模型，root/root；容器内 6667 映射到 16667，供 IoTDB 集成测试）
+docker rm -f dbbridge-it-iotdb 2>$null | Out-Null
+$iotdbCommand = @'
+set -e
+set_property() { key="$1"; value="$2"; file="$3"; sed -i "/^${key}=/d" "$file"; printf '%s=%s\n' "$key" "$value" >> "$file"; }
+set_property MEMORY_SIZE 2G /iotdb/conf/datanode-env.sh
+set_property dn_rpc_address 0.0.0.0 /iotdb/conf/iotdb-system.properties
+exec /iotdb/sbin/entrypoint.sh all
+'@
+docker run -d --name dbbridge-it-iotdb `
+    -p 16667:6667 apache/iotdb:2.0.10-standalone `
+    bash -c $iotdbCommand
+
 Write-Host "容器已启动：等待就绪..."
 $deadline = (Get-Date).AddSeconds(180)
 $oraReady = $false
+$iotdbReady = $false
 do {
     Start-Sleep -Seconds 3
     $mysqlReady = docker exec dbbridge-it-mysql mysqladmin ping -uroot -proot123 --silent 2>$null
@@ -46,6 +60,9 @@ do {
     if (-not $oraReady) {
         $oraReady = (docker logs dbbridge-it-oracle 2>&1 | Select-String "DATABASE IS READY TO USE" -Quiet)
     }
-    Write-Host "MySQL: $(if ($mysqlReady) {'ready'} else {'waiting'})  PG: $(if ($pgReady) {'ready'} else {'waiting'})  Oracle: $(if ($oraReady) {'ready'} else {'waiting'})"
-} while (((Get-Date) -lt $deadline) -and (-not ($mysqlReady -and $pgReady -and $oraReady)))
-Write-Host "MySQL=3307 PostgreSQL=5433 MSSQL=14333 Oracle=15321（MSSQL/Oracle 启动较慢，日志确认就绪后可用）"
+    if (-not $iotdbReady) {
+        $iotdbReady = (docker logs dbbridge-it-iotdb 2>&1 | Select-String "DataNode is set up successfully" -Quiet)
+    }
+    Write-Host "MySQL: $(if ($mysqlReady) {'ready'} else {'waiting'})  PG: $(if ($pgReady) {'ready'} else {'waiting'})  Oracle: $(if ($oraReady) {'ready'} else {'waiting'})  IoTDB: $(if ($iotdbReady) {'ready'} else {'waiting'})"
+} while (((Get-Date) -lt $deadline) -and (-not ($mysqlReady -and $pgReady -and $oraReady -and $iotdbReady)))
+Write-Host "MySQL=3307 PostgreSQL=5433 MSSQL=14333 Oracle=15321 IoTDB=16667（MSSQL/Oracle/IoTDB 启动较慢，日志确认就绪后可用）"

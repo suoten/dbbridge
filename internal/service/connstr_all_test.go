@@ -7,7 +7,7 @@ import (
 	types "dbbridge/pkg"
 )
 
-// TestGenerateConnStringsAllTypes 验证全部 23 种数据库类型都能生成连接字符串模板。
+// TestGenerateConnStringsAllTypes 验证全部 24 种数据库类型都能生成连接字符串模板。
 // 不连真实数据库，仅验证模板生成不报错且包含关键信息。
 func TestGenerateConnStringsAllTypes(t *testing.T) {
 	dbTypes := []types.DatabaseType{
@@ -33,6 +33,7 @@ func TestGenerateConnStringsAllTypes(t *testing.T) {
 		types.InfluxDB,
 		types.TimescaleDB,
 		types.TDengine,
+		types.IoTDB,
 		types.Access,
 	}
 
