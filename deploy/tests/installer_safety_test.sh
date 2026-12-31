@@ -47,4 +47,7 @@ if dbbridge_acquire_operation_lock "${secure_dir}/install.lock"; then echo "lock
 # A symlinked lock directory must also be rejected.
 ln -s "${tmp}/outside" "${tmp}/linked-lock"
 if dbbridge_acquire_operation_lock "${tmp}/linked-lock/install.lock"; then echo "lock directory symlink accepted" >&2; exit 1; fi
+if grep -Fq 'chown -R "$APP_USER":"$APP_USER" "$LOG_DIR" "$APP_DIR"' "${SCRIPT_DIR}/../../install.sh"; then echo "source installer makes executable directory service-writable" >&2; exit 1; fi
+if ! grep -Fq 'chown -R root:root "$APP_DIR"' "${SCRIPT_DIR}/../../install.sh"; then echo "source installer does not protect executable directory" >&2; exit 1; fi
+if grep -Fq 'ReadWritePaths=${DATA_DIR} ${LOG_DIR} ${APP_DIR}' "${SCRIPT_DIR}/../../install.sh"; then echo "source service can write executable directory" >&2; exit 1; fi
 echo "installer safety tests passed"

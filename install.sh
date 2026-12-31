@@ -296,14 +296,17 @@ NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=${DATA_DIR} ${LOG_DIR} ${APP_DIR}
+ReadWritePaths=${DATA_DIR} ${LOG_DIR}
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
     mkdir -p "$LOG_DIR" "$DATA_DIR"
-    chown -R "$APP_USER":"$APP_USER" "$LOG_DIR" "$APP_DIR" "$WORK_DIR" "$DATA_DIR"
+    chown -R root:root "$APP_DIR"
+    chmod 755 "$APP_DIR"
+    chown -R "$APP_USER":"$APP_USER" "$LOG_DIR" "$DATA_DIR"
+    chmod 750 "$LOG_DIR" "$DATA_DIR"
 
     systemctl daemon-reload
     systemctl enable dbbridge
