@@ -151,3 +151,64 @@ func TestMigrateTableParallelReturnsSuccessfullyWrittenRowsOnFailure(t *testing.
 		t.Fatalf("target writes = %d, want one successful and one failed write", got)
 	}
 }
+
+
+// inFlightSegmentSource makes both disjoint segments produce one batch so the
+// target can deterministically exercise a sibling write already in flight.
+type inFlightSegmentSource struct {
+	types.DatabaseAdapter
+}
+
+func (s *inFlightSegmentSource) GetTableSchema(context.Context, string) (types.TableSchema, error) {
+	return types.TableSchema{Columns: []types.ColumnMeta{{Name: "id", BaseType: "INTEGER"}}}, nil
+}
+
+func (s *inFlightSegmentSource) SegmentBoundaries(context.Context, string, []string, int) ([][]any, error) {
+	return [][]any{{int64(10)}, {int64(20)}}, nil
+}
+
+func (s *inFlightSegmentSource) ReadDataSegment(_ context.Context, _ string, _ []string, lastKeys, endKeys []any, _ int) ([]types.Row, error) {
+	if len(lastKeys) != 0 {
+		return nil, nil
+	}
+	return []types.Row{{"id": endKeys[0]}}, nil
+}
+
+type inFlightSegmentTarget struct {
+	types.DatabaseAdapter
+	writes  atomic.Int32
+	started chan struct{}
+}
+
+func (t *inFlightSegmentTarget) WriteData(ctx context.Context, _ string, _ []string, _ []types.Row) error {
+	call := t.writes.Add(1)
+	t.started <- struct{}{}
+	if call == 1 {
+		<-t.started // wait until the sibling write is already in flight
+		return errors.New("first segment failed")
+	}
+	<-ctx.Done()
+	// Simulate a database driver that confirms a commit after cancellation
+	// was requested because the in-flight operation had already committed.
+	return nil
+}
+
+func TestMigrateTableParallelCountsSiblingWriteConfirmedAfterCancellation(t *testing.T) {
+	source := &inFlightSegmentSource{}
+	target := &inFlightSegmentTarget{started: make(chan struct{}, 2)}
+	o := NewOrchestrator(types.MigrationConfig{Concurrency: 2}, nil, nil)
+	o.sourceAdapter = source
+	o.targetAdapter = target
+
+	rows, err := o.migrateTableParallel(context.Background(), source, "source_table", "target_table",
+		[]string{"id"}, 100000, 100)
+	if err == nil || !strings.Contains(err.Error(), "first segment failed") {
+		t.Fatalf("migrateTableParallel() error = %v, want first segment failure", err)
+	}
+	if rows != 1 {
+		t.Fatalf("migrateTableParallel() rows = %d, want the sibling's confirmed commit (1)", rows)
+	}
+	if got := target.writes.Load(); got != 2 {
+		t.Fatalf("target writes = %d, want both in-flight segment writes", got)
+	}
+}
