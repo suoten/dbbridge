@@ -16,6 +16,7 @@ import (
 
 type committedRestoreWarningAdapter struct {
 	types.DatabaseAdapter
+	closeErr error
 }
 
 func (a *committedRestoreWarningAdapter) Connect(context.Context, types.ConnectionConfig) error {
@@ -23,6 +24,10 @@ func (a *committedRestoreWarningAdapter) Connect(context.Context, types.Connecti
 }
 
 func (a *committedRestoreWarningAdapter) Close() error {
+	return a.closeErr
+}
+
+func (a *committedRestoreWarningAdapter) DropBackup(context.Context, string) error {
 	return nil
 }
 
@@ -97,5 +102,43 @@ func TestHandleBatchRestoreExposesCommittedCleanupWarning(t *testing.T) {
 	}
 	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "post-commit connection cleanup failed") {
 		t.Fatalf("post-commit warning missing from API response: %v", result.Warnings)
+	}
+}
+
+func TestHandleDeleteBackupReportsCommittedDeletionAsSuccess(t *testing.T) {
+	const dbType types.DatabaseType = "web-delete-backup-committed-warning-test"
+	adapter := &committedRestoreWarningAdapter{
+		closeErr: errors.New("post-delete connection cleanup failed"),
+	}
+	types.RegisterAdapter(dbType, func() types.DatabaseAdapter { return adapter })
+
+	body, err := json.Marshal(map[string]any{
+		"config":     map[string]any{"type": dbType},
+		"backupName": "_bak_users_20261229_101112",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/backups/delete", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	server := &Server{backup: service.NewBackupService()}
+
+	server.handleDeleteBackup(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var result struct {
+		Success bool   `json:"success"`
+		Warning string `json:"warning"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !result.Success {
+		t.Fatalf("response = %+v, want successful deletion", result)
+	}
+	if !strings.Contains(result.Warning, "post-delete connection cleanup failed") {
+		t.Fatalf("post-delete warning missing: %q", result.Warning)
 	}
 }
