@@ -414,7 +414,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 
 func db2RollbackTableName(originalName string) string {
 	sum := sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(originalName))))
-	return fmt.Sprintf("DBB_RB_%x", sum[:8])
+	return fmt.Sprintf("DBB_RC_%x", sum[:8])
 }
 
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
