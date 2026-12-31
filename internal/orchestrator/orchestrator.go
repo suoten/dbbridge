@@ -1650,20 +1650,29 @@ func (o *Orchestrator) migrateEnumTypes(ctx context.Context, tables []string) {
 	}
 	enums, err := src.EnumTypes(ctx, tables)
 	if err != nil {
-		o.log("WARN", "", fmt.Sprintf("读取源库枚举类型失败: %v", err))
+		message := fmt.Sprintf("读取源库枚举类型失败: %v", err)
+		o.recordMigrationWarning("", message)
+		o.log("WARN", "", message)
 		return
 	}
 	if len(enums) == 0 {
 		return
 	}
 	o.log("INFO", "", fmt.Sprintf("发现 %d 个枚举类型，开始检查目标库...", len(enums)))
-	for _, e := range enums {
-		if ctx.Err() != nil {
+	for i, e := range enums {
+		if err := ctx.Err(); err != nil {
+			for _, pending := range enums[i:] {
+				message := fmt.Sprintf("枚举类型 %s: 因迁移取消未处理", pending.Name)
+				o.recordMigrationWarning("", message)
+				o.log("WARN", "", message)
+			}
 			return
 		}
 		created, added, err := tgt.EnsureEnumType(ctx, e)
 		if err != nil {
-			o.log("ERROR", "", fmt.Sprintf("枚举类型 %s 处理失败: %v", e.Name, err))
+			message := fmt.Sprintf("枚举类型 %s 处理失败: %v", e.Name, err)
+			o.recordMigrationWarning("", message)
+			o.log("ERROR", "", message)
 			continue
 		}
 		switch {
@@ -1978,15 +1987,12 @@ func (o *Orchestrator) migratePlugins(ctx context.Context, report *types.Migrati
 		o.log("INFO", "", fmt.Sprintf("源数据库 %s 无插件/扩展概念，跳过插件迁移", o.config.Source.Type))
 		return
 	}
-	tgt, ok := o.targetAdapter.(types.PluginAware)
-	if !ok {
-		o.log("WARN", "", fmt.Sprintf("目标数据库 %s 不支持插件创建，跳过插件迁移", o.config.Target.Type))
-		return
-	}
 
 	plugins, err := src.ListPlugins(ctx)
 	if err != nil {
-		o.log("WARN", "", fmt.Sprintf("读取源库插件列表失败: %v", err))
+		msg := fmt.Sprintf("读取源库插件列表失败: %v", err)
+		o.log("WARN", "", msg)
+		report.PluginErrors = append(report.PluginErrors, msg)
 		return
 	}
 	if len(plugins) == 0 {
@@ -1994,9 +2000,26 @@ func (o *Orchestrator) migratePlugins(ctx context.Context, report *types.Migrati
 		return
 	}
 
+	tgt, ok := o.targetAdapter.(types.PluginAware)
+	if !ok {
+		names := make([]string, 0, len(plugins))
+		for _, plugin := range plugins {
+			names = append(names, plugin.Name)
+		}
+		msg := fmt.Sprintf("目标数据库 %s 不支持插件创建，无法迁移源库的 %d 个插件: %s", o.config.Target.Type, len(plugins), strings.Join(names, ", "))
+		o.log("WARN", "", msg)
+		report.PluginErrors = append(report.PluginErrors, msg)
+		return
+	}
+
 	o.log("INFO", "", fmt.Sprintf("发现 %d 个插件，开始在目标库创建...", len(plugins)))
-	for _, plugin := range plugins {
-		if ctx.Err() != nil {
+	for i, plugin := range plugins {
+		if err := ctx.Err(); err != nil {
+			for _, pending := range plugins[i:] {
+				msg := fmt.Sprintf("插件 %s: 因迁移取消未执行", pending.Name)
+				report.PluginErrors = append(report.PluginErrors, msg)
+				o.log("WARN", "", msg)
+			}
 			return
 		}
 
