@@ -6,6 +6,7 @@
 package migrationlog
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,8 +19,9 @@ import (
 // Writer 并发安全的迁移日志文件写入器
 type Writer struct {
 	mu   sync.Mutex
-	file *os.File
-	path string
+	file     *os.File
+	path     string
+	writeErr error
 }
 
 // NewWriter 在用户数据目录 %AppData%/DBBridge/logs/ 下创建本次迁移的日志文件。
@@ -55,7 +57,9 @@ func (w *Writer) Write(entry types.LogEntry) {
 	if w.file == nil {
 		return
 	}
-	fmt.Fprintf(w.file, "%s [%s] %s: %s\n", entry.Time, entry.Level, entry.Table, entry.Message)
+	if _, err := fmt.Fprintf(w.file, "%s [%s] %s: %s\n", entry.Time, entry.Level, entry.Table, entry.Message); err != nil {
+		w.writeErr = errors.Join(w.writeErr, fmt.Errorf("写入迁移日志失败: %w", err))
+	}
 }
 
 // Path 返回日志文件完整路径
@@ -76,7 +80,7 @@ func (w *Writer) Close() error {
 	if w.file == nil {
 		return nil
 	}
-	err := w.file.Close()
+	closeErr := w.file.Close()
 	w.file = nil
-	return err
+	return errors.Join(w.writeErr, closeErr)
 }
