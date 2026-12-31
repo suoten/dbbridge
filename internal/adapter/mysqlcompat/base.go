@@ -429,7 +429,17 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 	if err != nil {
 		return fmt.Errorf("%s: 获取恢复专用连接失败: %w", a.brand(), err)
 	}
-	defer func() { retErr = errors.Join(retErr, conn.Close()) }()
+	restoreCommitted := false
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			combined := errors.Join(retErr, fmt.Errorf("%s: 关闭恢复专用连接失败: %w", a.brand(), closeErr))
+			if restoreCommitted {
+				retErr = &types.RestoreCommittedError{Err: combined}
+			} else {
+				retErr = combined
+			}
+		}
+	}()
 	var lockResult sql.NullInt64
 	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 30)", lockName).Scan(&lockResult); err != nil {
 		return fmt.Errorf("%s: 获取恢复锁失败: %w", a.brand(), err)
@@ -446,7 +456,12 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 			releaseErr = fmt.Errorf("RELEASE_LOCK returned %v", releaseResult)
 		}
 		if releaseErr != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("%s: 释放恢复锁失败: %w", a.brand(), releaseErr))
+			combined := errors.Join(retErr, fmt.Errorf("%s: 释放恢复锁失败: %w", a.brand(), releaseErr))
+			if restoreCommitted {
+				retErr = &types.RestoreCommittedError{Err: combined}
+			} else {
+				retErr = combined
+			}
 		}
 	}()
 	backupExists, err := tableExistsOnConn(ctx, conn, backupName)
@@ -464,6 +479,7 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 		if _, err := conn.ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s", qualifyTable(backupName), qualifyTable(originalName))); err != nil {
 			return fmt.Errorf("%s: 恢复备份失败 (%s→%s): %w", a.brand(), backupName, originalName, err)
 		}
+		restoreCommitted = true
 		return nil
 	}
 	var suffix [8]byte
@@ -487,8 +503,9 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 	if _, err := conn.ExecContext(ctx, statement); err != nil {
 		return fmt.Errorf("%s: 原子切换恢复目标失败；原目标和备份表均应保持原状: %w", a.brand(), err)
 	}
+	restoreCommitted = true
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s", qualifyTable(rollbackName))); err != nil {
-		return fmt.Errorf("%s: 恢复已成功，但旧目标表清理失败；旧目标保留在 %s: %w", a.brand(), rollbackName, err)
+		return &types.RestoreCommittedError{Err: fmt.Errorf("%s: 恢复已成功，但旧目标表清理失败；旧目标保留在 %s: %w", a.brand(), rollbackName, err)}
 	}
 	return nil
 }
