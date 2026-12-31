@@ -572,8 +572,8 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	// 而 @newname 必须是【裸名】——带方括号会把括号当成名字的一部分
 	// （真实库实测：备份表名变成字面 [_bak_xxx]，旧版本一直如此）
 	_, err := a.db.ExecContext(ctx,
-		fmt.Sprintf("EXEC sp_rename '%s', '%s'",
-			bracketQualified(tableName), strings.ReplaceAll(backupName, "'", "''")))
+		"EXEC sp_rename @objname=@p1, @newname=@p2, @objtype='OBJECT'",
+		bracketQualified(tableName), backupName)
 	if err != nil {
 		return "", fmt.Errorf("MSSQL: 备份表失败 (%s→%s): %w", tableName, qualifiedBackup, err)
 	}
@@ -582,7 +582,12 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 
 // RestoreFromBackup 从备份表恢复
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	if backupName == originalName {
+	backupSchema, backupBare := types.SplitQualified(backupName)
+	targetSchema, targetBare := types.SplitQualified(originalName)
+	if !sameMSSQLSchema(backupSchema, targetSchema) {
+		return fmt.Errorf("MSSQL: backup table %s and restore target %s must be in the same schema because sp_rename cannot move objects between schemas", backupName, originalName)
+	}
+	if backupBare == targetBare && sameMSSQLSchema(backupSchema, targetSchema) {
 		return fmt.Errorf("MSSQL: backup table and restore target must be different: %q", originalName)
 	}
 	tx, err := a.db.BeginTx(ctx, nil)
@@ -590,7 +595,6 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return fmt.Errorf("MSSQL: begin restore transaction failed: %w", err)
 	}
 	defer tx.Rollback()
-	backupSchema, backupBare := types.SplitQualified(backupName)
 	backupSchema = strings.TrimSpace(backupSchema)
 	var backupCount int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = COALESCE(NULLIF(@p1, ''), 'dbo') AND TABLE_NAME = @p2`, backupSchema, backupBare).Scan(&backupCount); err != nil {
@@ -599,7 +603,6 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if backupCount == 0 {
 		return fmt.Errorf("MSSQL: backup table %s does not exist; restore target %s was not changed", backupName, originalName)
 	}
-	targetSchema, targetBare := types.SplitQualified(originalName)
 	targetSchema = strings.TrimSpace(targetSchema)
 	var targetCount int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = COALESCE(NULLIF(@p1, ''), 'dbo') AND TABLE_NAME = @p2`, targetSchema, targetBare).Scan(&targetCount); err != nil {
@@ -1274,6 +1277,18 @@ func quoteIdentifiers(cols []string) string {
 // 且程序误报迁移完成。两个表达式排序语义一致后游标才能正确推进。
 // bracketQualified 生成 "[schema].[table]" 字符串字面量（供 DBCC 等字符串参数使用；
 // 未配置 Schema 时默认 dbo，与既往行为一致）
+func sameMSSQLSchema(left, right string) bool {
+	left = strings.TrimSpace(left)
+	right = strings.TrimSpace(right)
+	if left == "" {
+		left = "dbo"
+	}
+	if right == "" {
+		right = "dbo"
+	}
+	return strings.EqualFold(left, right)
+}
+
 func bracketQualified(name string) string {
 	schema, table := types.SplitQualified(name)
 	if schema == "" {
