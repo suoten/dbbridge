@@ -272,3 +272,22 @@ func TestClassifyOraclePromotionOutcome(t *testing.T) {
 	}
 }
 
+func TestClassifyOraclePreserveOutcome(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		target, rollback bool
+		want string
+	}{
+		{name: "original target unchanged", target: true, want: "preserved"},
+		{name: "rename committed", rollback: true, want: "moved"},
+		{name: "both names exist", target: true, rollback: true, want: "unknown"},
+		{name: "neither name exists", want: "unknown"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classifyOraclePreserveOutcome(tt.target, tt.rollback); got != tt.want {
+				t.Fatalf("classifyOraclePreserveOutcome() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
