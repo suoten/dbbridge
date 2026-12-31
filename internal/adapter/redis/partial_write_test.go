@@ -3,7 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
-	"testing"
+	"testing"\n\n\ttypes "dbbridge/pkg"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -44,5 +44,41 @@ func TestRedisPipelinePartialWriteErrorReturnsNilOnSuccess(t *testing.T) {
 	}
 	if got := redisPipelinePartialWriteError(commands, []int{1, 2}, nil, 0, 2); got != nil {
 		t.Fatalf("expected nil, got %v", got)
+	}
+}
+
+func TestRedisStoppedWriteErrorPreservesCommittedRows(t *testing.T) {
+	cause := errors.New("invalid row after first pipeline")
+	got := redisStoppedWriteError(cause, 10, 25)
+	var partial *types.PartialWriteError
+	if !errors.As(got, &partial) {
+		t.Fatalf("expected PartialWriteError, got %T: %v", got, got)
+	}
+	if partial.CommittedRows != 10 || partial.UncertainRows != 0 ||
+		partial.NotAttemptedRows != 15 || partial.TotalRows != 25 {
+		t.Fatalf("unexpected partial counts: %+v", partial)
+	}
+	if !errors.Is(got, cause) {
+		t.Fatal("partial error should preserve the original cause")
+	}
+}
+
+func TestRedisStoppedWriteErrorLeavesZeroCommitErrorUnchanged(t *testing.T) {
+	cause := errors.New("invalid first row")
+	if got := redisStoppedWriteError(cause, 0, 25); got != cause {
+		t.Fatalf("error with no committed rows should remain unchanged, got %v", got)
+	}
+}
+
+func TestRedisStoppedWriteErrorDoesNotDoubleWrapPartialWrite(t *testing.T) {
+	partial := &types.PartialWriteError{
+		CommittedRows:    3,
+		UncertainRows:    1,
+		NotAttemptedRows: 6,
+		TotalRows:        10,
+		Err:              errors.New("pipeline failed"),
+	}
+	if got := redisStoppedWriteError(partial, 3, 10); got != partial {
+		t.Fatalf("existing partial error should be preserved, got %v", got)
 	}
 }
