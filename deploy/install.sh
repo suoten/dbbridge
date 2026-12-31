@@ -59,6 +59,12 @@ if ! flock -n 9; then
   exit 1
 fi
 
+# Require an HTTP client before changing the existing installation.
+if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+  echo -e "${RED}缺少 curl 或 wget，无法执行 HTTP 健康检查。请先安装其中一个工具。 ${NC}" >&2
+  exit 1
+fi
+
 # ── 宝塔面板环境检测 ──────────────────────────────────────────
 BAOTA_PANEL_PATH="/www/server/panel"
 IS_BAOTA=false
@@ -333,10 +339,26 @@ fi
 systemctl enable dbbridge
 systemctl restart dbbridge
 
-# 等待启动
-sleep 3
+# Wait for the local API to become healthy. A running systemd process alone
+# does not prove that the HTTP server finished initializing successfully.
+HEALTH_URL="http://127.0.0.1:${LISTEN_PORT}/api/health"
+HEALTH_CHECK_OK=false
+for attempt in $(seq 1 30); do
+  if systemctl is-active --quiet dbbridge; then
+    if command -v curl >/dev/null 2>&1; then
+      HEALTH_BODY="$(curl --fail --silent --show-error --max-time 2 "$HEALTH_URL" 2>/dev/null || true)"
+    else
+      HEALTH_BODY="$(wget -qO- --timeout=2 "$HEALTH_URL" 2>/dev/null || true)"
+    fi
+    if [[ "$HEALTH_BODY" =~ "status"[[:space:]]*:[[:space:]]*"ok" ]]; then
+      HEALTH_CHECK_OK=true
+      break
+    fi
+  fi
+  sleep 1
+done
 
-if systemctl is-active --quiet dbbridge; then
+if [ "$HEALTH_CHECK_OK" = true ]; then
   SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
   if [ -z "$SERVER_IP" ]; then
     SERVER_IP="服务器IP"
@@ -390,7 +412,7 @@ if systemctl is-active --quiet dbbridge; then
   echo -e "  DBBRIDGE_PORT=8990 bash install.sh  # 指定端口重装"
   echo ""
 else
-  echo -e "${RED}安装完成但服务启动失败，请检查:${NC}"
+  echo -e "${RED}服务未通过 HTTP 健康检查，安装将回滚。请检查:${NC}"
   echo -e "  ${YELLOW}journalctl -u dbbridge -n 50${NC}"
   echo ""
   echo -e "${CYAN}─── 自动诊断 ───${NC}"
