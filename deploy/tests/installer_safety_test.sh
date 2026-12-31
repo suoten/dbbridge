@@ -13,6 +13,14 @@ rm "${install_dir}/dbbridge"
 ln -s "${tmp}/outside" "${install_dir}/dbbridge"
 if dbbridge_validate_managed_paths "$install_dir" "$data_dir" "$log_dir" "$unit_file"; then echo "binary symlink accepted" >&2; exit 1; fi
 rm "${install_dir}/dbbridge"
+mkdir "${install_dir}/dbbridge"
+if dbbridge_validate_managed_paths "$install_dir" "$data_dir" "$log_dir" "$unit_file"; then echo "binary directory accepted" >&2; exit 1; fi
+rmdir "${install_dir}/dbbridge"
+rmdir "$log_dir"
+touch "$log_dir"
+if dbbridge_validate_managed_paths "$install_dir" "$data_dir" "$log_dir" "$unit_file"; then echo "log path file accepted" >&2; exit 1; fi
+rm "$log_dir"
+mkdir "$log_dir"
 ln -s "${tmp}/outside" "$data_dir"
 if dbbridge_validate_managed_paths "$install_dir" "$data_dir" "$log_dir" "$unit_file"; then echo "data symlink accepted" >&2; exit 1; fi
 rm "$data_dir"

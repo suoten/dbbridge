@@ -5,6 +5,10 @@ dbbridge_validate_managed_paths() {
   for managed_path in "$install_dir" "$data_dir" "$log_dir" "$unit_file"; do
     if [ -L "$managed_path" ]; then echo "拒绝操作：受管理路径是符号链接: $managed_path" >&2; return 1; fi
   done
+  for managed_path in "$install_dir" "$data_dir" "$log_dir"; do
+    if [ -e "$managed_path" ] && [ ! -d "$managed_path" ]; then echo "拒绝操作：受管理目录不是目录: $managed_path" >&2; return 1; fi
+  done
+  if [ -e "$unit_file" ] && [ ! -f "$unit_file" ]; then echo "拒绝操作：systemd unit 不是普通文件: $unit_file" >&2; return 1; fi
   if [ -L "${install_dir}/dbbridge" ]; then echo "拒绝操作：程序文件不能是符号链接" >&2; return 1; fi
   if [ -e "${install_dir}/dbbridge" ] && [ ! -f "${install_dir}/dbbridge" ]; then echo "拒绝操作：程序路径不是普通文件" >&2; return 1; fi
 }
