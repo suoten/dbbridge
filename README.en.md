@@ -225,7 +225,9 @@ POST /api/connstr                Connection string generation {ConnectionConfig}
 # Download the matching linux-amd64 or linux-arm64 ZIP from:
 # https://github.com/suoten/dbbridge/releases
 # Extract the downloaded file, then:
-cd dbbridge-<version>-linux-amd64
+mkdir -p dbbridge-install
+unzip -q dbbridge-<version>-linux-amd64.zip -d dbbridge-install
+cd dbbridge-install
 sudo bash install.sh
 ```
 
@@ -608,8 +610,9 @@ Make sure you downloaded the complete release package (zip) and that `install.sh
 ```bash
 # Correct flow
 wget <download-url>/dbbridge-x.y.z-linux-amd64.zip
-unzip dbbridge-x.y.z-linux-amd64.zip
-cd dbbridge-x.y.z-linux-amd64
+mkdir -p dbbridge-install
+unzip -q dbbridge-x.y.z-linux-amd64.zip -d dbbridge-install
+cd dbbridge-install
 sudo bash install.sh
 ```
 

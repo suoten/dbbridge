@@ -229,8 +229,9 @@ POST /api/connstr                连接串生成 {ConnectionConfig}
 # https://github.com/suoten/dbbridge/releases
 
 # 2. 解压（将文件名替换为实际下载的版本）
-unzip dbbridge-<版本号>-linux-amd64.zip
-cd dbbridge-<版本号>-linux-amd64
+mkdir -p dbbridge-install
+unzip -q dbbridge-<版本号>-linux-amd64.zip -d dbbridge-install
+cd dbbridge-install
 
 # 3. 运行安装脚本
 sudo bash install.sh
