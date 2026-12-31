@@ -177,10 +177,15 @@ async function deleteOne(backup: BackupItem) {
     }
     const result = await api.DeleteBackup(req)
     if (result.success) {
-      message.value = {
-        type: 'success',
-        text: `已删除备份表: ${backup.backupName}`,
-      }
+      message.value = result.warning
+        ? {
+            type: 'info',
+            text: `已删除备份表: ${backup.backupName}。但后续清理出现警告: ${result.warning}`,
+          }
+        : {
+            type: 'success',
+            text: `已删除备份表: ${backup.backupName}`,
+          }
       await loadBackups(true)
     } else {
       message.value = { type: 'error', text: result.error || '删除失败' }
