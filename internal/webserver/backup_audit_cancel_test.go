@@ -17,6 +17,7 @@ func TestHandleBatchRestorePersistsCancelledItemsInAudit(t *testing.T) {
 	configDir := t.TempDir()
 	t.Setenv("HOME", configDir)
 	t.Setenv("XDG_CONFIG_HOME", configDir)
+	t.Setenv("APPDATA", configDir)
 	store, err := history.NewStore()
 	if err != nil {
 		t.Fatalf("create history store: %v", err)
