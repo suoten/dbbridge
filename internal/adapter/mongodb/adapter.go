@@ -231,11 +231,10 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return fmt.Errorf("MongoDB: 恢复目标集合 %q 已存在，拒绝覆盖；请先显式处理目标集合", originalName)
 	}
 	if err := a.copyCollection(ctx, backupName, originalName); err != nil {
-		// 恢复失败时删除不完整目标，始终保留可重试的备份。
-		if dropErr := dropMongoCollectionForCleanup(a.db.Collection(originalName)); dropErr != nil {
-			return fmt.Errorf("MongoDB: 恢复失败: %w（清理部分目标也失败: %v）；备份仍保留", err, dropErr)
-		}
-		return fmt.Errorf("MongoDB: 恢复失败: %w；备份仍保留", err)
+		// 目标集合可能在前置检查后由其他客户端创建。copyCollection
+		// 失败并不能证明目标集合由本次恢复独占创建，因此禁止盲目 Drop。
+		// 保留现场供调用方检查，同时保留备份以便安全重试。
+		return fmt.Errorf("MongoDB: 恢复失败: %w；目标集合 %q 可能包含部分恢复数据，请检查后再处理；备份集合 %q 仍保留", err, originalName, backupName)
 	}
 	// 恢复成功也保留备份，清理由调用方通过 DropBackup 显式完成。
 	return nil
