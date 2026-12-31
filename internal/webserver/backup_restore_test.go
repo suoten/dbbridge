@@ -65,3 +65,36 @@ func TestHandleRestoreBackupReportsCommittedCleanupAsSuccess(t *testing.T) {
 		t.Fatal("expected post-commit cleanup warning")
 	}
 }
+
+func TestHandleBatchRestoreExposesCommittedCleanupWarning(t *testing.T) {
+	const dbType types.DatabaseType = "web-batch-restore-committed-warning-test"
+	adapter := &committedRestoreWarningAdapter{}
+	types.RegisterAdapter(dbType, func() types.DatabaseAdapter { return adapter })
+
+	body, err := json.Marshal(map[string]any{
+		"config":      map[string]any{"type": dbType},
+		"backupNames": []string{"_bak_users_20261229_101112"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/backups/restore", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	server := &Server{backup: service.NewBackupService()}
+
+	server.handleRestoreBackup(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var result service.RestoreResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if result.SuccessCount != 1 || result.FailedCount != 0 {
+		t.Fatalf("restore result = %+v, want one successful restore and no failures", result)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "post-commit connection cleanup failed") {
+		t.Fatalf("post-commit warning missing from API response: %v", result.Warnings)
+	}
+}
