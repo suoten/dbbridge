@@ -408,7 +408,11 @@ func TestGetBackupTablesReportsConnectionCloseFailure(t *testing.T) {
 	if len(backups) != 1 || backups[0].BackupName != "_bak_users_20261229_101112" {
 		t.Fatalf("backups = %v, want the users backup", backups)
 	}
-	if err == nil || !strings.Contains(err.Error(), "database connection close failed") {
+	var listWarning *types.BackupListWarning
+	if !errors.As(err, &listWarning) {
+		t.Fatalf("expected backup list cleanup warning, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "database connection close failed") {
 		t.Fatalf("connection close failure missing from error: %v", err)
 	}
 }
