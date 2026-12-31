@@ -11,12 +11,16 @@ import (
 
 type finalizeWarningAdapter struct {
 	types.DatabaseAdapter
-	execErr     error
+	indexErr    error
+	analyzeErr  error
 	sequenceErr error
 }
 
-func (a *finalizeWarningAdapter) ExecContext(context.Context, string) error {
-	return a.execErr
+func (a *finalizeWarningAdapter) ExecContext(_ context.Context, statement string) error {
+	if strings.HasPrefix(statement, "CREATE INDEX") {
+		return a.indexErr
+	}
+	return a.analyzeErr
 }
 
 func (a *finalizeWarningAdapter) FixAutoIncrementSequences(context.Context, string, []types.ColumnMeta) error {
@@ -27,7 +31,7 @@ func TestFinalizeTableDataReportsNonFatalWarnings(t *testing.T) {
 	indexErr := errors.New("index permission denied")
 	sequenceErr := errors.New("sequence is read-only")
 	analyzeErr := errors.New("ANALYZE not supported")
-	adapter := &finalizeWarningAdapter{execErr: analyzeErr, sequenceErr: sequenceErr}
+	adapter := &finalizeWarningAdapter{indexErr: indexErr, analyzeErr: analyzeErr, sequenceErr: sequenceErr}
 	report := &types.MigrationReport{}
 	o := &Orchestrator{targetAdapter: adapter, activeReport: report}
 
