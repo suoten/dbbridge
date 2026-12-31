@@ -128,7 +128,7 @@ func TestRestoreAllTablesKeepsCurrentFailureSeparateFromLaterCancellation(t *tes
 
 func TestRestoreAllTablesReportsAdapterCloseFailureAsWarning(t *testing.T) {
 	const testType types.DatabaseType = "backup-restore-close-warning-test"
-	adapter := &restoreThenCancelBackupAdapter{restoreErr: errors.New("unused"), closeErr: errors.New("close failed")}
+	adapter := &restoreThenCancelBackupAdapter{cancel: func() {}, restoreErr: errors.New("unused"), closeErr: errors.New("close failed")}
 	types.RegisterAdapter(testType, func() types.DatabaseAdapter { return adapter })
 
 	result := NewBackupService().RestoreAllTables(
