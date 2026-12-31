@@ -410,6 +410,7 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	defer runCancel()
 
 	// 1. 连接源和目标
+	var closeSource func() error
 	if o.config.SQLFilePath == "" {
 		// 直连模式
 		o.log("INFO", "", "连接源数据库...")
@@ -419,7 +420,7 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		}
 		var sourceCloseOnce sync.Once
 		var sourceCloseErr error
-		closeSource := func() error {
+		closeSource = func() error {
 			sourceCloseOnce.Do(func() { sourceCloseErr = o.sourceAdapter.Close() })
 			return sourceCloseErr
 		}
@@ -495,7 +496,7 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		case <-time.After(5 * time.Second):
 		}
 		o.log("WARN", "", "取消等待超时，强制断开数据库连接以中止迁移")
-		if o.sourceAdapter != nil {
+		if closeSource != nil {
 			if err := closeSource(); err != nil {
 				o.log("WARN", "", "强制关闭源数据库连接失败: "+err.Error())
 			}
