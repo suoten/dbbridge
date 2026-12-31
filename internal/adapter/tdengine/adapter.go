@@ -559,8 +559,16 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		if !targetExists {
 			return fmt.Errorf("%w; target %q did not previously exist; staged recovery data remains in %q", cause, originalName, stagingName)
 		}
-		if err := dropTable(originalName); err != nil {
-			return fmt.Errorf("%w; restoring previous target %q failed while removing partial replacement: %v; rollback snapshot retained in %q", cause, originalName, err, rollbackName)
+		// Never DROP the target as compensation: after a failed or ambiguous
+		// CREATE, another client may already have created/replaced that name.
+		// If the target exists, preserve it and both recovery copies for manual
+		// reconciliation rather than risk deleting another client's data.
+		targetNow, inspectErr := a.TableExists(context.Background(), originalName)
+		if inspectErr != nil {
+			return fmt.Errorf("%w; could not inspect target %q during compensation: %v; rollback snapshot retained in %q and staged backup retained in %q", cause, originalName, inspectErr, rollbackName, stagingName)
+		}
+		if targetNow {
+			return fmt.Errorf("%w; target %q still exists after the failed replacement and was left untouched; rollback snapshot retained in %q and staged backup retained in %q", cause, originalName, rollbackName, stagingName)
 		}
 		rollbackCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
