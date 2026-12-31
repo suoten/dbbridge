@@ -496,6 +496,15 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if err != nil {
 		return cleanupStaging(fmt.Errorf("TDengine: recount backup %q after staging failed; target %q was not changed: %w", backupName, originalName, err))
 	}
+	// Verify the live backup schema again after CTAS. A row-count match alone
+	// cannot detect a concurrent schema change while the staging copy runs.
+	backupSchemaAfter, err := a.GetTableSchema(ctx, backupName)
+	if err != nil {
+		return cleanupStaging(fmt.Errorf("TDengine: re-inspect backup schema %q after staging failed; target %q was not changed: %w", backupName, originalName, err))
+	}
+	if err := validateTDengineRestoreSchema(backupSchema, backupSchemaAfter); err != nil {
+		return cleanupStaging(fmt.Errorf("TDengine: backup %q schema changed during restore staging: %w", backupName, err))
+	}
 	stagedRows, err := a.GetRowCount(ctx, stagingName)
 	if err != nil {
 		return cleanupStaging(fmt.Errorf("TDengine: count staged restore %q failed; target %q was not changed: %w", stagingName, originalName, err))
