@@ -217,3 +217,44 @@ func TestParallelMigrationErrorLeavesNilUnchanged(t *testing.T) {
 		t.Fatalf("parallelMigrationError(nil) = %v, want nil", got)
 	}
 }
+
+
+type cancelledFKAdapter struct {
+	types.DatabaseAdapter
+	generated int
+}
+
+func (a *cancelledFKAdapter) GenerateAddForeignKeyDDL(string, types.ForeignKeyMeta) (string, error) {
+	a.generated++
+	return "ALTER TABLE test ADD CONSTRAINT test_fk FOREIGN KEY (id) REFERENCES parent(id)", nil
+}
+
+func TestApplyFKsReportsConstraintsSkippedAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	adapter := &cancelledFKAdapter{}
+	o := NewOrchestrator(types.MigrationConfig{}, nil, nil)
+	o.targetAdapter = adapter
+	o.pendingFKs = []pendingFK{
+		{table: "orders", fk: types.ForeignKeyMeta{Name: "orders_customer_fk"}},
+		{table: "items", fk: types.ForeignKeyMeta{Name: "items_order_fk"}},
+	}
+	report := &types.MigrationReport{}
+
+	o.applyFKs(ctx, report)
+
+	if adapter.generated != 0 {
+		t.Fatalf("generated DDL %d times, want 0 after cancellation", adapter.generated)
+	}
+	if len(report.FKErrors) != 2 {
+		t.Fatalf("FKErrors = %v, want both skipped constraints reported", report.FKErrors)
+	}
+	for i, want := range []string{"orders.orders_customer_fk", "items.items_order_fk"} {
+		if !strings.Contains(report.FKErrors[i], want) || !strings.Contains(report.FKErrors[i], "因迁移取消未执行") {
+			t.Errorf("FKErrors[%d] = %q, want skipped constraint %q", i, report.FKErrors[i], want)
+		}
+	}
+	if len(o.pendingFKs) != 0 {
+		t.Fatalf("pendingFKs = %d, want drained after report", len(o.pendingFKs))
+	}
+}

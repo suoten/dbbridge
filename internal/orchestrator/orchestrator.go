@@ -262,8 +262,16 @@ func (o *Orchestrator) applyFKs(ctx context.Context, report *types.MigrationRepo
 	if !ok {
 		return
 	}
-	for _, p := range fks {
-		if ctx.Err() != nil {
+	for i, p := range fks {
+		if err := ctx.Err(); err != nil {
+			// Do not silently omit constraints that remain unapplied when the
+			// user cancels post-processing. Keep each affected table/constraint
+			// visible in the migration report for manual follow-up.
+			for _, pending := range fks[i:] {
+				msg := fmt.Sprintf("外键 %s.%s: 因迁移取消未执行", pending.table, pending.fk.Name)
+				report.FKErrors = append(report.FKErrors, msg)
+				o.log("WARN", pending.table, msg)
+			}
 			return
 		}
 		ddl, err := gen.GenerateAddForeignKeyDDL(p.table, p.fk)
