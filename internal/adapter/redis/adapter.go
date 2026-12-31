@@ -1116,7 +1116,6 @@ func redisPipelinePartialWriteError(commands []redis.Cmder, commandRows []int, e
 	}
 }
 
-
 func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []string, rows []types.Row) error {
 	if len(rows) == 0 {
 		return nil
