@@ -46,6 +46,7 @@ if [ "$EUID" -ne 0 ]; then
   echo -e "${RED}请使用 root 用户运行此脚本${NC}"
   echo -e "  sudo bash install.sh"
   exit 1
+fi
 
 # Serialize installs so two upgrades cannot overwrite each other.
 if ! command -v flock >/dev/null 2>&1; then
