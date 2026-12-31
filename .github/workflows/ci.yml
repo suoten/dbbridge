@@ -158,7 +158,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for script in deploy/install.sh deploy/uninstall.sh deploy/baota-proxy.sh deploy/safety.sh deploy/tests/installer_safety_test.sh; do
+          for script in install.sh deploy/install.sh deploy/uninstall.sh deploy/baota-proxy.sh deploy/safety.sh deploy/tests/installer_safety_test.sh; do
             bash -n "$script"
           done
           bash deploy/tests/installer_safety_test.sh

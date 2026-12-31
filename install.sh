@@ -364,6 +364,16 @@ main() {
     print_banner
     check_root
 
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    source "${script_dir}/deploy/safety.sh"
+    if ! dbbridge_acquire_operation_lock /run/lock/dbbridge-install.lock; then
+        exit 1
+    fi
+    if ! dbbridge_validate_managed_paths "$APP_DIR" "$DATA_DIR" "$LOG_DIR" "/etc/systemd/system/dbbridge.service"; then
+        exit 1
+    fi
+
     step 1 "检查安装来源"
     if [[ -n "$DOWNLOAD_URL" ]]; then
         download_binary
@@ -399,6 +409,14 @@ main() {
 case "${1:-}" in
     --uninstall|-u)
         check_root
+        script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+        source "${script_dir}/deploy/safety.sh"
+        if ! dbbridge_acquire_operation_lock /run/lock/dbbridge-install.lock; then
+            exit 1
+        fi
+        if ! dbbridge_validate_managed_paths "$APP_DIR" "$DATA_DIR" "$LOG_DIR" "/etc/systemd/system/dbbridge.service"; then
+            exit 1
+        fi
         echo -e "${YELLOW}卸载 DBBridge...${NC}"
         systemctl stop dbbridge 2>/dev/null || true
         systemctl disable dbbridge 2>/dev/null || true
