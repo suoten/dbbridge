@@ -12,7 +12,6 @@ package access
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -231,24 +230,11 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return nil
 	}
 
-	restoreErr := fmt.Errorf("access: 恢复备份失败 (%s→%s): %w", backupName, originalName, err)
-	// SELECT INTO 失败可能留下部分目标。使用独立的短超时上下文清理，
-	// 避免原请求已取消时残缺表永久留存；由于前面确认目标不存在，
-	// 此名称在本次调用中只可能由上述 SELECT INTO 创建。
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	partialExists, checkErr := a.TableExists(cleanupCtx, originalName)
-	if checkErr != nil {
-		return errors.Join(restoreErr, fmt.Errorf("access: 检查并清理部分恢复目标失败；备份 %q 仍保留: %w", backupName, checkErr))
-	}
-	if !partialExists {
-		return restoreErr
-	}
-	if _, cleanupErr := a.db.ExecContext(cleanupCtx,
-		fmt.Sprintf("DROP TABLE [%s]", escapeIdent(originalName))); cleanupErr != nil {
-		return errors.Join(restoreErr, fmt.Errorf("access: 清理部分恢复目标 %q 失败；备份 %q 仍保留: %w", originalName, backupName, cleanupErr))
-	}
-	return restoreErr
+	// SELECT INTO 失败时，Access/ODBC 可能已经创建了部分目标表。
+	// 不在这里自动 DROP：目标存在性检查与复制并非原子操作，
+	// 另一个客户端可能在检查后创建同名表；盲目清理会误删第三方数据。
+	// 保留备份并明确提示调用方检查目标表后再决定如何清理。
+	return fmt.Errorf("access: 恢复备份失败 (%s→%s): %w; 目标表可能包含部分恢复数据，请检查后再处理；备份表仍保留", backupName, originalName, err)
 }
 
 // validateAccessRestoreNames prevents destructive self-restores and empty identifiers.
