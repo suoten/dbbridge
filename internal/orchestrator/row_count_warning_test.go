@@ -135,3 +135,19 @@ func TestShouldStopOffsetPagination(t *testing.T) {
 		})
 	}
 }
+
+
+func TestWarnSourceSnapshotNotPinnedRecordsStructuredWarning(t *testing.T) {
+	report := &types.MigrationReport{}
+	o := &Orchestrator{activeReport: report}
+	o.warnSourceSnapshotNotPinned("orders")
+	if len(report.Warnings) != 1 {
+		t.Fatalf("Warnings = %#v, want exactly one warning", report.Warnings)
+	}
+	warning := report.Warnings[0]
+	for _, want := range []string{"orders:", "跨批次一致性快照", "INSERT/UPDATE/DELETE/DDL", "CDC"} {
+		if !strings.Contains(warning, want) {
+			t.Fatalf("warning %q does not contain %q", warning, want)
+		}
+	}
+}

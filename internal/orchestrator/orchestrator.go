@@ -954,6 +954,15 @@ func (o *Orchestrator) databaseVersion(ctx context.Context, adapter types.Databa
 	return version
 }
 
+// warnSourceSnapshotNotPinned 明确提示当前全量迁移没有跨批次源端快照。
+// 各批次通过连接池独立执行查询，行数统计、分页读取和分段边界可能来自不同时间点；
+// 即使使用主键 Keyset，也不能保证并发 UPDATE/DELETE/INSERT 下得到单一时刻的数据视图。
+func (o *Orchestrator) warnSourceSnapshotNotPinned(tableName string) {
+	message := "源端读取未固定跨批次一致性快照；行数统计、分页查询和并行分段边界可能来自不同时间点。迁移期间若源表持续 INSERT/UPDATE/DELETE/DDL，结果可能不代表同一时刻的数据状态。建议迁移期间暂停源端写入，或使用数据库原生快照/CDC 方案，并在迁移后执行数据校验"
+	o.recordMigrationWarning(tableName, message)
+	o.log("WARN", tableName, message)
+}
+
 // sourceRowCount 获取源表行数用于进度估算。统计失败不阻断数据迁移，
 // 但必须在报告中明确提示进度总量未知，避免用户把 0 行误认为真实统计结果。
 func (o *Orchestrator) sourceRowCount(ctx context.Context, tableName string) int64 {
@@ -1126,6 +1135,10 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 
 	// 迁移数据
 	if !o.config.StructureOnly {
+		// 当前适配器读取接口按批次独立查询，尚未建立跨批次源端快照。
+		// 必须把并发写入导致的视图不一致风险放进结构化报告，而不只依赖日志。
+		o.warnSourceSnapshotNotPinned(tableName)
+
 		// 如果是仅迁移数据且没有获取结构，则需要获取目标表结构
 		if o.config.DataOnly && len(schema.Columns) == 0 {
 			schema, err = o.targetAdapter.GetTableSchema(ctx, targetName)
