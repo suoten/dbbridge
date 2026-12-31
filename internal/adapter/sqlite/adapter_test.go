@@ -377,3 +377,31 @@ func TestWriteDataRejectsInvalidColumnLists(t *testing.T) {
 		t.Fatalf("无效写入后行数 = %d, want 0", count)
 	}
 }
+
+func TestWriteDataRollsBackEarlierBatchesWhenLaterBatchFails(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+	if err := a.ExecContext(ctx, `CREATE TABLE atomic_batch_write (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		t.Fatalf("创建测试表失败: %v", err)
+	}
+	if err := a.ExecContext(ctx, `CREATE TRIGGER reject_late_batch BEFORE INSERT ON atomic_batch_write
+		WHEN NEW.id = 501 BEGIN SELECT RAISE(ABORT, 'injected second-batch failure'); END`); err != nil {
+		t.Fatalf("创建故障注入触发器失败: %v", err)
+	}
+
+	rows := make([]types.Row, 501)
+	for i := range rows {
+		rows[i] = types.Row{"id": int64(i + 1), "value": "value"}
+	}
+	err := a.WriteData(ctx, "atomic_batch_write", []string{"id", "value"}, rows)
+	if err == nil {
+		t.Fatal("第二批写入失败时 WriteData() 应返回错误")
+	}
+	count, countErr := a.GetRowCount(ctx, "atomic_batch_write")
+	if countErr != nil {
+		t.Fatalf("读取回滚后的行数失败: %v", countErr)
+	}
+	if count != 0 {
+		t.Fatalf("第二批失败后仍残留 %d 行，事务应回滚首批写入", count)
+	}
+}
