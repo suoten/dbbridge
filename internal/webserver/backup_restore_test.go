@@ -171,7 +171,7 @@ func TestHandleBackupsReturnsListWithCleanupWarning(t *testing.T) {
 	}
 	var result struct {
 		Backups []service.BackupTableItem `json:"backups"`
-		Warning string                   `json:"warning"`
+		Warning string                    `json:"warning"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
 		t.Fatalf("decode response: %v", err)
