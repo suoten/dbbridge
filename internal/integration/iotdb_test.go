@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -717,6 +718,81 @@ func TestIoTDBTableModelTargetDataOnly(t *testing.T) {
 	}
 	if !foundA {
 		t.Fatalf("DataOnly 写入的行不符合预期: %+v", rows)
+	}
+}
+
+// TestIoTDBTableModelTargetBackupNamesUnique 验证快速重复备份不会得到相同名称，且备份管理服务接受新格式。
+func TestIoTDBTableModelTargetBackupNamesUnique(t *testing.T) {
+	ctx := context.Background()
+	prepareIoTDBTestDatabase(t, iotdbTargetITDatabase)
+	targetConfig := iotdbITConfig()
+	targetConfig.Database = iotdbTargetITDatabase
+	target := connectIoTDBAdapter(t, targetConfig)
+	const tableName = "backup_unique"
+	createTable := func() {
+		t.Helper()
+		if err := target.ExecContext(ctx, `CREATE TABLE "backup_unique" ("ts" TIMESTAMP TIME, "site" STRING TAG, "v" INT32 FIELD)`); err != nil {
+			t.Fatalf("创建待备份表失败: %v", err)
+		}
+		if err := target.ExecContext(ctx, `INSERT INTO "backup_unique" ("ts","site","v") VALUES ('2024-11-01T00:00:00.000Z','a',1)`); err != nil {
+			t.Fatalf("写入待备份数据失败: %v", err)
+		}
+	}
+
+	createTable()
+	first, err := target.BackupTable(ctx, tableName)
+	if err != nil {
+		t.Fatalf("第一次备份失败: %v", err)
+	}
+	createTable()
+	second, err := target.BackupTable(ctx, tableName)
+	if err != nil {
+		t.Fatalf("第二次备份失败: %v", err)
+	}
+	if first == second {
+		t.Fatalf("快速重复备份生成了相同名称: %s", first)
+	}
+	pattern := regexp.MustCompile(`^_bak_backup_unique_\d{8}_\d{6}_\d{9}$`)
+	for _, name := range []string{first, second} {
+		if !pattern.MatchString(name) {
+			t.Fatalf("备份表名格式异常: %s", name)
+		}
+	}
+
+	backupService := service.NewBackupService()
+	for _, name := range []string{first, second} {
+		if err := backupService.DeleteBackup(ctx, targetConfig, name); err != nil {
+			t.Fatalf("备份管理服务未接受新备份名 %s: %v", name, err)
+		}
+		if exists, err := target.TableExists(ctx, name); err != nil || exists {
+			t.Fatalf("备份表 %s 删除后仍存在: %v", name, err)
+		}
+	}
+}
+
+// TestIoTDBTableModelTargetBackupSpecialTableName 验证含空格和双引号的真实表名可正确生成、引用和清理备份表。
+func TestIoTDBTableModelTargetBackupSpecialTableName(t *testing.T) {
+	ctx := context.Background()
+	prepareIoTDBTestDatabase(t, iotdbTargetITDatabase)
+	targetConfig := iotdbITConfig()
+	targetConfig.Database = iotdbTargetITDatabase
+	target := connectIoTDBAdapter(t, targetConfig)
+	const tableName = `backup "quoted" name`
+	if err := target.ExecContext(ctx, `CREATE TABLE "backup ""quoted"" name" ("ts" TIMESTAMP TIME, "site" STRING TAG, "v" INT32 FIELD)`); err != nil {
+		t.Fatalf("创建特殊表名失败: %v", err)
+	}
+	backupName, err := target.BackupTable(ctx, tableName)
+	if err != nil {
+		t.Fatalf("特殊表名备份失败: %v", err)
+	}
+	if !strings.HasPrefix(backupName, `_bak_backup "quoted" name_`) {
+		t.Fatalf("特殊表名生成的备份名异常: %s", backupName)
+	}
+	if exists, err := target.TableExists(ctx, backupName); err != nil || !exists {
+		t.Fatalf("特殊表名备份表不存在: %v", err)
+	}
+	if err := target.DropBackup(ctx, backupName); err != nil {
+		t.Fatalf("清理特殊表名备份失败: %v", err)
 	}
 }
 

@@ -28,6 +28,7 @@ type fakeProvider struct {
 	execs      []string
 	inserts    []*client.Tablet
 	execErr    error
+	execHook   func(sql string) error
 	insertErr  error
 	closeCount int
 }
@@ -86,6 +87,9 @@ func (s *fakeSession) Exec(sql string) error {
 	s.provider.mu.Lock()
 	defer s.provider.mu.Unlock()
 	s.provider.execs = append(s.provider.execs, sql)
+	if s.provider.execHook != nil {
+		return s.provider.execHook(sql)
+	}
 	return s.provider.execErr
 }
 

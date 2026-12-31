@@ -27,7 +27,8 @@ type DatabaseAdapter interface {
 	GenerateDropTableDDL(tableName string) (string, error)
 
 	// 备份与恢复
-	// BackupTable 将 tableName 重命名为备份名，返回备份表名
+	// BackupTable 将 tableName 重命名为备份名，返回备份表名。
+	// 若备份表已创建但后续步骤失败，允许返回非空 backupName 与 error；调用方应保留并记录该恢复点。
 	BackupTable(ctx context.Context, tableName string) (backupName string, err error)
 	// RestoreFromBackup 将备份表恢复为原表名（会删除当前同名表）
 	RestoreFromBackup(ctx context.Context, backupName, originalName string) error

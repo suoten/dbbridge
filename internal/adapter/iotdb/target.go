@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
@@ -23,6 +26,13 @@ var iotdbColumnTypes = map[string]bool{
 	"TEXT": true, "STRING": true, "BLOB": true, "TIMESTAMP": true, "DATE": true,
 	"OBJECT": true,
 }
+
+const (
+	backupTablePrefix = "_bak_"
+	// maxBackupTableNameBytes 是生成名的防御性上限（IoTDB 2.0 文档未声明固定表名长度）。
+	// 超限直接报错而不截断原表名，避免破坏从备份名反解析原表名的能力。
+	maxBackupTableNameBytes = 64 * 1024
+)
 
 // GenerateCreateTableDDL 将源表结构映射为 IoTDB 表模型建表语句。
 //
@@ -267,13 +277,17 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	if err != nil {
 		return "", fmt.Errorf("IoTDB: 备份表 %s 失败: %w", tableName, err)
 	}
-	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405"))
+	backupName, err := newBackupTableName(tableName)
+	if err != nil {
+		return "", fmt.Errorf("IoTDB: 备份表 %s 失败: %w", tableName, err)
+	}
 	createDDL, err := buildCreateTableDDL(backupName, normalized)
 	if err != nil {
 		return "", fmt.Errorf("IoTDB: 备份表 %s 失败: %w", tableName, err)
 	}
 	copySQL := copyTableSQL(tableName, backupName, normalized)
 	dropOriginal := "DROP TABLE IF EXISTS " + quoteIdent(tableName)
+	var dropErr error
 
 	err = a.withSession(ctx, func(session clientSession) error {
 		if err := session.Exec(createDDL); err != nil {
@@ -284,14 +298,89 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 			return fmt.Errorf("复制备份表数据失败: %w", err)
 		}
 		if err := session.Exec(dropOriginal); err != nil {
-			return fmt.Errorf("删除原表失败: %w", err)
+			dropErr = err
 		}
 		return nil
 	})
 	if err != nil {
 		return "", fmt.Errorf("IoTDB: 备份表 %s 失败: %w", tableName, err)
 	}
+	if dropErr != nil {
+		return a.handleBackupDropFailure(ctx, tableName, backupName, dropErr)
+	}
 	return backupName, nil
+}
+
+// lastBackupTimestampNs 是进程内单调递增的纳秒时间，避免同一进程内并发或快速重试时
+// 生成相同备份表名；跨进程唯一性依赖纳秒时间戳本身。
+var lastBackupTimestampNs atomic.Int64
+
+// newBackupTableName 生成带纳秒时间戳后缀的备份表名，格式为
+// _bak_<原表名>_YYYYMMDD_HHMMSS_NNNNNNNNN，与备份管理服务的时间戳后缀校验兼容。
+func newBackupTableName(tableName string) (string, error) {
+	return buildBackupTableName(tableName, nextBackupTimestamp())
+}
+
+func nextBackupTimestamp() time.Time {
+	for {
+		now := time.Now().UnixNano()
+		last := lastBackupTimestampNs.Load()
+		if now <= last {
+			now = last + 1
+		}
+		if lastBackupTimestampNs.CompareAndSwap(last, now) {
+			return time.Unix(0, now).UTC()
+		}
+	}
+}
+
+func buildBackupTableName(tableName string, now time.Time) (string, error) {
+	now = now.UTC()
+	name := fmt.Sprintf("%s%s_%s_%09d", backupTablePrefix, tableName,
+		now.Format("20060102_150405"), now.Nanosecond())
+	if err := validateBackupTableName(name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// validateBackupTableName 校验生成名可以安全作为带双引号的 IoTDB 标识符使用。
+// IoTDB 的标识符在双引号内允许特殊字符（双引号本身由 quoteIdent 转义）；
+// 这里拒绝空名、非法 UTF-8、控制字符和过长的名称，不静默截断原表名。
+func validateBackupTableName(name string) error {
+	if name == "" {
+		return errors.New("IoTDB 备份表名不能为空")
+	}
+	if !utf8.ValidString(name) {
+		return errors.New("IoTDB 备份表名不是有效的 UTF-8")
+	}
+	if strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return errors.New("IoTDB 备份表名不能包含控制字符")
+	}
+	if len(name) > maxBackupTableNameBytes {
+		return fmt.Errorf("IoTDB 备份表名过长: %d 字节，最大 %d 字节", len(name), maxBackupTableNameBytes)
+	}
+	return nil
+}
+
+// handleBackupDropFailure 处理备份表已复制成功、但删除原表失败的情况。
+// 仅当独立查询确认原表仍存在时才清理刚创建的备份表；原表已不存在、无法确认
+// 原表状态或清理失败时保留备份并返回备份表名，供调用方登记恢复点。
+func (a *Adapter) handleBackupDropFailure(ctx context.Context, tableName, backupName string, dropErr error) (string, error) {
+	if ctx.Err() != nil {
+		return backupName, fmt.Errorf("IoTDB: 备份表 %s 失败: 删除原表失败，备份表 %s 已保留: %w", tableName, backupName, dropErr)
+	}
+	originalExists, checkErr := a.TableExists(ctx, tableName)
+	if checkErr != nil {
+		return backupName, fmt.Errorf("IoTDB: 备份表 %s 失败: 删除原表失败，且无法确认原表状态，备份表 %s 已保留: %v: %w", tableName, backupName, checkErr, dropErr)
+	}
+	if !originalExists {
+		return backupName, fmt.Errorf("IoTDB: 备份表 %s 失败: 原表已不存在，备份表 %s 已保留: %w", tableName, backupName, dropErr)
+	}
+	if cleanupErr := a.DropBackup(ctx, backupName); cleanupErr != nil {
+		return backupName, fmt.Errorf("IoTDB: 备份表 %s 失败: 删除原表失败，清理备份表 %s 失败，备份表已保留: %w；清理错误: %v", tableName, backupName, dropErr, cleanupErr)
+	}
+	return "", fmt.Errorf("IoTDB: 备份表 %s 失败: 删除原表失败，原表仍在，已清理备份表 %s: %w", tableName, backupName, dropErr)
 }
 
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {

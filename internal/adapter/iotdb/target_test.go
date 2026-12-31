@@ -3,8 +3,10 @@ package iotdb
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +16,14 @@ import (
 )
 
 func intPointer(value int) *int { return &value }
+
+func tablesResult(names ...string) fakeResult {
+	rows := make([][]any, len(names))
+	for i, name := range names {
+		rows[i] = []any{name}
+	}
+	return fakeResult{columns: []string{"TableName"}, rows: rows}
+}
 
 func TestGenerateCreateTableDDLFromRelationalSchema(t *testing.T) {
 	schema := types.TableSchema{
@@ -186,7 +196,7 @@ func TestBackupRestoreAndDropBackupSQL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BackupTable 失败: %v", err)
 	}
-	if !regexp.MustCompile(`^_bak_events_\d{8}_\d{6}$`).MatchString(backupName) {
+	if !regexp.MustCompile(`^_bak_events_\d{8}_\d{6}_\d{9}$`).MatchString(backupName) {
 		t.Fatalf("备份表名格式异常: %s", backupName)
 	}
 	if len(provider.execs) != 3 {
@@ -231,6 +241,226 @@ func TestBackupRestoreAndDropBackupSQL(t *testing.T) {
 	}
 	if len(dropProvider.execs) != 1 || dropProvider.execs[0] != "DROP TABLE IF EXISTS "+quoteIdent(backupName) {
 		t.Fatalf("删除备份 SQL 异常: %v", dropProvider.execs)
+	}
+}
+
+func TestBuildBackupTableName(t *testing.T) {
+	fixed := time.Date(2026, 12, 31, 12, 0, 0, 123456789, time.UTC)
+	name, err := buildBackupTableName("events", fixed)
+	if err != nil {
+		t.Fatalf("buildBackupTableName 失败: %v", err)
+	}
+	const want = "_bak_events_20261231_120000_123456789"
+	if name != want {
+		t.Fatalf("备份表名 = %q, want %q", name, want)
+	}
+}
+
+func TestBuildBackupTableNameUniqueWithinOneSecond(t *testing.T) {
+	fixed := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	seen := make(map[string]struct{}, 256)
+	for i := 0; i < 256; i++ {
+		name, err := buildBackupTableName("events", fixed.Add(time.Duration(i)))
+		if err != nil {
+			t.Fatalf("buildBackupTableName 失败: %v", err)
+		}
+		if _, exists := seen[name]; exists {
+			t.Fatalf("同一秒生成的备份表名重复: %s", name)
+		}
+		seen[name] = struct{}{}
+	}
+}
+
+func TestNewBackupTableNameConcurrentUnique(t *testing.T) {
+	const count = 64
+	type result struct {
+		name string
+		err  error
+	}
+	results := make(chan result, count)
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			name, err := newBackupTableName("events")
+			results <- result{name: name, err: err}
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	seen := make(map[string]struct{}, count)
+	for result := range results {
+		if result.err != nil {
+			t.Fatalf("newBackupTableName 失败: %v", result.err)
+		}
+		if _, exists := seen[result.name]; exists {
+			t.Fatalf("并发生成的备份表名重复: %s", result.name)
+		}
+		seen[result.name] = struct{}{}
+	}
+	if len(seen) != count {
+		t.Fatalf("生成有效备份表名数量 = %d, want %d", len(seen), count)
+	}
+}
+
+func TestBackupTableNameValidation(t *testing.T) {
+	fixed := time.Date(2026, 12, 31, 12, 0, 0, 123456789, time.UTC)
+
+	valid, err := buildBackupTableName(`weird "table"`, fixed)
+	if err != nil {
+		t.Fatalf("引号/空格表名的备份名不应被拒绝: %v", err)
+	}
+	if !strings.Contains(valid, `_bak_weird "table"_20261231_120000_123456789`) {
+		t.Fatalf("特殊字符表名的备份名异常: %q", valid)
+	}
+	if !strings.Contains(quoteIdent(valid), `""`) {
+		t.Fatalf("备份名引用时未转义双引号: %q", quoteIdent(valid))
+	}
+
+	cases := []struct {
+		name      string
+		tableName string
+		want      string
+	}{
+		{"invalid UTF-8", string([]byte{0xff}), "UTF-8"},
+		{"control character", "events\n", "控制字符"},
+		{"too long", strings.Repeat("x", maxBackupTableNameBytes), "过长"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := buildBackupTableName(tc.tableName, fixed)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("非法表名 %q 应报错包含 %q，got: %v", tc.name, tc.want, err)
+			}
+		})
+	}
+	if err := validateBackupTableName(""); err == nil || !strings.Contains(err.Error(), "不能为空") {
+		t.Fatalf("空备份名应被拒绝，got: %v", err)
+	}
+}
+
+func TestBackupTableDropFailureCleansBackupWhenOriginalExists(t *testing.T) {
+	const dropOriginal = `DROP TABLE IF EXISTS "events"`
+	provider := &fakeProvider{
+		execHook: func(sql string) error {
+			if sql == dropOriginal {
+				return errors.New("simulated drop failure")
+			}
+			return nil
+		},
+	}
+	provider.script(eventsDescResult(), tablesResult("events"))
+	adapter := newTestAdapter(provider)
+
+	backupName, err := adapter.BackupTable(context.Background(), "events")
+	if err == nil {
+		t.Fatal("DROP 原表失败时 BackupTable 应返回错误")
+	}
+	if backupName != "" {
+		t.Fatalf("原表仍存在且备份表清理成功时不应返回备份名，got %q", backupName)
+	}
+	if !strings.Contains(err.Error(), "已清理备份表") {
+		t.Fatalf("错误未说明已清理备份表: %v", err)
+	}
+	if len(provider.execs) != 4 {
+		t.Fatalf("执行 SQL 数量 = %d, want 4: %v", len(provider.execs), provider.execs)
+	}
+	cleanup := provider.execs[3]
+	if !strings.HasPrefix(cleanup, `DROP TABLE IF EXISTS "_bak_events_`) {
+		t.Fatalf("清理备份表的 SQL 异常: %s", cleanup)
+	}
+	cleanupName := strings.TrimSuffix(strings.TrimPrefix(cleanup, `DROP TABLE IF EXISTS "`), `"`)
+	if !strings.Contains(err.Error(), cleanupName) {
+		t.Fatalf("错误未包含备份表名 %s: %v", cleanupName, err)
+	}
+}
+
+func TestBackupTableDropFailureRetainsBackupWhenOriginalGone(t *testing.T) {
+	const dropOriginal = `DROP TABLE IF EXISTS "events"`
+	provider := &fakeProvider{
+		execHook: func(sql string) error {
+			if sql == dropOriginal {
+				return errors.New("simulated drop failure")
+			}
+			return nil
+		},
+	}
+	provider.script(eventsDescResult(), tablesResult())
+	adapter := newTestAdapter(provider)
+
+	backupName, err := adapter.BackupTable(context.Background(), "events")
+	if err == nil {
+		t.Fatal("DROP 原表失败时 BackupTable 应返回错误")
+	}
+	if backupName == "" || !regexp.MustCompile(`^_bak_events_\d{8}_\d{6}_\d{9}$`).MatchString(backupName) {
+		t.Fatalf("应返回有效的备份表名，got %q", backupName)
+	}
+	if !strings.Contains(err.Error(), backupName) || !strings.Contains(err.Error(), "已保留") {
+		t.Fatalf("错误未包含保留的备份表名: %v", err)
+	}
+	if len(provider.execs) != 3 {
+		t.Fatalf("原表不存在时不应清理备份，执行 SQL 数量 = %d: %v", len(provider.execs), provider.execs)
+	}
+}
+
+func TestBackupTableDropFailureRetainsBackupWhenCheckFails(t *testing.T) {
+	const dropOriginal = `DROP TABLE IF EXISTS "events"`
+	provider := &fakeProvider{
+		execHook: func(sql string) error {
+			if sql == dropOriginal {
+				return errors.New("simulated drop failure")
+			}
+			return nil
+		},
+	}
+	provider.script(eventsDescResult(), fakeResult{err: errors.New("show tables failed")})
+	adapter := newTestAdapter(provider)
+
+	backupName, err := adapter.BackupTable(context.Background(), "events")
+	if err == nil {
+		t.Fatal("DROP 原表失败时 BackupTable 应返回错误")
+	}
+	if backupName == "" {
+		t.Fatal("无法确认原表状态时应保留并返回备份表名")
+	}
+	if !strings.Contains(err.Error(), "无法确认原表状态") || !strings.Contains(err.Error(), backupName) {
+		t.Fatalf("错误未说明无法确认原表状态或未包含备份表名: %v", err)
+	}
+	if len(provider.execs) != 3 {
+		t.Fatalf("状态不确定时不应清理备份，执行 SQL 数量 = %d: %v", len(provider.execs), provider.execs)
+	}
+}
+
+func TestBackupTableDropFailureRetainsBackupWhenCleanupFails(t *testing.T) {
+	const dropOriginal = `DROP TABLE IF EXISTS "events"`
+	provider := &fakeProvider{
+		execHook: func(sql string) error {
+			if sql == dropOriginal {
+				return errors.New("simulated drop failure")
+			}
+			if strings.HasPrefix(sql, `DROP TABLE IF EXISTS "_bak_`) {
+				return errors.New("simulated cleanup failure")
+			}
+			return nil
+		},
+	}
+	provider.script(eventsDescResult(), tablesResult("events"))
+	adapter := newTestAdapter(provider)
+
+	backupName, err := adapter.BackupTable(context.Background(), "events")
+	if err == nil {
+		t.Fatal("DROP 原表失败时 BackupTable 应返回错误")
+	}
+	if backupName == "" {
+		t.Fatal("清理备份失败时应保留并返回备份表名")
+	}
+	if !strings.Contains(err.Error(), "清理备份表") || !strings.Contains(err.Error(), backupName) {
+		t.Fatalf("错误未说明清理失败或未包含备份表名: %v", err)
+	}
+	if len(provider.execs) != 4 {
+		t.Fatalf("执行 SQL 数量 = %d, want 4: %v", len(provider.execs), provider.execs)
 	}
 }
 

@@ -862,7 +862,7 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		report.TablesSuccess, report.TablesFailed, report.Duration))
 
 	if len(report.Backups) > 0 {
-		o.log("INFO", "", fmt.Sprintf("已备份 %d 张表，备份表名格式: _bak_原表名_时间戳", len(report.Backups)))
+		o.log("INFO", "", fmt.Sprintf("已备份 %d 张表（备份表名以 _bak_ 开头）", len(report.Backups)))
 	}
 
 	return report, nil
@@ -921,17 +921,22 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 				// 备份模式：将目标表重命名为备份表名
 				o.log("INFO", tableName, "目标库存在同名表，正在备份...")
 				backupName, err := o.targetAdapter.BackupTable(ctx, targetName)
+				if backupName != "" {
+					o.mu.Lock()
+					o.backups = append(o.backups, types.BackupInfo{
+						OriginalTable: tableName,
+						BackupTable:   backupName,
+						CreatedAt:     time.Now().Format("2006-01-02 15:04:05"),
+					})
+					o.mu.Unlock()
+				}
 				if err != nil {
+					if backupName != "" {
+						o.log("WARN", tableName, fmt.Sprintf("备份目标表失败，但备份表 %s 仍存在，可作为恢复点", backupName))
+					}
 					return 0, fmt.Errorf("备份目标表失败: %w", err)
 				}
 				o.log("INFO", tableName, fmt.Sprintf("已备份为 %s", backupName))
-				o.mu.Lock()
-				o.backups = append(o.backups, types.BackupInfo{
-					OriginalTable: tableName,
-					BackupTable:   backupName,
-					CreatedAt:     time.Now().Format("2006-01-02 15:04:05"),
-				})
-				o.mu.Unlock()
 				// 分区父表：BackupTable 已随层级改名 attached 分区；
 				// 旧版本平铺迁移遗留的游离同名子表在此兜底改名让位
 				o.backupStalePartitionChildren(ctx, tableName)
