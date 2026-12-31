@@ -518,21 +518,43 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	}
 
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(backupName), oraIdent(qualifyBare(originalName)))); err != nil {
-		if rollbackExists {
-			// Promotion may fail because the caller's context was cancelled after
-			// the old target was renamed. Use an independent bounded context to
-			// restore the old target instead of inheriting that cancellation.
-			restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// Oracle DDL may commit even when the client loses the response. Inspect
+		// all three names with an independent context before compensating; never
+		// blindly rename the rollback table into a possibly occupied target.
+		inspectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		targetNow, targetErr := a.TableExists(inspectCtx, originalName)
+		backupNow, backupErr := a.TableExists(inspectCtx, backupName)
+		rollbackNow, rollbackErr := a.TableExists(inspectCtx, rollbackName)
+		cancel()
+		if inspectErr := errors.Join(targetErr, backupErr, rollbackErr); inspectErr != nil {
+			return errors.Join(
+				fmt.Errorf("Oracle: promote backup %s to %s returned an ambiguous error: %w", backupName, originalName, err),
+				fmt.Errorf("Oracle: inspect target/backup/recovery tables after ambiguous DDL failed: %w; retain %s and %s for manual inspection", inspectErr, backupName, rollbackName),
+			)
+		}
+
+		switch classifyOraclePromotionOutcome(targetNow, backupNow, rollbackNow) {
+		case "promoted":
+			if rollbackNow {
+				return &types.RestoreCommittedError{Err: fmt.Errorf("Oracle: backup promotion appears committed despite the DDL response error; previous target remains at %s for inspection: %w", rollbackName, err)}
+			}
+			return nil
+		case "restore_previous":
+			// The backup remains in place and the target is absent, so restoring
+			// the previous target cannot overwrite a newly-created target.
+			restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_, restoreErr := a.db.ExecContext(restoreCtx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(rollbackName), oraIdent(qualifyBare(originalName))))
-			cancel()
+			restoreCancel()
 			if restoreErr != nil {
 				return errors.Join(
 					fmt.Errorf("Oracle: promote backup %s failed: %w", backupName, err),
-					fmt.Errorf("Oracle: restoring previous target also failed: %w; previous target remains at %s", restoreErr, rollbackName),
+					fmt.Errorf("Oracle: restoring previous target also failed: %w; previous target remains at %s and backup remains at %s", restoreErr, rollbackName, backupName),
 				)
 			}
+			return fmt.Errorf("Oracle: promote backup %s failed; previous target was restored and backup remains available: %w", backupName, err)
+		default:
+			return fmt.Errorf("Oracle: promote backup %s to %s returned an ambiguous error and table state is not safe to reconcile (target=%t backup=%t recovery=%t); retain all remaining tables for manual inspection: %w", backupName, originalName, targetNow, backupNow, rollbackNow, err)
 		}
-		return fmt.Errorf("Oracle: promote backup %s to %s failed; previous target was preserved: %w", backupName, originalName, err)
 	}
 
 	if rollbackExists {
@@ -541,6 +563,16 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		}
 	}
 	return nil
+}
+
+func classifyOraclePromotionOutcome(targetExists, backupExists, rollbackExists bool) string {
+	if targetExists && !backupExists {
+		return "promoted"
+	}
+	if !targetExists && backupExists && rollbackExists {
+		return "restore_previous"
+	}
+	return "unknown"
 }
 
 func newOracleBackupTableName(tableName string) (string, error) {
