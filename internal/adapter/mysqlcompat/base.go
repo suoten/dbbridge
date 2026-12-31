@@ -445,13 +445,21 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 		if releaseErr == nil && (!releaseResult.Valid || releaseResult.Int64 != 1) {
 			releaseErr = fmt.Errorf("RELEASE_LOCK returned %v", releaseResult)
 		}
-		if releaseErr != nil { retErr = errors.Join(retErr, fmt.Errorf("%s: 释放恢复锁失败: %w", a.brand(), releaseErr)) }
+		if releaseErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("%s: 释放恢复锁失败: %w", a.brand(), releaseErr))
+		}
 	}()
 	backupExists, err := tableExistsOnConn(ctx, conn, backupName)
-	if err != nil { return fmt.Errorf("MySQL-compatible: 检查备份表是否存在失败: %w", err) }
-	if !backupExists { return fmt.Errorf("MySQL-compatible: 备份表 %s 不存在，拒绝恢复目标 %s", backupName, originalName) }
+	if err != nil {
+		return fmt.Errorf("MySQL-compatible: 检查备份表是否存在失败: %w", err)
+	}
+	if !backupExists {
+		return fmt.Errorf("MySQL-compatible: 备份表 %s 不存在，拒绝恢复目标 %s", backupName, originalName)
+	}
 	targetExists, err := tableExistsOnConn(ctx, conn, originalName)
-	if err != nil { return fmt.Errorf("%s: 检查恢复目标是否存在失败: %w", a.brand(), err) }
+	if err != nil {
+		return fmt.Errorf("%s: 检查恢复目标是否存在失败: %w", a.brand(), err)
+	}
 	if !targetExists {
 		if _, err := conn.ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s", qualifyTable(backupName), qualifyTable(originalName))); err != nil {
 			return fmt.Errorf("%s: 恢复备份失败 (%s→%s): %w", a.brand(), backupName, originalName, err)
@@ -459,14 +467,22 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 		return nil
 	}
 	var suffix [8]byte
-	if _, err := rand.Read(suffix[:]); err != nil { return fmt.Errorf("%s: 生成恢复回滚表名失败: %w", a.brand(), err) }
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return fmt.Errorf("%s: 生成恢复回滚表名失败: %w", a.brand(), err)
+	}
 	schema, _ := types.SplitQualified(originalName)
 	rollbackBare := fmt.Sprintf("_dbbridge_restore_old_%x", suffix[:])
 	rollbackName := rollbackBare
-	if schema != "" { rollbackName = schema + "." + rollbackBare }
+	if schema != "" {
+		rollbackName = schema + "." + rollbackBare
+	}
 	rollbackExists, err := tableExistsOnConn(ctx, conn, rollbackName)
-	if err != nil { return fmt.Errorf("%s: 检查恢复临时表名失败: %w", a.brand(), err) }
-	if rollbackExists { return fmt.Errorf("%s: 恢复临时表 %s 已存在，拒绝覆盖", a.brand(), rollbackName) }
+	if err != nil {
+		return fmt.Errorf("%s: 检查恢复临时表名失败: %w", a.brand(), err)
+	}
+	if rollbackExists {
+		return fmt.Errorf("%s: 恢复临时表 %s 已存在，拒绝覆盖", a.brand(), rollbackName)
+	}
 	statement := fmt.Sprintf("RENAME TABLE %s TO %s, %s TO %s", qualifyTable(originalName), qualifyTable(rollbackName), qualifyTable(backupName), qualifyTable(originalName))
 	if _, err := conn.ExecContext(ctx, statement); err != nil {
 		return fmt.Errorf("%s: 原子切换恢复目标失败；原目标和备份表均应保持原状: %w", a.brand(), err)
@@ -486,7 +502,9 @@ func tableExistsOnConn(ctx context.Context, conn *sql.Conn, tableName string) (b
 	schema, table := types.SplitQualified(tableName)
 	query := "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = COALESCE(NULLIF(?, ''), DATABASE()) AND TABLE_NAME = ?"
 	var count int
-	if err := conn.QueryRowContext(ctx, query, schema, table).Scan(&count); err != nil { return false, err }
+	if err := conn.QueryRowContext(ctx, query, schema, table).Scan(&count); err != nil {
+		return false, err
+	}
 	return count > 0, nil
 }
 // DropBackup 删除备份表
@@ -712,22 +730,22 @@ func (a *Base) WriteData(ctx context.Context, tableName string, columns []string
 		return nil
 	}
 
-		// 预处理 time.Time 值，统一格式化为标准 datetime（保留微秒精度）
-		processedRows := make([][]any, len(rows))
-		for i, row := range rows {
-			values := make([]any, len(columns))
-			for j, col := range columns {
-				if val, ok := row[col]; ok {
-					if t, isTime := val.(time.Time); isTime {
-						val = t.Format("2006-01-02 15:04:05.999999")
-					}
-					values[j] = val
-				} else {
-					values[j] = nil
+	// 预处理 time.Time 值，统一格式化为标准 datetime（保留微秒精度）
+	processedRows := make([][]any, len(rows))
+	for i, row := range rows {
+		values := make([]any, len(columns))
+		for j, col := range columns {
+			if val, ok := row[col]; ok {
+				if t, isTime := val.(time.Time); isTime {
+					val = t.Format("2006-01-02 15:04:05.999999")
 				}
+				values[j] = val
+			} else {
+				values[j] = nil
 			}
-			processedRows[i] = values
 		}
+		processedRows[i] = values
+	}
 
 	oneRowPlaceholders := "(" + strings.Repeat("?,", len(columns)-1) + "?)"
 
