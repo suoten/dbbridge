@@ -45,14 +45,21 @@ func TestFinalizeTableDataReportsNonFatalWarnings(t *testing.T) {
 	for _, expected := range []string{"orders:", indexErr.Error(), sequenceErr.Error(), analyzeErr.Error()} {
 		found := false
 		for _, warning := range report.Warnings {
-			if strings.Contains(warning, expected) { found = true; break }
+			if strings.Contains(warning, expected) {
+				found = true
+				break
+			}
 		}
-		if !found { t.Errorf("warnings %#v do not contain %q", report.Warnings, expected) }
+		if !found {
+			t.Errorf("warnings %#v do not contain %q", report.Warnings, expected)
+		}
 	}
 }
 
 func TestRecordMigrationWarningIsSafeWithoutActiveReport(t *testing.T) {
 	o := &Orchestrator{}
 	o.recordMigrationWarning("orders", "test warning")
-	if o.activeReport != nil { t.Fatal("active report unexpectedly set") }
+	if o.activeReport != nil {
+		t.Fatal("active report unexpectedly set")
+	}
 }
