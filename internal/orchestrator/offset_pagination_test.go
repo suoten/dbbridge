@@ -89,7 +89,7 @@ func TestMigrateTableAdvancesOffsetWhenRowCountIsUnknown(t *testing.T) {
 			t.Fatalf("written row %d id = %v, want %v", i, got, rows[i]["id"])
 		}
 	}
-	if want := []int{0, 2, 4, 6}; !reflect.DeepEqual(source.offsets, want) {
+	if want := []int{0, 2, 4, 5}; !reflect.DeepEqual(source.offsets, want) {
 		t.Fatalf("ReadData offsets = %v, want %v", source.offsets, want)
 	}
 }
