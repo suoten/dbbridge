@@ -1506,7 +1506,16 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 	if ctx.Err() != nil {
 		return processed, fmt.Errorf("迁移已取消")
 	}
-	return processed, firstErr
+	return processed, parallelMigrationError(firstErr, processed)
+}
+
+// parallelMigrationError 将并行分段的已确认写入量附加到失败信息中，
+// 使部分提交后失败时调用方能够区分已落库数据与未完成数据。
+func parallelMigrationError(err error, processed int64) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w (已确认处理 %d 行)", err, processed)
 }
 
 // finalizeTableData 数据迁移完成后的公共收尾：延后索引创建 + 自增序列修复。
