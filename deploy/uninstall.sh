@@ -16,6 +16,25 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
+# Serialize install and uninstall operations with the same system-wide lock.
+if ! command -v flock >/dev/null 2>&1; then
+  echo -e "${RED}缺少 flock 命令，无法安全执行卸载。请安装 util-linux。 ${NC}" >&2
+  exit 1
+fi
+exec 9>/run/lock/dbbridge-install.lock
+if ! flock -n 9; then
+  echo -e "${RED}DBBridge 安装/升级任务正在执行，请稍后再卸载。 ${NC}" >&2
+  exit 1
+fi
+
+# Refuse to operate through replaced managed paths.
+for managed_path in "/opt/dbbridge" "/var/lib/dbbridge" "/var/log/dbbridge" "/etc/systemd/system/dbbridge.service"; do
+  if [ -L "$managed_path" ]; then
+    echo -e "${RED}拒绝卸载：受管理路径是符号链接: $managed_path${NC}" >&2
+    exit 1
+  fi
+done
+
 # Refuse an unconfirmed destructive request before stopping the service or
 # removing any installed program files.
 if [[ "${PURGE_DATA:-0}" == "1" && "${CONFIRM_PURGE:-}" != "YES" ]]; then
