@@ -237,12 +237,14 @@ rollback_install() {
         if systemctl is-enabled --quiet dbbridge; then rollback_failed=true; fi
       fi
     fi
-    if [ "$OLD_SERVICE_ACTIVE" = true ]; then
-      systemctl restart dbbridge || rollback_failed=true
-      systemctl is-active --quiet dbbridge || rollback_failed=true
-    else
-      systemctl stop dbbridge || rollback_failed=true
-      if systemctl is-active --quiet dbbridge; then rollback_failed=true; fi
+    if [ "$HAD_OLD_UNIT" = true ]; then
+      if [ "$OLD_SERVICE_ACTIVE" = true ]; then
+        systemctl restart dbbridge || rollback_failed=true
+        systemctl is-active --quiet dbbridge || rollback_failed=true
+      else
+        systemctl stop dbbridge || rollback_failed=true
+        if systemctl is-active --quiet dbbridge; then rollback_failed=true; fi
+      fi
     fi
 
     if [ "$rollback_failed" = true ]; then
