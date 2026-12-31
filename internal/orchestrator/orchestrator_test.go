@@ -2,8 +2,10 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	types "dbbridge/pkg"
@@ -193,5 +195,25 @@ func TestIsCreateTableStatement(t *testing.T) {
 				t.Fatalf("isCreateTableStatement(%q) = %v, want %v", tt.sql, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestParallelMigrationErrorIncludesConfirmedRows(t *testing.T) {
+	cause := fmt.Errorf("segment write failed")
+	got := parallelMigrationError(cause, 37)
+	if got == nil {
+		t.Fatal("expected an error")
+	}
+	if !errors.Is(got, cause) {
+		t.Fatal("parallel migration error should preserve its cause")
+	}
+	if want := "已确认处理 37 行"; !strings.Contains(got.Error(), want) {
+		t.Fatalf("error = %q, want it to include %q", got, want)
+	}
+}
+
+func TestParallelMigrationErrorLeavesNilUnchanged(t *testing.T) {
+	if got := parallelMigrationError(nil, 37); got != nil {
+		t.Fatalf("parallelMigrationError(nil) = %v, want nil", got)
 	}
 }
