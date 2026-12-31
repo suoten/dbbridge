@@ -417,10 +417,22 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		if o.sourceAdapter == nil {
 			return report, fmt.Errorf("不支持的源数据库类型: %s", o.config.Source.Type)
 		}
+		var sourceCloseOnce sync.Once
+		var sourceCloseErr error
+		closeSource := func() error {
+			sourceCloseOnce.Do(func() { sourceCloseErr = o.sourceAdapter.Close() })
+			return sourceCloseErr
+		}
+		defer func() {
+			if err := closeSource(); err != nil {
+				warning := "关闭源数据库连接失败: " + err.Error()
+				report.CleanupWarnings = append(report.CleanupWarnings, warning)
+				o.log("WARN", "", warning)
+			}
+		}()
 		if err := o.sourceAdapter.Connect(runCtx, o.config.Source); err != nil {
 			return report, fmt.Errorf("连接源数据库失败: %w", err)
 		}
-		defer o.sourceAdapter.Close()
 
 		// 按表 WHERE 过滤注入源端适配器（数据读取与行数统计生效，结构全量）
 		if len(o.config.TableFilters) > 0 {
@@ -444,10 +456,22 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	if o.targetAdapter == nil {
 		return report, fmt.Errorf("不支持的目标数据库类型: %s", o.config.Target.Type)
 	}
+	var targetCloseOnce sync.Once
+	var targetCloseErr error
+	closeTarget := func() error {
+		targetCloseOnce.Do(func() { targetCloseErr = o.targetAdapter.Close() })
+		return targetCloseErr
+	}
+	defer func() {
+		if err := closeTarget(); err != nil {
+			warning := "关闭目标数据库连接失败: " + err.Error()
+			report.CleanupWarnings = append(report.CleanupWarnings, warning)
+			o.log("WARN", "", warning)
+		}
+	}()
 	if err := o.targetAdapter.Connect(runCtx, o.config.Target); err != nil {
 		return report, fmt.Errorf("连接目标数据库失败: %w", err)
 	}
-	defer o.targetAdapter.Close()
 
 	version, _ := o.targetAdapter.GetVersion(runCtx)
 	o.log("INFO", "", fmt.Sprintf("目标数据库: %s", version))
@@ -472,10 +496,14 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		}
 		o.log("WARN", "", "取消等待超时，强制断开数据库连接以中止迁移")
 		if o.sourceAdapter != nil {
-			_ = o.sourceAdapter.Close() // database/sql 的 Close 会中断所有挂起查询
+			if err := closeSource(); err != nil {
+				o.log("WARN", "", "强制关闭源数据库连接失败: "+err.Error())
+			}
 		}
 		if o.targetAdapter != nil {
-			_ = o.targetAdapter.Close()
+			if err := closeTarget(); err != nil {
+				o.log("WARN", "", "强制关闭目标数据库连接失败: "+err.Error())
+			}
 		}
 	}()
 
