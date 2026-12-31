@@ -41,7 +41,7 @@ func TestHandleRestoreBackupReportsCommittedCleanupAsSuccess(t *testing.T) {
 	types.RegisterAdapter(dbType, func() types.DatabaseAdapter { return adapter })
 
 	body, err := json.Marshal(map[string]any{
-		"config": map[string]any{"type": dbType},
+		"config":     map[string]any{"type": dbType},
 		"backupName": "_bak_users_20261229_101112",
 	})
 	if err != nil {
