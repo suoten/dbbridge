@@ -62,12 +62,16 @@ func newAdapter(config types.ConnectionConfig) (types.DatabaseAdapter, error) {
 }
 
 // GetBackupTables 获取目标库中所有备份表（以 _bak_ 开头的表）
-func (s *BackupService) GetBackupTables(ctx context.Context, config types.ConnectionConfig) ([]BackupTableItem, error) {
+func (s *BackupService) GetBackupTables(ctx context.Context, config types.ConnectionConfig) (backups []BackupTableItem, retErr error) {
 	adapter, err := newAdapter(config)
 	if err != nil {
 		return nil, err
 	}
-	defer adapter.Close()
+	defer func() {
+		if closeErr := adapter.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("关闭备份列表数据库连接失败: %w", closeErr))
+		}
+	}()
 
 	if err := adapter.Connect(ctx, config); err != nil {
 		return nil, err
@@ -78,7 +82,6 @@ func (s *BackupService) GetBackupTables(ctx context.Context, config types.Connec
 		return nil, err
 	}
 
-	var backups []BackupTableItem
 	for _, t := range allTables {
 		// 只展示符合当前/历史备份命名规范的对象，避免把普通业务表
 		// 或不完整的 _bak_ 前缀对象误认为可恢复备份。
@@ -227,7 +230,7 @@ func (s *BackupService) RestoreAllTables(ctx context.Context, config types.Conne
 }
 
 // DeleteBackup 删除一个备份表（确认迁移无误后清理）
-func (s *BackupService) DeleteBackup(ctx context.Context, config types.ConnectionConfig, backupName string) error {
+func (s *BackupService) DeleteBackup(ctx context.Context, config types.ConnectionConfig, backupName string) (retErr error) {
 	if !isValidBackupName(backupName) {
 		return fmt.Errorf("非法的备份表名: %s（备份表名应形如 _bak_原表名_20260830_153022）", backupName)
 	}
@@ -235,7 +238,11 @@ func (s *BackupService) DeleteBackup(ctx context.Context, config types.Connectio
 	if err != nil {
 		return err
 	}
-	defer adapter.Close()
+	defer func() {
+		if closeErr := adapter.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("关闭备份清理数据库连接失败: %w", closeErr))
+		}
+	}()
 
 	if err := adapter.Connect(ctx, config); err != nil {
 		return err
