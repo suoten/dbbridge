@@ -206,7 +206,7 @@ func (s *BackupService) RestoreAllTables(ctx context.Context, config types.Conne
 
 	if err := adapter.Connect(ctx, config); err != nil {
 		if ctx.Err() != nil {
-			markCancelled(backupNames)
+			markCancelled(backupNames, 0)
 		} else {
 			result.FailedCount = len(backupNames)
 			for _, name := range backupNames {
