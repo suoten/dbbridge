@@ -1362,7 +1362,7 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			o.reportProgress(ctx, "data", tableName, processed, totalRows)
 
 			// OFFSET 模式可提前结束；游标类模式靠空批结束
-			if !useKeyset && !useCompositeKeyset && !usePhysRowID && processed >= totalRows {
+			if !useKeyset && !useCompositeKeyset && !usePhysRowID && shouldStopOffsetPagination(processed, totalRows) {
 				break
 			}
 		}
@@ -1379,6 +1379,13 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 	}
 
 	return processed, nil
+}
+
+// shouldStopOffsetPagination 只有已知的正数总行数才能用于提前结束。
+// totalRows == 0 同时代表空表和统计失败；统计失败时必须持续读取到空批，
+// 否则 OFFSET 模式会在首批后误判完成并静默漏迁剩余数据。
+func shouldStopOffsetPagination(processed, totalRows int64) bool {
+	return totalRows > 0 && processed >= totalRows
 }
 
 // effectiveBatchSize 统一计算串行与并行迁移的批量大小及 LOB 内存保护。

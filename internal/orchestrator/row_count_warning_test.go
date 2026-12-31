@@ -113,3 +113,26 @@ func TestDatabaseVersionDoesNotReportCancellationAsWarning(t *testing.T) {
 		t.Fatalf("Warnings = %#v, want none for cancellation", report.Warnings)
 	}
 }
+
+
+func TestShouldStopOffsetPagination(t *testing.T) {
+	tests := []struct {
+		name      string
+		processed int64
+		total     int64
+		want      bool
+	}{
+		{name: "unknown total keeps reading", processed: 500, total: 0, want: false},
+		{name: "known total below threshold", processed: 500, total: 1200, want: false},
+		{name: "known total reached", processed: 1200, total: 1200, want: true},
+		{name: "known total exceeded", processed: 1300, total: 1200, want: true},
+		{name: "empty table is not stopped by count threshold", processed: 0, total: 0, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := shouldStopOffsetPagination(tt.processed, tt.total); got != tt.want {
+				t.Fatalf("shouldStopOffsetPagination(%d, %d) = %v, want %v", tt.processed, tt.total, got, tt.want)
+			}
+		})
+	}
+}
