@@ -27,3 +27,19 @@ func TestNewBackupTableNameIsUniqueAndIdentifierSafe(t *testing.T) {
 		t.Fatalf("unexpected random suffix length: %q", first)
 	}
 }
+
+func TestRestoreLockNameIsStableAndWithinMySQLLimit(t *testing.T) {
+	first := restoreLockName("sales.orders")
+	if first != restoreLockName("sales.orders") {
+		t.Fatalf("same restore target produced different lock names: %q", first)
+	}
+	if first == restoreLockName("sales.customers") {
+		t.Fatal("different restore targets should use different lock names")
+	}
+	if len(first) > 64 {
+		t.Fatalf("advisory lock name exceeds MySQL limit: %d", len(first))
+	}
+	if !strings.HasPrefix(first, "dbbridge:restore:") {
+		t.Fatalf("unexpected lock name prefix: %q", first)
+	}
+}
