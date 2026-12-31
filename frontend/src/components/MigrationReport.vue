@@ -59,6 +59,7 @@ interface MigrationReport {
   pluginsMigrated?: number
   pluginErrors?: string[]
   logFile?: string
+  cleanupWarnings?: string[]
 }
 
 defineProps<{
@@ -181,6 +182,20 @@ function getStatus(s: string) {
         <Copy :size="13" v-else />
         {{ pathCopied ? '已复制' : '复制路径' }}
       </button>
+    </div>
+
+    <!-- ====== Resource Cleanup Warnings ====== -->
+    <div class="details-section" v-if="report.cleanupWarnings && report.cleanupWarnings.length > 0">
+      <div class="details-header">
+        <AlertCircle :size="16" />
+        <span>资源清理警告</span>
+      </div>
+      <div class="error-list">
+        <div class="error-item" v-for="(warning, i) in report.cleanupWarnings" :key="'cleanup-' + i">
+          <AlertCircle :size="12" />
+          <span>{{ warning }}</span>
+        </div>
+      </div>
     </div>
 
     <!-- ====== Table Details ====== -->
