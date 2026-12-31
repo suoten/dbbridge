@@ -414,7 +414,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 
 	if rollbackExists {
 		if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(rollbackName))); err != nil {
-			return fmt.Errorf("IBM Db2: restore succeeded, but previous target cleanup failed; previous target remains at %s: %w", rollbackName, err)
+			return &types.RestoreCommittedError{Err: fmt.Errorf("IBM Db2: restore succeeded, but previous target cleanup failed; previous target remains at %s: %w", rollbackName, err)}
 		}
 	}
 	return nil
