@@ -1726,18 +1726,29 @@ func (o *Orchestrator) backupStalePartitionChildren(ctx context.Context, sourceT
 		return
 	}
 	children, err := hier.PartitionChildren(ctx, sourceTable)
-	if err != nil || len(children) == 0 {
+	if err != nil {
+		message := fmt.Sprintf("读取分区子表清单失败，无法检查游离子表备份: %v", err)
+		o.recordMigrationWarning(sourceTable, message)
+		o.log("WARN", sourceTable, message)
 		return
 	}
 	for _, m := range children {
 		target := o.resolveTargetName(m.Name)
 		exists, err := o.targetAdapter.TableExists(ctx, target)
-		if err != nil || !exists {
+		if err != nil {
+			message := fmt.Sprintf("检查游离子表 %s 是否存在失败，未执行备份: %v", target, err)
+			o.recordMigrationWarning(sourceTable, message)
+			o.log("WARN", sourceTable, message)
+			continue
+		}
+		if !exists {
 			continue
 		}
 		bak, err := o.targetAdapter.BackupTable(ctx, target)
 		if err != nil {
-			o.log("WARN", sourceTable, fmt.Sprintf("备份游离子表 %s 失败: %v", target, err))
+			message := fmt.Sprintf("备份游离子表 %s 失败: %v", target, err)
+			o.recordMigrationWarning(sourceTable, message)
+			o.log("WARN", sourceTable, message)
 			continue
 		}
 		o.log("INFO", sourceTable, fmt.Sprintf("已备份游离子表 %s → %s", target, bak))
@@ -1753,18 +1764,35 @@ func (o *Orchestrator) dropStalePartitionChildren(ctx context.Context, sourceTab
 		return
 	}
 	children, err := hier.PartitionChildren(ctx, sourceTable)
-	if err != nil || len(children) == 0 {
+	if err != nil {
+		message := fmt.Sprintf("读取分区子表清单失败，无法检查游离子表清理: %v", err)
+		o.recordMigrationWarning(sourceTable, message)
+		o.log("WARN", sourceTable, message)
 		return
 	}
 	for _, m := range children {
 		target := o.resolveTargetName(m.Name)
 		exists, err := o.targetAdapter.TableExists(ctx, target)
-		if err != nil || !exists {
+		if err != nil {
+			message := fmt.Sprintf("检查游离子表 %s 是否存在失败，未执行清理: %v", target, err)
+			o.recordMigrationWarning(sourceTable, message)
+			o.log("WARN", sourceTable, message)
 			continue
 		}
-		dropDDL, _ := o.targetAdapter.GenerateDropTableDDL(target)
+		if !exists {
+			continue
+		}
+		dropDDL, err := o.targetAdapter.GenerateDropTableDDL(target)
+		if err != nil {
+			message := fmt.Sprintf("生成游离子表 %s 的删除 SQL 失败，未执行清理: %v", target, err)
+			o.recordMigrationWarning(sourceTable, message)
+			o.log("WARN", sourceTable, message)
+			continue
+		}
 		if err := o.targetAdapter.ExecContext(ctx, dropDDL); err != nil {
-			o.log("WARN", sourceTable, fmt.Sprintf("清理游离子表 %s 失败（可能存在依赖，请手动处理）: %v", target, err))
+			message := fmt.Sprintf("清理游离子表 %s 失败（可能存在依赖，请手动处理）: %v", target, err)
+			o.recordMigrationWarning(sourceTable, message)
+			o.log("WARN", sourceTable, message)
 			continue
 		}
 		o.log("INFO", sourceTable, fmt.Sprintf("已清理游离子表 %s", target))
