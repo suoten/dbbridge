@@ -1,0 +1,193 @@
+name: Release Packages
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: Build Linux (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci --legacy-peer-deps
+          npm run build
+
+      - name: Build and package Linux binary
+        env:
+          VERSION: ${{ github.ref_name }}
+          BUILD_TIME: ${{ github.event.head_commit.timestamp || '' }}
+          GIT_COMMIT: ${{ github.sha }}
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_dir="$RUNNER_TEMP/package"
+          mkdir -p "$package_dir"
+          go build -ldflags "-s -w -X main.Version=$VERSION -X main.BuildTime=$BUILD_TIME -X main.GitCommit=$GIT_COMMIT" -o "$package_dir/dbbridge" .
+          cp README.md "$package_dir/README.md"
+          cp deploy/install.sh "$package_dir/install.sh"
+          cp deploy/uninstall.sh "$package_dir/uninstall.sh"
+          cp deploy/baota-proxy.sh "$package_dir/baota-proxy.sh"
+          cp deploy/baota-nginx.conf "$package_dir/baota-nginx.conf"
+          chmod +x "$package_dir/dbbridge" "$package_dir/"*.sh
+          (cd "$package_dir" && zip -r "$RUNNER_TEMP/dbbridge-$VERSION-linux-$GOARCH.zip" .)
+          test -s "$RUNNER_TEMP/dbbridge-$VERSION-linux-$GOARCH.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/dbbridge-${{ github.ref_name }}-linux-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    name: Build Windows desktop
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci --legacy-peer-deps
+          npm run build
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
+
+      - name: Build and package Windows desktop app
+        env:
+          VERSION: ${{ github.ref_name }}
+          BUILD_TIME: ${{ github.event.head_commit.timestamp || '' }}
+          GIT_COMMIT: ${{ github.sha }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ldflags = "-s -w -X main.Version=$env:VERSION -X main.BuildTime=$env:BUILD_TIME -X main.GitCommit=$env:GIT_COMMIT"
+          wails build -platform windows/amd64 -clean -ldflags $ldflags
+          $exe = "build/bin/DBBridge.exe"
+          if (-not (Test-Path $exe)) { throw "Wails did not produce $exe" }
+          $pkg = Join-Path $env:RUNNER_TEMP "package"
+          New-Item -ItemType Directory -Path $pkg -Force | Out-Null
+          Copy-Item $exe (Join-Path $pkg "dbbridge.exe")
+          Copy-Item README.md (Join-Path $pkg "README.md")
+          if (Test-Path "build/appicon.png") { Copy-Item "build/appicon.png" $pkg }
+          $zip = Join-Path $env:RUNNER_TEMP "dbbridge-$env:VERSION-windows-amd64.zip"
+          Compress-Archive -Path (Join-Path $pkg "*") -DestinationPath $zip -Force
+          if (-not (Test-Path $zip)) { throw "Windows package was not created" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-amd64
+          path: ${{ runner.temp }}/dbbridge-${{ github.ref_name }}-windows-amd64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    name: Build macOS Universal App
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci --legacy-peer-deps
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
+
+      - name: Build macOS Universal App
+        env:
+          VERSION: ${{ github.ref_name }}
+          BUILD_TIME: ${{ github.event.head_commit.timestamp || '' }}
+          GIT_COMMIT: ${{ github.sha }}
+        run: |
+          wails build -platform darwin/universal -clean -ldflags "-s -w -X main.Version=$VERSION -X main.BuildTime=$BUILD_TIME -X main.GitCommit=$GIT_COMMIT"
+          test -d build/bin/DBBridge.app
+          ditto -c -k --sequesterRsrc --keepParent build/bin/DBBridge.app "$RUNNER_TEMP/dbbridge-$VERSION-macos-universal.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-universal
+          path: ${{ runner.temp }}/dbbridge-${{ github.ref_name }}-macos-universal.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [linux, windows, macos]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify packages and generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(find dist -maxdepth 1 -name '*.zip' | wc -l)" -eq 4
+          cd dist
+          sha256sum *.zip > checksums.txt
+          cat checksums.txt
+
+      - name: Publish all platform packages
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/checksums.txt
+          fail_on_unmatched_files: true
+          generate_release_notes: true

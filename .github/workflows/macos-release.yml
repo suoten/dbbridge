@@ -7,10 +7,9 @@ concurrency:
 on:
   push:
     branches: [master]
-    tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -56,9 +55,3 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish tagged release asset
-        if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: DBBridge-macos-universal.zip
-          fail_on_unmatched_files: true
