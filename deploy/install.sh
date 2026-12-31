@@ -230,7 +230,7 @@ if ! id "$APP_USER" >/dev/null 2>&1; then
 fi
 # Keep executable code and deployment assets owned by root. The service account
 # only needs write access to its application data and log directories.
-chown root:root "$INSTALL_DIR"
+chown -R root:root "$INSTALL_DIR"
 chmod 755 "$INSTALL_DIR"
 chown root:root "${INSTALL_DIR}/dbbridge"
 chmod 755 "${INSTALL_DIR}/dbbridge"
