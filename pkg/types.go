@@ -2,6 +2,7 @@ package types
 
 import (
 	"context"
+	"fmt"
 	"strings"
 )
 
@@ -438,6 +439,39 @@ func (e *BackupListWarning) Error() string {
 }
 
 func (e *BackupListWarning) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+
+// PartialWriteError reports a non-transactional batch write whose outcome is
+// not fully successful. CommittedRows counts confirmed successful input rows;
+// UncertainRows counts commands whose outcome could not be confirmed; the
+// remainder were not attempted. It is safe for callers to use CommittedRows
+// for progress accounting without treating uncertain writes as committed.
+type PartialWriteError struct {
+	CommittedRows    int64
+	UncertainRows    int64
+	NotAttemptedRows int64
+	TotalRows        int64
+	Err              error
+}
+
+func (e *PartialWriteError) Error() string {
+	if e == nil {
+		return "partial batch write"
+	}
+	if e.Err == nil {
+		return fmt.Sprintf("partial batch write: committed %d/%d rows, %d uncertain, %d not attempted",
+			e.CommittedRows, e.TotalRows, e.UncertainRows, e.NotAttemptedRows)
+	}
+	return fmt.Sprintf("partial batch write: committed %d/%d rows, %d uncertain, %d not attempted: %v",
+		e.CommittedRows, e.TotalRows, e.UncertainRows, e.NotAttemptedRows, e.Err)
+}
+
+func (e *PartialWriteError) Unwrap() error {
 	if e == nil {
 		return nil
 	}
