@@ -315,6 +315,7 @@ type MigrationReport struct {
 	Backups          []BackupInfo  `json:"backups,omitempty"`          // 备份记录
 	RollbackCount    int           `json:"rollbackCount,omitempty"`    // 回滚的表数
 	Error            string        `json:"error,omitempty"`            // 迁移失败原因（含取消）
+	CleanupWarnings  []string      `json:"cleanupWarnings,omitempty"`     // 数据迁移结束后的资源清理警告
 	TriggersMigrated int           `json:"triggersMigrated,omitempty"` // 迁移的触发器数
 	RoutinesMigrated int           `json:"routinesMigrated,omitempty"` // 迁移的存储过程/函数数
 	TriggerErrors    []string      `json:"triggerErrors,omitempty"`    // 触发器迁移失败列表
