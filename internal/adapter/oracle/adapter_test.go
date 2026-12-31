@@ -204,3 +204,19 @@ func TestNormalizeTimestampValue(t *testing.T) {
 		t.Errorf("int 原样返回失败: %v", got)
 	}
 }
+
+func TestOracleRollbackTableNameIsStableAndOracleSafe(t *testing.T) {
+	first := oracleRollbackTableName("sales.orders")
+	if first != oracleRollbackTableName("SALES.ORDERS") {
+		t.Fatalf("rollback name must be stable across identifier case: %q vs %q", first, oracleRollbackTableName("SALES.ORDERS"))
+	}
+	if len(first) > 30 {
+		t.Fatalf("rollback name exceeds Oracle's 30-byte identifier limit: %q (%d)", first, len(first))
+	}
+	if !strings.HasPrefix(first, "DBB_RB_") {
+		t.Fatalf("unexpected rollback name prefix: %q", first)
+	}
+	if first == oracleRollbackTableName("sales.customers") {
+		t.Fatal("different targets must have different rollback names")
+	}
+}
