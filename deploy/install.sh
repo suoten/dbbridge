@@ -413,12 +413,12 @@ systemctl restart dbbridge
 # does not prove that the HTTP server finished initializing successfully.
 HEALTH_URL="http://127.0.0.1:${LISTEN_PORT}/api/health"
 HEALTH_CHECK_OK=false
-for attempt in $(seq 1 30); do
+for attempt in $(seq 1 15); do
   if systemctl is-active --quiet dbbridge; then
     if command -v curl >/dev/null 2>&1; then
-      HEALTH_BODY="$(curl --fail --silent --show-error --max-time 2 "$HEALTH_URL" 2>/dev/null || true)"
+      HEALTH_BODY="$(curl --fail --silent --show-error --max-time 1 "$HEALTH_URL" 2>/dev/null || true)"
     else
-      HEALTH_BODY="$(wget -qO- --timeout=2 "$HEALTH_URL" 2>/dev/null || true)"
+      HEALTH_BODY="$(wget -qO- --timeout=1 "$HEALTH_URL" 2>/dev/null || true)"
     fi
     if [[ "$HEALTH_BODY" =~ "status"[[:space:]]*:[[:space:]]*"ok" ]]; then
       HEALTH_CHECK_OK=true
