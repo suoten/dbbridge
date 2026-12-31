@@ -176,7 +176,6 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	exec(`DROP TABLE _bak_restore_malformed_20261229_101112_123456789`)
 	exec(`DROP TABLE restore_malformed`)
 
-
 	// Legacy partition backups used second-resolution timestamps. They must
 	// remain restorable after upgrading to nanosecond batch names.
 	exec(`CREATE TABLE _bak_restore_legacy_20261229_101112 (id INTEGER, bucket INTEGER) PARTITION BY RANGE (bucket)`)
@@ -240,7 +239,6 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	exec(`DROP TABLE "` + longTable + `"`)
 	exec(`DROP TABLE restore_long_partition`)
 
-
 	// A late partition rename failure must roll back the earlier target DROP
 	// and preserve the entire backup tree for a subsequent retry.
 	exec(`CREATE TABLE _bak_restore_rollback_20261229_101112_123456789 (id INTEGER, bucket INTEGER) PARTITION BY RANGE (bucket)`)
@@ -293,7 +291,11 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	close(results)
 	successes, failures := 0, 0
 	for err := range results {
-		if err == nil { successes++ } else { failures++ }
+		if err == nil {
+			successes++
+		} else {
+			failures++
+		}
 	}
 	if successes != 1 || failures != 1 {
 		t.Fatalf("并发备份结果不符合串行化预期: success=%d failure=%d", successes, failures)
