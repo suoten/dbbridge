@@ -863,6 +863,10 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		return nil
 	}
 
+	if err := types.ValidateWriteData(columns, rows); err != nil {
+		return fmt.Errorf("%s: 无效的批量写入参数: %w", "sqlite", err)
+	}
+
 	// 预处理 time.Time 值，统一格式化为标准 datetime
 	processedRows := make([][]any, len(rows))
 	for i, row := range rows {
