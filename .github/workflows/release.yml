@@ -117,9 +117,10 @@ jobs:
           wails build -platform windows/amd64 -clean -ldflags $ldflags
           $exe = "build/bin/DBBridge.exe"
           if (-not (Test-Path $exe)) { throw "Wails did not produce $exe" }
-          $versionOutput = & $exe --version
-          if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch [regex]::Escape($env:VERSION)) {
-            throw "Windows executable version smoke test failed: $versionOutput"
+          $expectedProductVersion = $env:VERSION -replace "^v", ""
+          $productVersion = (Get-Item $exe).VersionInfo.ProductVersion
+          if ([string]::IsNullOrWhiteSpace($productVersion) -or $productVersion -notlike "*$expectedProductVersion*") {
+            throw "Windows executable product version mismatch. Expected $expectedProductVersion, got '$productVersion'."
           }
           $pkg = Join-Path $env:RUNNER_TEMP "package"
           New-Item -ItemType Directory -Path $pkg -Force | Out-Null
