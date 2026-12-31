@@ -67,7 +67,11 @@ func (s *BackupService) GetBackupTables(ctx context.Context, config types.Connec
 	if err != nil {
 		return nil, err
 	}
-	defer adapter.Close()
+	defer func() {
+		if closeErr := adapter.Close(); closeErr != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("关闭批量恢复数据库连接失败: %v", closeErr))
+		}
+	}()
 
 	if err := adapter.Connect(ctx, config); err != nil {
 		return nil, err
@@ -93,7 +97,7 @@ func (s *BackupService) GetBackupTables(ctx context.Context, config types.Connec
 }
 
 // RestoreTable 从备份恢复单张表（删除当前同名表，将备份表重命名回原表名）
-func (s *BackupService) RestoreTable(ctx context.Context, config types.ConnectionConfig, backupName string) (string, error) {
+func (s *BackupService) RestoreTable(ctx context.Context, config types.ConnectionConfig, backupName string) (originalName string, retErr error) {
 	if !isValidBackupName(backupName) {
 		return "", fmt.Errorf("非法的备份表名: %s（备份表名应形如 _bak_原表名_20260830_153022）", backupName)
 	}
@@ -101,20 +105,32 @@ func (s *BackupService) RestoreTable(ctx context.Context, config types.Connectio
 	if err != nil {
 		return "", err
 	}
-	defer adapter.Close()
+	restoreCommitted := false
+	defer func() {
+		if closeErr := adapter.Close(); closeErr != nil {
+			closeErr = fmt.Errorf("关闭恢复数据库连接失败: %w", closeErr)
+			if restoreCommitted {
+				retErr = &types.RestoreCommittedError{Err: errors.Join(retErr, closeErr)}
+			} else {
+				retErr = errors.Join(retErr, closeErr)
+			}
+		}
+	}()
 
 	if err := adapter.Connect(ctx, config); err != nil {
 		return "", err
 	}
 
-	originalName := ParseBackupName(backupName)
+	originalName = ParseBackupName(backupName)
 	if err := adapter.RestoreFromBackup(ctx, backupName, originalName); err != nil {
 		var committedErr *types.RestoreCommittedError
 		if errors.As(err, &committedErr) {
+			restoreCommitted = true
 			return originalName, err
 		}
 		return "", err
 	}
+	restoreCommitted = true
 	return originalName, nil
 }
 
@@ -130,8 +146,7 @@ type RestoreResult struct {
 }
 
 // RestoreAllTables 批量从备份恢复多张表
-func (s *BackupService) RestoreAllTables(ctx context.Context, config types.ConnectionConfig, backupNames []string) RestoreResult {
-	result := RestoreResult{}
+func (s *BackupService) RestoreAllTables(ctx context.Context, config types.ConnectionConfig, backupNames []string) (result RestoreResult) {
 
 	// Validate names even when cancellation has already been requested, so
 	// malformed input remains distinguishable from work that was not started.
