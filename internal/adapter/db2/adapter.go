@@ -397,7 +397,12 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(backupName), escapeIdent(qualifyBare(originalName)))); err != nil {
 		if rollbackExists {
-			if _, restoreErr := a.db.ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(rollbackName), escapeIdent(qualifyBare(originalName)))); restoreErr != nil {
+			// The caller may have cancelled after the original table was renamed.
+			// Do not let that cancellation prevent the bounded rollback attempt.
+			restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, restoreErr := a.db.ExecContext(restoreCtx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(rollbackName), escapeIdent(qualifyBare(originalName))))
+			cancel()
+			if restoreErr != nil {
 				return fmt.Errorf("IBM Db2: promote backup %s failed: %w; restoring previous target also failed: %v; previous target remains at %s", backupName, err, restoreErr, rollbackName)
 			}
 		}
