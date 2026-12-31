@@ -829,6 +829,14 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		o.migrateRoutines(runCtx, report)
 	}
 
+	// 后处理阶段（外键、触发器、存储过程）也可能执行较长的数据库操作。
+	// 若用户在这些阶段取消，不能因为表 worker 已全部完成就错误地报告整个迁移成功。
+	if err := ctx.Err(); err != nil {
+		report.Error = "迁移已取消"
+		o.log("WARN", "", "迁移后处理阶段收到取消请求，已停止后续操作")
+		return report, fmt.Errorf("迁移已取消: %w", err)
+	}
+
 	// done 事件必须携带真实累计行数（report.TotalRows 已在上方汇总），否则前端进度条归零
 	o.reportProgress(ctx, "done", "", report.TotalRows, report.TotalRows)
 	o.log("INFO", "", fmt.Sprintf("迁移完成！成功: %d, 失败: %d, 耗时: %s",
