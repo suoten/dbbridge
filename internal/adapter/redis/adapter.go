@@ -11,6 +11,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -1094,15 +1095,29 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 			return nil
 		}
 		_, execErr := pipe.Exec(ctx)
+		committedInBatch := int64(0)
+		uncertainInBatch := int64(0)
+		var commandErrors []error
 		for i, command := range commands {
-			if command.Err() != nil {
-				return fmt.Errorf("Redis: pipeline 写入失败（输入第 %d 行，之前已提交 %d 条命令；输入共 %d 行）: %w",
-					commandRows[i], processed, len(rows), command.Err())
+			if command.Err() == nil {
+				committedInBatch++
+				continue
 			}
+			// A pipeline transport/EXEC error does not prove whether an individual
+			// command reached Redis. Treat errored commands conservatively as uncertain.
+			uncertainInBatch++
+			commandErrors = append(commandErrors, fmt.Errorf("输入第 %d 行: %w", commandRows[i], command.Err()))
 		}
-		if execErr != nil {
-			return fmt.Errorf("Redis: pipeline 执行失败（当前批次输入行范围 %d-%d，之前已提交 %d 条命令）: %w",
-				commandRows[0], commandRows[len(commandRows)-1], processed, execErr)
+		if execErr != nil || uncertainInBatch > 0 {
+			cause := errors.Join(append([]error{execErr}, commandErrors...)...)
+			return &types.PartialWriteError{
+				CommittedRows:    int64(processed) + committedInBatch,
+				UncertainRows:    uncertainInBatch,
+				NotAttemptedRows: int64(len(rows)) - int64(processed) - int64(len(commands)),
+				TotalRows:        int64(len(rows)),
+				Err:              fmt.Errorf("Redis: pipeline 批次输入行范围 %d-%d 执行失败: %w",
+					commandRows[0], commandRows[len(commandRows)-1], cause),
+			}
 		}
 		processed += len(commands)
 		commands = commands[:0]
