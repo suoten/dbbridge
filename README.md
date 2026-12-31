@@ -260,22 +260,7 @@ sudo env PURGE_DATA=1 CONFIRM_PURGE=YES bash uninstall.sh
 
 </details>
 
-<details>
-<summary>📖 一行命令安装（curl 管道模式）</summary>
-
-如果服务器已有二进制文件，可以一行命令安装：
-
-```bash
-curl -fsSL <your-download-url>/install.sh | sudo bash
-```
-
-或通过环境变量指定端口：
-
-```bash
-curl -fsSL <your-download-url>/install.sh | sudo env DBBRIDGE_PORT=9000 bash
-```
-
-</details>
+**注意：** Linux 安装器依赖发布包中的 `safety.sh`。请下载并解压完整 Linux ZIP 包后运行 `sudo bash install.sh`，不支持直接通过 curl 管道执行单个脚本。
 
 ### Web 服务监听与认证（重要）
 

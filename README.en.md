@@ -254,22 +254,7 @@ sudo env PURGE_DATA=1 CONFIRM_PURGE=YES bash uninstall.sh
 
 </details>
 
-<details>
-<summary>📖 One-line install (curl pipe mode)</summary>
-
-If the binary is already on the server, install in one line:
-
-```bash
-curl -fsSL <your-download-url>/install.sh | sudo bash
-```
-
-Or specify the port via environment variable:
-
-```bash
-curl -fsSL <your-download-url>/install.sh | sudo env DBBRIDGE_PORT=9000 bash
-```
-
-</details>
+**Note:** The Linux installer requires `safety.sh` from the release package. Download and extract the complete Linux ZIP, then run `sudo bash install.sh`. Piping the standalone script directly into `bash` is not supported.
 
 ### Option 4: BaoTa Panel + Reverse Proxy
 

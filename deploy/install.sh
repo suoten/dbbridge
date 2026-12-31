@@ -6,8 +6,7 @@
 # ============================================================================
 #
 # 用法:
-#   curl -fsSL <url>/install.sh | sudo bash    # 管道模式
-#   sudo bash install.sh                        # 本地模式（从同目录复制二进制）
+#   sudo bash install.sh                        # 从完整发布包安装（需包含 safety.sh 和二进制）
 #
 # 本脚本从同目录或当前目录寻找 dbbridge 二进制并安装，不需要编译。
 # 如需源码编译，请使用根目录的 install.sh。
@@ -50,6 +49,10 @@ fi
 
 # Serialize installs so two upgrades cannot overwrite each other.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -f "${SCRIPT_DIR}/safety.sh" ]; then
+  echo "缺少 safety.sh。请先下载并解压完整 DBBridge Linux 发布包，再运行其中的 install.sh。" >&2
+  exit 1
+fi
 source "${SCRIPT_DIR}/safety.sh"
 if ! dbbridge_acquire_operation_lock /run/dbbridge/install.lock; then exit 1; fi
 
