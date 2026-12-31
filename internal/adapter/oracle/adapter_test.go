@@ -220,3 +220,14 @@ func TestOracleRollbackTableNameIsStableAndOracleSafe(t *testing.T) {
 		t.Fatal("different targets must have different rollback names")
 	}
 }
+func TestValidateOracleRecoveryTableAvailable(t *testing.T) {
+	if err := validateOracleRecoveryTableAvailable(false, "DBB_RC_CUSTOMERS", "CUSTOMERS"); err != nil {
+		t.Fatalf("missing recovery table should be available: %v", err)
+	}
+	if err := validateOracleRecoveryTableAvailable(true, "DBB_RC_CUSTOMERS", "CUSTOMERS"); err == nil {
+		t.Fatal("existing recovery table must prevent restore")
+	} else if !strings.Contains(err.Error(), "inspect the recovery table") {
+		t.Fatalf("unexpected recovery table error: %v", err)
+	}
+}
+
