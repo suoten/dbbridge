@@ -45,7 +45,7 @@ func TestPostgresRestoreSerializesConcurrentTargetAccess(t *testing.T) {
 	if _, err := rand.Read(suffix[:]); err != nil {
 		t.Fatalf("generate integration table suffix: %v", err)
 	}
-	table := fmt.Sprintf("dbb_restore_race_%x", suffix[:])
+	table := fmt.Sprintf("rr_%x", suffix[:])
 	backup := ""
 
 	defer func() {
