@@ -9,6 +9,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -1271,7 +1272,12 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			}
 
 			if err := o.targetAdapter.WriteData(ctx, targetName, columns, br.rows); err != nil {
-				return processed, fmt.Errorf("写入数据失败 (已处理 %d 行): %w", processed, err)
+				var partial *types.PartialWriteError
+				if errors.As(err, &partial) {
+					processed += partial.CommittedRows
+					o.reportProgress(ctx, "data", tableName, processed, totalRows)
+				}
+				return processed, fmt.Errorf("写入数据失败 (已确认处理 %d 行): %w", processed, err)
 			}
 
 			processed += int64(len(br.rows))
@@ -1474,6 +1480,14 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 					return
 				}
 				if err := o.targetAdapter.WriteData(segCtx, targetName, columns, br.rows); err != nil {
+					var partial *types.PartialWriteError
+					if errors.As(err, &partial) {
+						mu.Lock()
+						processed += partial.CommittedRows
+						cur := processed
+						mu.Unlock()
+						o.reportProgress(ctx, "data", tableName, cur, totalRows)
+					}
 					if parallelCtx.Err() == nil {
 						recordSegmentError(fmt.Errorf("段 %d 写入失败: %w", segIdx+1, err))
 					}
