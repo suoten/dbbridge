@@ -1,7 +1,9 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -270,5 +272,136 @@ func TestSecondaryIndexesAndTemporalInference(t *testing.T) {
 				t.Errorf("%s 应保持 TEXT, got %s", c.Name, c.BaseType)
 			}
 		}
+	}
+}
+
+func TestRestoreFromBackupRollsBackWhenBackupIsMissing(t *testing.T) {
+	ctx := context.Background()
+	a := &Adapter{}
+	if err := a.Connect(ctx, types.ConnectionConfig{Database: filepath.Join(t.TempDir(), "restore-rollback.db")}); err != nil {
+		t.Fatalf("连接 SQLite 测试库失败: %v", err)
+	}
+	defer a.Close()
+
+	if err := a.ExecContext(ctx, "CREATE TABLE restore_target (id INTEGER PRIMARY KEY, value TEXT NOT NULL)"); err != nil {
+		t.Fatalf("创建目标表失败: %v", err)
+	}
+	if err := a.ExecContext(ctx, "INSERT INTO restore_target VALUES (1, 'must-survive')"); err != nil {
+		t.Fatalf("写入目标表失败: %v", err)
+	}
+
+	if err := a.RestoreFromBackup(ctx, "_bak_missing_20261229_101112", "restore_target"); err == nil {
+		t.Fatal("备份不存在时恢复应失败")
+	}
+	var value string
+	if err := a.db.QueryRowContext(ctx, "SELECT value FROM restore_target WHERE id=1").Scan(&value); err != nil {
+		t.Fatalf("恢复失败后目标表不可读取: %v", err)
+	}
+	if value != "must-survive" {
+		t.Fatalf("恢复失败后目标表数据被破坏: %q", value)
+	}
+	var foreignKeys int
+	if err := a.db.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
+		t.Fatalf("读取外键开关失败: %v", err)
+	}
+	if foreignKeys != 1 {
+		t.Fatalf("恢复失败后外键检查未重新启用: %d", foreignKeys)
+	}
+}
+
+func TestReadDataPreservesBlobAndGetTriggers(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+
+	if err := a.ExecContext(ctx, `CREATE TABLE binary_data (id INTEGER PRIMARY KEY, payload BLOB NOT NULL)`); err != nil {
+		t.Fatalf("创建 BLOB 测试表失败: %v", err)
+	}
+	want := []byte{0x00, 0xff, 0x80, 0x41}
+	if _, err := a.db.ExecContext(ctx, "INSERT INTO binary_data (id, payload) VALUES (?, ?)", 1, want); err != nil {
+		t.Fatalf("写入 BLOB 测试数据失败: %v", err)
+	}
+	if err := a.ExecContext(ctx, `CREATE TRIGGER binary_data_noop AFTER INSERT ON binary_data BEGIN SELECT 1; END`); err != nil {
+		t.Fatalf("创建测试触发器失败: %v", err)
+	}
+
+	rows, err := a.ReadData(ctx, "binary_data", 0, 10)
+	if err != nil {
+		t.Fatalf("读取 BLOB 数据失败: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("读取到 %d 行，期望 1 行", len(rows))
+	}
+	got, ok := rows[0]["payload"].([]byte)
+	if !ok {
+		t.Fatalf("BLOB 列类型为 %T，期望 []byte", rows[0]["payload"])
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("BLOB 数据不一致: got %v, want %v", got, want)
+	}
+
+	triggers, err := a.GetTriggers(ctx)
+	if err != nil {
+		t.Fatalf("读取触发器失败: %v", err)
+	}
+	if len(triggers) != 1 || triggers[0].Name != "binary_data_noop" {
+		t.Fatalf("触发器读取结果异常: %+v", triggers)
+	}
+}
+
+
+func TestWriteDataRejectsInvalidColumnLists(t *testing.T) {
+	a := newTestAdapter(t)
+	if err := a.ExecContext(context.Background(), "CREATE TABLE write_validation (id INTEGER, value TEXT)"); err != nil {
+		t.Fatalf("创建测试表失败: %v", err)
+	}
+	rows := []types.Row{{"id": int64(1), "value": "one"}}
+	for _, tc := range []struct {
+		name    string
+		columns []string
+	}{
+		{name: "empty", columns: nil},
+		{name: "duplicate", columns: []string{"id", "id"}},
+		{name: "blank", columns: []string{"id", " "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := a.WriteData(context.Background(), "write_validation", tc.columns, rows); err == nil {
+				t.Fatal("WriteData() error = nil, want invalid column list error")
+			}
+		})
+	}
+	count, err := a.GetRowCount(context.Background(), "write_validation")
+	if err != nil {
+		t.Fatalf("读取测试表行数失败: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("无效写入后行数 = %d, want 0", count)
+	}
+}
+
+func TestWriteDataRollsBackEarlierBatchesWhenLaterBatchFails(t *testing.T) {
+	ctx := context.Background()
+	a := newTestAdapter(t)
+	if err := a.ExecContext(ctx, `CREATE TABLE atomic_batch_write (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		t.Fatalf("创建测试表失败: %v", err)
+	}
+	if err := a.ExecContext(ctx, `CREATE TRIGGER reject_late_batch BEFORE INSERT ON atomic_batch_write
+		WHEN NEW.id = 501 BEGIN SELECT RAISE(ABORT, 'injected second-batch failure'); END`); err != nil {
+		t.Fatalf("创建故障注入触发器失败: %v", err)
+	}
+
+	rows := make([]types.Row, 501)
+	for i := range rows {
+		rows[i] = types.Row{"id": int64(i + 1), "value": "value"}
+	}
+	err := a.WriteData(ctx, "atomic_batch_write", []string{"id", "value"}, rows)
+	if err == nil {
+		t.Fatal("第二批写入失败时 WriteData() 应返回错误")
+	}
+	count, countErr := a.GetRowCount(ctx, "atomic_batch_write")
+	if countErr != nil {
+		t.Fatalf("读取回滚后的行数失败: %v", countErr)
+	}
+	if count != 0 {
+		t.Fatalf("第二批失败后仍残留 %d 行，事务应回滚首批写入", count)
 	}
 }

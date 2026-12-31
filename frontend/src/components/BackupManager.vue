@@ -2,6 +2,7 @@
 import { ref, computed, onMounted } from 'vue'
 import {
   Archive,
+  History,
   RotateCcw,
   Trash2,
   RefreshCw,
@@ -30,6 +31,11 @@ interface BackupItem {
 }
 
 const backups = ref<BackupItem[]>([])
+const auditRecords = ref<api.BackupAuditRecord[]>([])
+const auditAction = ref('')
+const auditStatus = ref('')
+const auditLoading = ref(false)
+const auditMessage = ref('')
 const loading = ref(false)
 const actionLoading = ref<string | null>(null) // 正在操作的备份表名
 const message = ref<{ type: 'success' | 'error' | 'info'; text: string } | null>(null)
@@ -49,6 +55,9 @@ async function loadBackups(keepMsg = false) {
         originalName: t.originalName,
         selected: false,
       }))
+      if (result.warning) {
+        message.value = { type: 'info', text: `备份列表已读取，但后续清理出现警告: ${result.warning}` }
+      }
     } else {
       message.value = { type: 'error', text: result.error || '加载备份列表失败' }
     }
@@ -56,6 +65,37 @@ async function loadBackups(keepMsg = false) {
     message.value = { type: 'error', text: e?.message || String(e) }
   } finally {
     loading.value = false
+  }
+}
+
+async function loadAudit() {
+  auditLoading.value = true
+  auditMessage.value = ''
+  try {
+    auditRecords.value = await api.GetBackupAudit(auditAction.value, auditStatus.value)
+  } catch (e: any) {
+    auditMessage.value = e?.message || '读取审计记录失败'
+  } finally {
+    auditLoading.value = false
+  }
+}
+
+async function clearAudit() {
+  if (!auditRecords.value.length) return
+  if (!window.confirm('确定清空全部备份操作审计记录吗？此操作不可撤销。')) return
+  auditLoading.value = true
+  auditMessage.value = ''
+  try {
+    const result = await api.ClearBackupAudit()
+    if (!result.success) throw new Error(result.error || '清空审计记录失败')
+    auditRecords.value = []
+    auditAction.value = ''
+    auditStatus.value = ''
+    auditMessage.value = '审计记录已清空'
+  } catch (e: any) {
+    auditMessage.value = e?.message || '清空审计记录失败'
+  } finally {
+    auditLoading.value = false
   }
 }
 
@@ -77,10 +117,9 @@ async function restoreOne(backup: BackupItem) {
     }
     const result = await api.RestoreTable(req)
     if (result.success) {
-      message.value = {
-        type: 'success',
-        text: `已回滚: ${backup.originalName}（从 ${backup.backupName} 恢复）`,
-      }
+      message.value = result.warning
+        ? { type: 'info', text: `数据已恢复: ${backup.originalName}。但后续清理出现警告: ${result.warning}` }
+        : { type: 'success', text: `已回滚: ${backup.originalName}（从 ${backup.backupName} 恢复）` }
       emit('restored', backup.originalName)
       await loadBackups(true)
     } else {
@@ -90,6 +129,7 @@ async function restoreOne(backup: BackupItem) {
     message.value = { type: 'error', text: e?.message || String(e) }
   } finally {
     actionLoading.value = null
+    await loadAudit()
   }
 }
 
@@ -104,25 +144,30 @@ async function restoreSelected() {
     }
     const result = await api.RestoreAllTables(req)
     const total = selectedBackups.value.length
-    if (result.failedCount === 0) {
-      message.value = {
-        type: 'success',
-        text: `全部回滚成功: ${result.successCount} 张表已恢复`,
-      }
+    const cancelledCount = result.cancelledCount ?? 0
+    const details = [
+      result.failedItems?.length ? `失败: ${result.failedItems.join(', ')}` : '',
+      result.cancelledItems?.length ? `已取消: ${result.cancelledItems.join(', ')}` : '',
+      result.warnings?.length ? `已恢复但清理警告: ${result.warnings.join(', ')}` : '',
+    ].filter(Boolean).join('；')
+    if (result.failedCount === 0 && cancelledCount === 0 && !result.warnings?.length) {
+      message.value = { type: 'success', text: `全部回滚成功: ${result.successCount} 张表已恢复` }
     } else {
       message.value = {
-        type: 'error',
-        text: `回滚 ${result.successCount}/${total} 成功，失败: ${result.failedItems?.join(', ')}`,
+        // 仅取消或清理警告不代表数据恢复失败；只有实际失败项才使用错误态。
+        type: result.failedCount > 0 ? 'error' : 'info',
+        text: `回滚完成 ${result.successCount}/${total} 张，失败 ${result.failedCount} 张，取消 ${cancelledCount} 张。 ${details}`,
       }
     }
-    for (const b of selectedBackups.value) {
-      emit('restored', b.originalName)
+    for (const originalName of result.restoredItems ?? []) {
+      emit('restored', originalName)
     }
     await loadBackups(true)
   } catch (e: any) {
     message.value = { type: 'error', text: e?.message || String(e) }
   } finally {
     actionLoading.value = null
+    await loadAudit()
   }
 }
 
@@ -136,10 +181,15 @@ async function deleteOne(backup: BackupItem) {
     }
     const result = await api.DeleteBackup(req)
     if (result.success) {
-      message.value = {
-        type: 'success',
-        text: `已删除备份表: ${backup.backupName}`,
-      }
+      message.value = result.warning
+        ? {
+            type: 'info',
+            text: `已删除备份表: ${backup.backupName}。但后续清理出现警告: ${result.warning}`,
+          }
+        : {
+            type: 'success',
+            text: `已删除备份表: ${backup.backupName}`,
+          }
       await loadBackups(true)
     } else {
       message.value = { type: 'error', text: result.error || '删除失败' }
@@ -148,10 +198,12 @@ async function deleteOne(backup: BackupItem) {
     message.value = { type: 'error', text: e?.message || String(e) }
   } finally {
     actionLoading.value = null
+    await loadAudit()
   }
 }
 
 onMounted(() => {
+  void loadAudit()
   // 如果有初始备份数据（来自迁移报告），直接展示
   if (props.initialBackups && props.initialBackups.length > 0) {
     backups.value = props.initialBackups.map(b => ({
@@ -248,8 +300,53 @@ onMounted(() => {
       </div>
     </div>
 
+    <!-- 备份操作审计 -->
+    <section class="bm-audit">
+      <div class="bm-audit-heading">
+        <div class="bm-title"><History :size="16" /><span>备份操作记录</span><span class="bm-count">{{ auditRecords.length }} 条</span></div>
+        <div class="bm-audit-actions">
+          <button class="btn btn-ghost btn-sm" @click="loadAudit" :disabled="auditLoading">
+            <Loader2 v-if="auditLoading" :size="13" class="animate-spin" />
+            <RefreshCw v-else :size="13" />刷新
+          </button>
+          <button class="btn btn-ghost btn-sm bm-delete-btn" @click="clearAudit" :disabled="auditLoading || !auditRecords.length">
+            <Trash2 :size="13" />清空
+          </button>
+        </div>
+      </div>
+      <div class="bm-audit-filters">
+        <select v-model="auditAction" @change="loadAudit" aria-label="按操作类型筛选">
+          <option value="">全部操作</option>
+          <option value="restore">恢复备份</option>
+          <option value="restore_batch">批量恢复</option>
+          <option value="delete_backup">删除备份</option>
+        </select>
+        <select v-model="auditStatus" @change="loadAudit" aria-label="按操作结果筛选">
+          <option value="">全部结果</option>
+          <option value="success">成功</option>
+          <option value="warning">成功（有警告）</option>
+          <option value="partial">部分完成</option>
+          <option value="failed">失败</option>
+        </select>
+      </div>
+      <p v-if="auditMessage" class="bm-audit-message">{{ auditMessage }}</p>
+      <div v-if="auditLoading && !auditRecords.length" class="bm-audit-empty">正在加载操作记录…</div>
+      <div v-else-if="!auditRecords.length" class="bm-audit-empty">没有符合条件的操作记录</div>
+      <div v-for="record in auditRecords" :key="record.id" class="bm-audit-item">
+        <div class="bm-audit-main">
+          <strong>{{ record.action === 'delete_backup' ? '删除备份' : record.action === 'restore_batch' ? '批量恢复' : '恢复备份' }}</strong>
+          <span>{{ record.backupName }}</span>
+        </div>
+        <div class="bm-audit-meta">
+          <span>{{ record.databaseType }} · {{ record.host }} · {{ record.database }}</span>
+          <span>{{ new Date(record.createdAt).toLocaleString() }}</span>
+        </div>
+        <div class="bm-audit-result" :class="record.status">{{ record.status === 'success' ? '成功' : record.status === 'warning' ? '成功（有警告）' : record.status === 'partial' ? '部分完成' : '失败' }}<span v-if="record.details"> · {{ record.details }}</span></div>
+      </div>
+    </section>
+
     <!-- 空状态 -->
-    <div class="bm-empty" v-else-if="!loading">
+    <div class="bm-empty" v-if="!hasBackups && !loading">
       <Archive :size="36" class="bm-empty-icon" />
       <p>暂无备份表</p>
       <span>迁移时开启备份后，备份的表会显示在这里</span>
@@ -413,6 +510,86 @@ onMounted(() => {
 .bm-delete-btn:hover {
   background: var(--color-danger-light);
 }
+
+.bm-audit {
+  border-top: 1px solid var(--color-border);
+  padding: 14px 18px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bm-audit-heading,
+.bm-audit-actions,
+.bm-audit-filters {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bm-audit-filters select {
+  min-width: 130px;
+  padding: 6px 9px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: 12px;
+}
+
+.bm-audit-empty,
+.bm-audit-message {
+  padding: 8px 2px;
+  font-size: 12px;
+  color: var(--color-text-tertiary);
+}
+
+.bm-audit-message { color: var(--color-info); }
+
+.bm-audit-item {
+  padding: 9px 10px;
+  border: 1px solid var(--color-border-light);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bm-audit-main,
+.bm-audit-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+}
+
+.bm-audit-main strong {
+  font-size: 12px;
+  color: var(--color-text);
+  flex-shrink: 0;
+}
+
+.bm-audit-main span,
+.bm-audit-meta {
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+  overflow-wrap: anywhere;
+}
+
+.bm-audit-result {
+  font-size: 11px;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.bm-audit-result.success { color: var(--color-success); }
+.bm-audit-result.warning,
+.bm-audit-result.partial { color: var(--color-warning); }
+.bm-audit-result.failed { color: var(--color-danger); }
 
 /* Empty */
 .bm-empty {

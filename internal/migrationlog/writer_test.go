@@ -1,9 +1,13 @@
 package migrationlog
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	types "dbbridge/pkg"
@@ -47,5 +51,86 @@ func TestWriterRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(content, "[ERROR] : 包含\n换行的错误详情") {
 		t.Errorf("无表名/多行错误日志格式不符:\n%s", content)
+	}
+}
+
+func TestWriterFilesAreUniqueAndPrivate(t *testing.T) {
+	first, err := NewWriter()
+	if err != nil {
+		t.Fatalf("创建第一个日志文件失败: %v", err)
+	}
+	defer first.Close()
+
+	second, err := NewWriter()
+	if err != nil {
+		t.Fatalf("创建第二个日志文件失败: %v", err)
+	}
+	defer second.Close()
+
+	if first.Path() == second.Path() {
+		t.Fatalf("并发迁移日志不应复用同一路径: %s", first.Path())
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(first.Path())
+		if err != nil {
+			t.Fatalf("读取日志文件权限失败: %v", err)
+		}
+		if info.Mode().Perm()&0077 != 0 {
+			t.Errorf("日志文件权限过宽: %o，期望仅所有者可访问", info.Mode().Perm())
+		}
+		dirInfo, err := os.Stat(filepath.Dir(first.Path()))
+		if err != nil {
+			t.Fatalf("读取日志目录权限失败: %v", err)
+		}
+		if dirInfo.Mode().Perm()&0077 != 0 {
+			t.Errorf("日志目录权限过宽: %o，期望仅所有者可访问", dirInfo.Mode().Perm())
+		}
+	}
+}
+
+func TestWriterConcurrentWriteAndClose(t *testing.T) {
+	w, err := NewWriter()
+	if err != nil {
+		t.Fatalf("NewWriter 失败: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				w.Write(types.LogEntry{
+					Level:   "INFO",
+					Table:   "concurrent",
+					Message: fmt.Sprintf("worker=%d entry=%d", worker, i),
+				})
+			}
+		}(worker)
+	}
+	go func() {
+		_ = w.Close()
+	}()
+	wg.Wait()
+	if err := w.Close(); err != nil {
+		t.Fatalf("重复 Close 失败: %v", err)
+	}
+}
+
+func TestWriterCloseReturnsPreviouslyObservedWriteFailure(t *testing.T) {
+	w, err := NewWriter()
+	if err != nil {
+		t.Fatalf("NewWriter 失败: %v", err)
+	}
+	writeErr := errors.New("simulated disk write failure")
+	w.mu.Lock()
+	w.writeErr = fmt.Errorf("写入迁移日志失败: %w", writeErr)
+	w.mu.Unlock()
+
+	if err := w.Close(); !errors.Is(err, writeErr) {
+		t.Fatalf("Close() error = %v, want wrapped write failure", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("重复 Close() 应幂等，got %v", err)
 	}
 }

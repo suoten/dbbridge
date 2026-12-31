@@ -9,11 +9,14 @@ package db2
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 )
@@ -162,23 +165,31 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		WHERE TABNAME = UPPER(?) AND `+schemaFilter+`
 		ORDER BY COLSEQ
 	`, append([]any{table}, schemaArgs...)...)
-	if err == nil {
-		var pkCols []string
-		for pkRows.Next() {
-			var colName string
-			pkRows.Scan(&colName)
-			pkCols = append(pkCols, colName)
+	if err != nil {
+		return schema, fmt.Errorf("IBM Db2: query primary key metadata failed: %w", err)
+	}
+	var pkCols []string
+	for pkRows.Next() {
+		var colName string
+		if err := pkRows.Scan(&colName); err != nil {
+			return schema, errors.Join(fmt.Errorf("IBM Db2: scan primary key metadata failed: %w", err), pkRows.Close())
 		}
-		pkRows.Close()
-		if len(pkCols) > 0 {
-			schema.Indexes = append(schema.Indexes, types.IndexMeta{
-				Name: "PRIMARY", Columns: pkCols, IsUnique: true, IsPrimary: true,
-			})
-			for i := range schema.Columns {
-				for _, pk := range pkCols {
-					if strings.EqualFold(schema.Columns[i].Name, pk) {
-						schema.Columns[i].IsPrimaryKey = true
-					}
+		pkCols = append(pkCols, colName)
+	}
+	if err := pkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("IBM Db2: iterate primary key metadata failed: %w", err), pkRows.Close())
+	}
+	if err := pkRows.Close(); err != nil {
+		return schema, fmt.Errorf("IBM Db2: close primary key metadata failed: %w", err)
+	}
+	if len(pkCols) > 0 {
+		schema.Indexes = append(schema.Indexes, types.IndexMeta{
+			Name: "PRIMARY", Columns: pkCols, IsUnique: true, IsPrimary: true,
+		})
+		for i := range schema.Columns {
+			for _, pk := range pkCols {
+				if strings.EqualFold(schema.Columns[i].Name, pk) {
+					schema.Columns[i].IsPrimaryKey = true
 				}
 			}
 		}
@@ -197,29 +208,33 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		AND i.UNIQUERULE != 'P'
 		ORDER BY i.INDNAME, ic.COLSEQ
 	`, table, schemaName, schemaName)
-	if err == nil {
-		idxMap := make(map[string]*types.IndexMeta)
-		var idxOrder []string
-		for idxRows.Next() {
-			var idxName, colName, uniqueRule string
-			if err := idxRows.Scan(&idxName, &colName, &uniqueRule); err != nil {
-				break
-			}
-			if _, ok := idxMap[idxName]; !ok {
-				idxMap[idxName] = &types.IndexMeta{
-					Name:     idxName,
-					IsUnique: uniqueRule == "U",
-				}
-				idxOrder = append(idxOrder, idxName)
-			}
-			idxMap[idxName].Columns = append(idxMap[idxName].Columns, colName)
-		}
-		idxRows.Close()
-		for _, name := range idxOrder {
-			schema.Indexes = append(schema.Indexes, *idxMap[name])
-		}
+	if err != nil {
+		return schema, fmt.Errorf("IBM Db2: query secondary index metadata failed: %w", err)
 	}
-
+	idxMap := make(map[string]*types.IndexMeta)
+	var idxOrder []string
+	for idxRows.Next() {
+		var idxName, colName, uniqueness string
+		if err := idxRows.Scan(&idxName, &colName, &uniqueness); err != nil {
+			return schema, errors.Join(fmt.Errorf("IBM Db2: scan secondary index metadata failed: %w", err), idxRows.Close())
+		}
+		if _, ok := idxMap[idxName]; !ok {
+			idxMap[idxName] = &types.IndexMeta{
+				Name: idxName, IsUnique: uniqueness == "U",
+			}
+			idxOrder = append(idxOrder, idxName)
+		}
+		idxMap[idxName].Columns = append(idxMap[idxName].Columns, colName)
+	}
+	if err := idxRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("IBM Db2: iterate secondary index metadata failed: %w", err), idxRows.Close())
+	}
+	if err := idxRows.Close(); err != nil {
+		return schema, fmt.Errorf("IBM Db2: close secondary index metadata failed: %w", err)
+	}
+	for _, name := range idxOrder {
+		schema.Indexes = append(schema.Indexes, *idxMap[name])
+	}
 	// 获取外键
 	fkRows, err := a.db.QueryContext(ctx, `
 		SELECT r.CONSTNAME, k.COLNAME, r.REFTABNAME, rk.COLNAME,
@@ -230,35 +245,40 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		WHERE r.TABNAME = UPPER(?) AND r.TABSCHEMA = CASE WHEN ? = '' THEN CURRENT SCHEMA ELSE UPPER(?) END
 		ORDER BY r.CONSTNAME, k.COLSEQ
 	`, table, schemaName, schemaName)
-	if err == nil {
-		fkMap := make(map[string]*types.ForeignKeyMeta)
-		var fkOrder []string
-		for fkRows.Next() {
-			var cname, colName, refTable, refCol string
-			var onDel, onUpd sql.NullString
-			if err := fkRows.Scan(&cname, &colName, &refTable, &refCol, &onDel, &onUpd); err != nil {
-				break
-			}
-			if _, ok := fkMap[cname]; !ok {
-				fk := &types.ForeignKeyMeta{Name: cname, RefTable: refTable}
-				if onDel.Valid {
-					fk.OnDelete = strings.ToLower(onDel.String)
-				}
-				if onUpd.Valid {
-					fk.OnUpdate = strings.ToLower(onUpd.String)
-				}
-				fkMap[cname] = fk
-				fkOrder = append(fkOrder, cname)
-			}
-			fkMap[cname].Columns = append(fkMap[cname].Columns, colName)
-			fkMap[cname].RefColumns = append(fkMap[cname].RefColumns, refCol)
-		}
-		fkRows.Close()
-		for _, name := range fkOrder {
-			schema.ForeignKeys = append(schema.ForeignKeys, *fkMap[name])
-		}
+	if err != nil {
+		return schema, fmt.Errorf("IBM Db2: query foreign key metadata failed: %w", err)
 	}
-
+	fkMap := make(map[string]*types.ForeignKeyMeta)
+	var fkOrder []string
+	for fkRows.Next() {
+		var cname, colName, refTable, refCol string
+		var onDel, onUpd sql.NullString
+		if err := fkRows.Scan(&cname, &colName, &refTable, &refCol, &onDel, &onUpd); err != nil {
+			return schema, errors.Join(fmt.Errorf("IBM Db2: scan foreign key metadata failed: %w", err), fkRows.Close())
+		}
+		if _, ok := fkMap[cname]; !ok {
+			fk := &types.ForeignKeyMeta{Name: cname, RefTable: refTable}
+			if onDel.Valid {
+				fk.OnDelete = strings.ToLower(onDel.String)
+			}
+			if onUpd.Valid {
+				fk.OnUpdate = strings.ToLower(onUpd.String)
+			}
+			fkMap[cname] = fk
+			fkOrder = append(fkOrder, cname)
+		}
+		fkMap[cname].Columns = append(fkMap[cname].Columns, colName)
+		fkMap[cname].RefColumns = append(fkMap[cname].RefColumns, refCol)
+	}
+	if err := fkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("IBM Db2: iterate foreign key metadata failed: %w", err), fkRows.Close())
+	}
+	if err := fkRows.Close(); err != nil {
+		return schema, fmt.Errorf("IBM Db2: close foreign key metadata failed: %w", err)
+	}
+	for _, name := range fkOrder {
+		schema.ForeignKeys = append(schema.ForeignKeys, *fkMap[name])
+	}
 	// 获取 CHECK 约束
 	checkRows, err := a.db.QueryContext(ctx, `
 		SELECT c.CONSTNAME, c.TEXT
@@ -266,18 +286,27 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		WHERE c.TABNAME = UPPER(?) AND c.TABSCHEMA = CASE WHEN ? = '' THEN CURRENT SCHEMA ELSE UPPER(?) END
 		ORDER BY c.CONSTNAME
 	`, table, schemaName, schemaName)
-	if err == nil {
-		for checkRows.Next() {
-			var name string
-			var def sql.NullString
-			if err := checkRows.Scan(&name, &def); err == nil && def.Valid {
-				schema.Checks = append(schema.Checks, types.CheckMeta{
-					Name:       name,
-					Definition: def.String,
-				})
-			}
+	if err != nil {
+		return schema, fmt.Errorf("IBM Db2: query CHECK constraint metadata failed: %w", err)
+	}
+	for checkRows.Next() {
+		var name string
+		var def sql.NullString
+		if err := checkRows.Scan(&name, &def); err != nil {
+			return schema, errors.Join(fmt.Errorf("IBM Db2: scan CHECK constraint metadata failed: %w", err), checkRows.Close())
 		}
-		checkRows.Close()
+		if def.Valid {
+			schema.Checks = append(schema.Checks, types.CheckMeta{
+				Name:       name,
+				Definition: def.String,
+			})
+		}
+	}
+	if err := checkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("IBM Db2: iterate CHECK constraint metadata failed: %w", err), checkRows.Close())
+	}
+	if err := checkRows.Close(); err != nil {
+		return schema, fmt.Errorf("IBM Db2: close CHECK constraint metadata failed: %w", err)
 	}
 
 	return schema, nil
@@ -320,21 +349,80 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	}
 	return qualifiedBackup, nil
 }
-
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	exists, _ := a.TableExists(ctx, originalName)
-	if exists {
-		_, err := a.db.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(originalName)))
-		if err != nil {
-			return fmt.Errorf("IBM Db2: drop current table during restore failed: %w", err)
+	if backupName == originalName {
+		return fmt.Errorf("IBM Db2: backup table and restore target must be different: %q", originalName)
+	}
+	backupSchema, _ := types.SplitQualified(backupName)
+	targetSchema, _ := types.SplitQualified(originalName)
+	if !strings.EqualFold(backupSchema, targetSchema) {
+		return fmt.Errorf("IBM Db2: backup table %s and restore target %s must be in the same schema", backupName, originalName)
+	}
+
+	rollbackBare := db2RollbackTableName(originalName)
+	rollbackName := rollbackBare
+	if targetSchema != "" {
+		rollbackName = targetSchema + "." + rollbackBare
+	}
+	rollbackExists, err := a.TableExists(ctx, rollbackName)
+	if err != nil {
+		return fmt.Errorf("IBM Db2: check recovery table %s failed: %w", rollbackName, err)
+	}
+
+	backupExists, err := a.TableExists(ctx, backupName)
+	if err != nil {
+		return fmt.Errorf("IBM Db2: check backup table %s failed: %w", backupName, err)
+	}
+	if !backupExists {
+		if rollbackExists {
+			return fmt.Errorf("IBM Db2: backup table %s is missing but recovery table %s remains; inspect target %s before retrying or removing the recovery table", backupName, rollbackName, originalName)
+		}
+		return fmt.Errorf("IBM Db2: backup table %s does not exist; target %s was not changed", backupName, originalName)
+	}
+
+	targetExists, err := a.TableExists(ctx, originalName)
+	if err != nil {
+		return fmt.Errorf("IBM Db2: check restore target %s failed: %w", originalName, err)
+	}
+	if rollbackExists && targetExists {
+		return fmt.Errorf("IBM Db2: recovery table %s and target %s both exist; refusing to overwrite either table during recovery", rollbackName, originalName)
+	}
+
+	if targetExists {
+		if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(originalName), escapeIdent(rollbackBare))); err != nil {
+			return fmt.Errorf("IBM Db2: preserve existing target %s before restore failed: %w", originalName, err)
+		}
+		rollbackExists = true
+	}
+
+	if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(backupName), escapeIdent(qualifyBare(originalName)))); err != nil {
+		if rollbackExists {
+			// The caller may have cancelled after the original table was renamed.
+			// Do not let that cancellation prevent the bounded rollback attempt.
+			restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, restoreErr := a.db.ExecContext(restoreCtx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(rollbackName), escapeIdent(qualifyBare(originalName))))
+			cancel()
+			if restoreErr != nil {
+				return errors.Join(
+					fmt.Errorf("IBM Db2: promote backup %s failed: %w", backupName, err),
+					fmt.Errorf("IBM Db2: restoring previous target also failed: %w; previous target remains at %s", restoreErr, rollbackName),
+				)
+			}
+		}
+		return fmt.Errorf("IBM Db2: promote backup %s to %s failed; previous target was preserved: %w", backupName, originalName, err)
+	}
+
+	if rollbackExists {
+		if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(rollbackName))); err != nil {
+			return &types.RestoreCommittedError{Err: fmt.Errorf("IBM Db2: restore succeeded, but previous target cleanup failed; previous target remains at %s: %w", rollbackName, err)}
 		}
 	}
-	// RENAME 目标侧用裸表名（留在原 schema）
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(backupName), escapeIdent(qualifyBare(originalName))))
-	if err != nil {
-		return fmt.Errorf("IBM Db2: restore backup failed: %w", err)
-	}
 	return nil
+}
+
+func db2RollbackTableName(originalName string) string {
+	sum := sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(originalName))))
+	return fmt.Sprintf("DBB_RC_%x", sum[:8])
 }
 
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
@@ -445,6 +533,12 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 }
 
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
+		return nil, fmt.Errorf("IBM Db2: 分页参数无效: %w", err)
+	}
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("IBM Db2: get schema failed: %w", err)
@@ -456,6 +550,9 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 }
 
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("IBM Db2: get schema failed: %w", err)
@@ -633,16 +730,16 @@ func (a *Adapter) scanRows(ctx context.Context, query string, args []any, cols [
 	if err != nil {
 		return nil, fmt.Errorf("IBM Db2: get column types failed: %w", err)
 	}
-isBinary := make([]bool, len(cols))
-for i, ct := range colTypes {
-if i >= len(cols) {
-break
-}
-typeStr := strings.ToUpper(ct.DatabaseTypeName())
-isBinary[i] = strings.Contains(typeStr, "BLOB") ||
-strings.Contains(typeStr, "BINARY") ||
-strings.Contains(typeStr, "VARBINARY")
-}
+	isBinary := make([]bool, len(cols))
+	for i, ct := range colTypes {
+		if i >= len(cols) {
+			break
+		}
+		typeStr := strings.ToUpper(ct.DatabaseTypeName())
+		isBinary[i] = strings.Contains(typeStr, "BLOB") ||
+			strings.Contains(typeStr, "BINARY") ||
+			strings.Contains(typeStr, "VARBINARY")
+	}
 
 	var result []types.Row
 	for rows.Next() {
@@ -705,6 +802,9 @@ func escapeIdent(name string) string {
 // RID() 返回 BIGINT，Go 侧 int64 直接回传比较参数，类型往返无损。
 // 返回的每行包含 _physrowid 列，编排器用它推进游标并在写入前移除。
 func (a *Adapter) ReadDataByPhysicalRowID(ctx context.Context, tableName string, lastRowID any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("IBM Db2: 获取表结构失败: %w", err)
@@ -740,16 +840,16 @@ func (a *Adapter) ReadDataByPhysicalRowID(ctx context.Context, tableName string,
 	if err != nil {
 		return nil, fmt.Errorf("IBM Db2: get column types failed: %w", err)
 	}
-isBinary := make([]bool, len(colNames))
-for i, ct := range colTypes {
-if i >= len(colNames) {
-break
-}
-typeStr := strings.ToUpper(ct.DatabaseTypeName())
-isBinary[i] = strings.Contains(typeStr, "BLOB") ||
-strings.Contains(typeStr, "BINARY") ||
-strings.Contains(typeStr, "VARBINARY")
-}
+	isBinary := make([]bool, len(colNames))
+	for i, ct := range colTypes {
+		if i >= len(colNames) {
+			break
+		}
+		typeStr := strings.ToUpper(ct.DatabaseTypeName())
+		isBinary[i] = strings.Contains(typeStr, "BLOB") ||
+			strings.Contains(typeStr, "BINARY") ||
+			strings.Contains(typeStr, "VARBINARY")
+	}
 
 	var result []types.Row
 	for rows.Next() {

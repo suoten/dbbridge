@@ -19,6 +19,7 @@ NC='\033[0m' # No Color
 APP_NAME="DBBridge"
 APP_USER="dbbridge"
 APP_DIR="/opt/dbbridge"
+DATA_DIR="/var/lib/dbbridge"
 APP_BIN="${APP_DIR}/dbbridge"
 PID_FILE="/var/run/dbbridge.pid"
 LOG_DIR="/var/log/dbbridge"
@@ -26,6 +27,10 @@ LOG_FILE="${LOG_DIR}/dbbridge.log"
 WORK_DIR="/opt/dbbridge"
 DEFAULT_PORT=8989
 WEB_PORT="${DBBRIDGE_PORT:-$DEFAULT_PORT}"
+if ! [[ "$WEB_PORT" =~ ^[0-9]{1,5}$ ]] || (( WEB_PORT < 1 || WEB_PORT > 65535 )); then
+    echo "DBBRIDGE_PORT 必须是 1-65535 之间的整数" >&2
+    exit 1
+fi
 REPO_URL="${REPO_URL:-}"
 BRANCH="${BRANCH:-master}"
 
@@ -110,32 +115,38 @@ install_dependencies() {
     info "基础依赖安装完成"
 }
 
-# 检查或安装 Go
+# 检查或安装 Go（项目 go.mod 要求 Go 1.25.0+）
 ensure_go() {
+    local installed=""
     if command -v go &>/dev/null; then
-        local ver
-        ver=$(go version 2>/dev/null | grep -oP 'go\K[0-9]+\.[0-9]+')
-        info "已安装 Go，版本: go${ver}"
-        return 0
+        installed=$(go version 2>/dev/null | sed -E 's/.* go([0-9]+\.[0-9]+).*/\1/')
+        local major minor
+        major="${installed%%.*}"
+        minor="${installed#*.}"
+        if [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] && (( major > 1 || (major == 1 && minor >= 25) )); then
+            info "已安装 Go，版本: $(go version)"
+            return 0
+        fi
+        warn "当前 Go 版本过低（$installed），项目要求 Go 1.25.0+，正在升级..."
+    else
+        warn "未检测到 Go，正在安装 Go 1.25.0..."
     fi
-    warn "未检测到 Go，正在安装 Go 1.21..."
-    local go_ver="1.21.6"
+    local go_ver="1.25.0"
     local arch
     arch=$(uname -m)
     case "$arch" in
-        x86_64)  arch="amd64" ;;
+        x86_64) arch="amd64" ;;
         aarch64) arch="arm64" ;;
         *) fatal "不支持的架构: $arch" ;;
     esac
-    local url="https://golang.google.cn/dl/go${go_ver}.linux-${arch}.tar.gz"
+    local url="https://go.dev/dl/go${go_ver}.linux-${arch}.tar.gz"
     info "下载 Go: $url"
     wget -q -O /tmp/go.tar.gz "$url"
     rm -rf /usr/local/go
     tar -C /usr/local -xzf /tmp/go.tar.gz
     rm -f /tmp/go.tar.gz
-    export PATH=$PATH:/usr/local/go/bin
-    # 写入 profile
-    grep -q '/usr/local/go/bin' /etc/profile || echo 'export PATH=$PATH:/usr/local/go/bin' >> /etc/profile
+    export PATH=/usr/local/go/bin:$PATH
+    grep -q '/usr/local/go/bin' /etc/profile || echo 'export PATH=/usr/local/go/bin:$PATH' >> /etc/profile
     info "Go 安装完成: $(go version)"
 }
 
@@ -167,21 +178,6 @@ ensure_node() {
     info "Node.js 安装完成: $(node --version)"
 }
 
-# 检查或安装 Wails CLI
-ensure_wails() {
-    if command -v wails &>/dev/null; then
-        info "已安装 Wails CLI: $(wails version 2>/dev/null || echo 'installed')"
-        return 0
-    fi
-    warn "未检测到 Wails CLI，正在安装..."
-    export GOPROXY=https://goproxy.cn,direct
-    go install github.com/wailsapp/wails/v2/cmd/wails@v2.10.1 2>/dev/null || \
-        go install github.com/wailsapp/wails/v2/cmd/wails@latest 2>/dev/null
-    export PATH=$PATH:$(go env GOPATH)/bin
-    grep -q '$(go env GOPATH)/bin' /etc/profile || \
-        echo 'export PATH=$PATH:$(go env GOPATH)/bin' >> /etc/profile 2>/dev/null || true
-    info "Wails CLI 安装完成"
-}
 
 # 创建专用用户
 create_user() {
@@ -201,7 +197,7 @@ build_from_source() {
         rm -rf "$src_dir"
         git clone --depth 1 -b "$BRANCH" "$REPO_URL" "$src_dir" 2>/dev/null || \
             git clone --depth 1 "$REPO_URL" "$src_dir"
-    elif [[ -d "$(pwd)/go.mod" ]]; then
+    elif [[ -f "$(pwd)/go.mod" ]]; then
         info "使用当前目录源码"
         src_dir="$(pwd)"
     else
@@ -209,31 +205,23 @@ build_from_source() {
     fi
 
     cd "$src_dir"
-    info "安装前端依赖..."
-    cd frontend && npm install --legacy-peer-deps 2>/dev/null || npm install 2>/dev/null || true
-    cd "$src_dir"
-
+    info "安装前端依赖（严格使用 lockfile）..."
+    cd "$src_dir/frontend"
+    npm ci --legacy-peer-deps
     info "构建前端资源..."
-    cd frontend && npm run build 2>/dev/null || true
+    rm -rf dist
+    npm run build
+    [[ -s dist/index.html ]] || fatal "前端构建完成但 dist/index.html 不存在"
     cd "$src_dir"
 
     info "编译 Go 后端（headless 模式）..."
     export GOPROXY=https://goproxy.cn,direct
-    # 在 Linux 服务器上以 headless 模式编译（无 GUI 依赖）
-    CGO_ENABLED=1 wails build -tags webserver -ldflags "-s -w" 2>/dev/null || \
-        CGO_ENABLED=1 go build -tags webserver -ldflags "-s -w" -o "dbbridge" . 2>/dev/null || \
-        CGO_ENABLED=0 go build -ldflags "-s -w" -o "dbbridge" .
+    # Web 服务无需 Wails/GTK 桌面运行时，使用纯 Go 构建。
+    CGO_ENABLED=0 go build -ldflags "-s -w" -o "$src_dir/dbbridge" .
 
-    if [[ ! -f "$src_dir/build/bin/DBBridge" && ! -f "$src_dir/dbbridge" ]]; then
-        fatal "构建失败，请检查日志"
-    fi
+    [[ -s "$src_dir/dbbridge" ]] || fatal "Go 构建未生成有效二进制文件"
 
-    local built_bin
-    if [[ -f "$src_dir/build/bin/DBBridge" ]]; then
-        built_bin="$src_dir/build/bin/DBBridge"
-    else
-        built_bin="$src_dir/dbbridge"
-    fi
+    local built_bin="$src_dir/dbbridge"
 
     info "构建成功: $built_bin"
 
@@ -289,7 +277,10 @@ Type=simple
 User=${APP_USER}
 Group=${APP_USER}
 WorkingDirectory=${WORK_DIR}
-ExecStart=${APP_BIN} --web --port ${WEB_PORT}
+User=${APP_USER}
+Group=${APP_USER}
+Environment=XDG_CONFIG_HOME=${DATA_DIR}
+ExecStart=${APP_BIN} --web --host 127.0.0.1 --port ${WEB_PORT}
 ExecStop=/bin/kill -TERM \$MAINPID
 Restart=on-failure
 RestartSec=5
@@ -305,13 +296,14 @@ NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=true
 PrivateTmp=true
+ReadWritePaths=${DATA_DIR} ${LOG_DIR} ${APP_DIR}
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-    mkdir -p "$LOG_DIR"
-    chown -R "$APP_USER":"$APP_USER" "$LOG_DIR" "$APP_DIR" "$WORK_DIR"
+    mkdir -p "$LOG_DIR" "$DATA_DIR"
+    chown -R "$APP_USER":"$APP_USER" "$LOG_DIR" "$APP_DIR" "$WORK_DIR" "$DATA_DIR"
 
     systemctl daemon-reload
     systemctl enable dbbridge
@@ -323,7 +315,7 @@ start_service() {
     info "启动 DBBridge 服务..."
     systemctl start dbbridge 2>/dev/null || {
         warn "systemd 启动失败，尝试直接运行..."
-        nohup "$APP_BIN" --web --port "$WEB_PORT" >> "$LOG_FILE" 2>&1 &
+        nohup "$APP_BIN" --web --host 127.0.0.1 --port "$WEB_PORT" >> "$LOG_FILE" 2>&1 &
         echo $! > "$PID_FILE"
     }
     sleep 2
@@ -334,33 +326,16 @@ start_service() {
     fi
 }
 
-# 配置防火墙
-setup_firewall() {
-    info "配置防火墙..."
-    if command -v ufw &>/dev/null; then
-        ufw allow ${WEB_PORT}/tcp >/dev/null 2>&1 || true
-        info "ufw: 已放行端口 ${WEB_PORT}/tcp"
-    elif command -v firewall-cmd &>/dev/null; then
-        firewall-cmd --permanent --add-port=${WEB_PORT}/tcp >/dev/null 2>&1 || true
-        firewall-cmd --reload >/dev/null 2>&1 || true
-        info "firewalld: 已放行端口 ${WEB_PORT}/tcp"
-    else
-        warn "未检测到防火墙工具，请手动放行端口 ${WEB_PORT}/tcp"
-    fi
-}
 
 # 打印安装结果
 print_result() {
-    local server_ip
-    server_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    [[ -z "$server_ip" ]] && server_ip="服务器IP"
-
     echo
     echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo -e "${GREEN}  ${BOLD}✅ DBBridge 安装部署完成！${NC}"
     echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo
-    echo -e "  ${BOLD}访问地址:${NC}  http://${server_ip}:${WEB_PORT}"
+    echo -e "  ${BOLD}本机访问:${NC}  http://127.0.0.1:${WEB_PORT}"
+    echo -e "  ${YELLOW}安全提示:${NC} 服务仅监听本机回环地址，请通过 Nginx/宝塔反向代理访问。不要直接开放 ${WEB_PORT} 端口。"
     echo -e "  ${BOLD}安装目录:${NC}  ${APP_DIR}"
     echo -e "  ${BOLD}配置文件:${NC}  ${APP_DIR}/config.yaml"
     echo -e "  ${BOLD}日志文件:${NC}  ${LOG_FILE}"
@@ -389,29 +364,32 @@ main() {
     print_banner
     check_root
 
-    step 1 "环境检查与依赖安装"
-    install_dependencies
-    ensure_go
-    ensure_node
-    ensure_wails
-
-    step 2 "创建系统用户"
-    create_user
-
-    step 3 "编译构建 DBBridge"
+    step 1 "检查安装来源"
     if [[ -n "$DOWNLOAD_URL" ]]; then
         download_binary
+    elif [[ -f "$(pwd)/dbbridge" || -f "$(pwd)/DBBridge" ]]; then
+        local_binary="$(pwd)/dbbridge"
+        [[ -f "$local_binary" ]] || local_binary="$(pwd)/DBBridge"
+        info "检测到发布包中的预编译二进制: $local_binary"
+        mkdir -p "$APP_DIR"
+        install -m 0755 "$local_binary" "$APP_BIN"
     else
+        step 2 "环境检查与依赖安装"
+        install_dependencies
+        ensure_go
+        ensure_node
         build_from_source
     fi
+
+    step 3 "创建专用用户"
+    create_user
 
     step 4 "配置 systemd 服务"
     setup_systemd
 
-    step 5 "配置防火墙"
-    setup_firewall
+    # 不开放后端端口：Web 服务默认只绑定 127.0.0.1，由反向代理对外提供访问。
 
-    step 6 "启动服务"
+    step 5 "启动服务"
     start_service
 
     print_result
@@ -435,14 +413,14 @@ case "${1:-}" in
         echo "DBBridge 一键安装部署脚本"
         echo ""
         echo "用法:"
-        echo "  sudo bash install.sh            # 从当前目录源码编译安装"
+        echo "  sudo bash install.sh            # 安装当前发布包二进制或从源码编译"
         echo "  sudo bash install.sh -u         # 卸载 DBBridge"
         echo ""
         echo "环境变量:"
         echo "  DOWNLOAD_URL=xxx  下载预编译二进制（跳过编译）"
         echo "  REPO_URL=xxx      从 Git 仓库克隆源码编译"
         echo "  BRANCH=xxx        指定 Git 分支（默认 master）"
-        echo "  DBBRIDGE_PORT=xxx 指定服务端口（默认 8989）"
+        echo "  DBBRIDGE_PORT=xxx 指定本机服务端口（默认 8989）"
         ;;
     *)
         main "$@"

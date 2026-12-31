@@ -204,7 +204,7 @@ POST /api/connstr                连接串生成 {ConnectionConfig}
 
 ### 方式一：Windows 用户（最简单）
 
-1. 从 [Releases](https://github.com/suoten/dbbridge/releases) 下载 `dbbridge-2.0.0-windows-amd64.zip`
+1. 从 [Releases](https://github.com/suoten/dbbridge/releases) 下载最新版本的 `windows-amd64` 安装包
 2. 解压后双击 `dbbridge.exe`
 3. 填写源库和目标库的连接信息
 4. 点击"开始迁移"——完成！
@@ -226,21 +226,20 @@ POST /api/connstr                连接串生成 {ConnectionConfig}
 **最简单的方式**——下载发布包，解压，运行 install.sh：
 
 ```bash
-# 1. 下载发布包（x86_64 服务器）
-wget https://github.com/suoten/dbbridge/releases/latest/download/dbbridge-2.0.0-linux-amd64.zip
+# 1. 在浏览器打开 Releases 页面，下载与你的 CPU 架构匹配的 Linux 包：
+#    dbbridge-<版本号>-linux-amd64.zip 或 dbbridge-<版本号>-linux-arm64.zip
+# https://github.com/suoten/dbbridge/releases
 
-# ARM64 服务器（鲲鹏/飞腾/Kylin）:
-# wget https://github.com/suoten/dbbridge/releases/latest/download/dbbridge-2.0.0-linux-arm64.zip
-
-# 2. 解压
-unzip dbbridge-2.0.0-linux-amd64.zip
+# 2. 解压（将文件名替换为实际下载的版本）
+unzip dbbridge-<版本号>-linux-amd64.zip
+cd dbbridge-<版本号>-linux-amd64
 
 # 3. 运行安装脚本
 sudo bash install.sh
 ```
 
 安装完成后：
-- 🌐 Web 界面：`http://服务器IP:8989`
+- 🌐 本机 Web 界面：`http://127.0.0.1:8989`（后端默认仅监听回环地址，不直接暴露公网）
 - 📂 安装目录：`/opt/dbbridge`
 - 📋 日志文件：`/var/log/dbbridge/dbbridge.log`
 - 🔄 服务管理：`systemctl start/stop/restart dbbridge`
@@ -276,9 +275,21 @@ curl -fsSL <your-download-url>/install.sh | DBBRIDGE_PORT=9000 sudo bash
 
 </details>
 
+### Web 服务监听与认证（重要）
+
+`--web` 默认只绑定 `127.0.0.1`，适合与本机 Nginx 反向代理配合使用。若确需直接监听公网网卡，必须同时提供用户名和密码：
+
+```bash
+DBBRIDGE_WEB_USER=admin \
+DBBRIDGE_WEB_PASSWORD='请替换为足够长的随机密码' \
+./dbbridge --web --host 0.0.0.0 --port 8989
+```
+
+远程监听缺少任一认证变量时，DBBridge 会拒绝启动；只设置其中一个变量也会拒绝启动。Basic Auth 会保护 Web 页面和全部 API（包括健康检查）。生产环境请使用 HTTPS，不要通过明文 HTTP 传输数据库连接凭据。
+
 ### 方式四：宝塔面板部署 + 反向代理
 
-如果你使用**宝塔面板**管理服务器，DBBridge 提供了一键反向代理配置脚本：
+如果你使用**宝塔面板**管理服务器，DBBridge 提供了一键反向代理配置脚本。安装器会让后端只监听 `127.0.0.1`，请通过 Nginx 反向代理访问；不要直接把 8989 端口暴露到公网：
 
 ```bash
 # 1. 先安装 DBBridge（见方式三）
@@ -327,7 +338,8 @@ location / {
 
 3. **保存 → 重启 Nginx**
 
-4. **（可选）申请 SSL 证书**：站点设置 → SSL → Let's Encrypt → 申请
+4. **启用访问认证**（`baota-proxy.sh` 会交互创建账号；手动配置时）：在 Nginx `server` 块内添加 `auth_basic "DBBridge";` 与 `auth_basic_user_file /etc/nginx/.htpasswd-dbbridge;`，并使用 `htpasswd -cB /etc/nginx/.htpasswd-dbbridge <用户名>` 创建账号（需要 `apache2-utils`/`httpd-tools`）。
+5. **（建议）申请 SSL 证书**：站点设置 → SSL → Let's Encrypt → 申请
 
 </details>
 
@@ -335,45 +347,33 @@ location / {
 
 ---
 
-## 🖥️ 打包发布（make-release.ps1）
+## 🖥️ 自动化跨平台发布
 
-如果你是开发者，需要自行打包发布多平台版本，使用 `make-release.ps1` 一键搞定：
+正式版本通过 GitHub Actions 自动构建并发布。维护者在确认目标提交的 CI 全部通过、版本号和变更日志无误后，推送形如 `vX.Y.Z` 的 Git 标签：
 
-```powershell
-# 默认版本号 2.0.0
-powershell -ExecutionPolicy Bypass -File make-release.ps1
-
-# 指定版本号
-powershell -ExecutionPolicy Bypass -File make-release.ps1 -Version 2.0.0
+```bash
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
-脚本会自动完成：
-1. **构建前端**（Vue3 → `frontend/dist/`）
-2. **编译多平台二进制**
-   - Linux amd64/arm64：`CGO_ENABLED=0` 纯 Go 交叉编译（headless Web 模式，无需 GCC）
-   - Windows amd64：`wails build`（完整桌面应用，含 WebView2 前端资源）
-3. **打包发布 zip**
-   - Linux 包：二进制 + install.sh + uninstall.sh + baota-proxy.sh + baota-nginx.conf + README.md
-   - Windows 包：DBBridge.exe + README.md + appicon.png
-4. **生成 SHA256 校验文件**
+发布工作流会构建并上传以下资产：
 
-产物在 `release/` 目录下：
-```
-release/
-├── dbbridge-2.0.0-linux-amd64.zip
-├── dbbridge-2.0.0-linux-arm64.zip
-├── dbbridge-2.0.0-windows-amd64.zip
-└── checksums.txt
-```
+| 平台/用途 | 发布文件 |
+|---|---|
+| Linux x86_64 服务器 | `dbbridge-vX.Y.Z-linux-amd64.zip` |
+| Linux ARM64 服务器 | `dbbridge-vX.Y.Z-linux-arm64.zip` |
+| Windows x64 桌面应用 | `dbbridge-vX.Y.Z-windows-amd64.zip` |
+| macOS Universal 桌面应用 | `dbbridge-vX.Y.Z-macos-universal.zip` |
+| 完整性校验 | `checksums.txt`（SHA256） |
 
-> **为什么 Linux 不需要 CGO？** DBBridge 使用 `modernc.org/sqlite`（纯 Go 实现的 SQLite），
-> 不依赖任何 C 库，因此 Linux 版可以 `CGO_ENABLED=0` 交叉编译，无需安装 GCC。
->
-> **Windows 版为什么用 wails build？** Wails 桌面应用依赖 WebView2 运行时，
-> `wails build` 会生成包含前端资源的完整桌面应用。用户机器需要安装 WebView2 运行时
-> （Windows 10/11 通常已内置，若未安装可从[微软官网](https://developer.microsoft.com/microsoft-edge/webview2/)下载）。
+所有平台构建成功后才会创建/更新 GitHub Release。任何一个平台构建失败，发布步骤都会被阻止。macOS 包当前是未签名构建；首次打开时如遇 Gatekeeper 提示，请按 macOS 安全设置允许或使用已签名/公证版本（签名与公证尚未纳入自动发布）。
+
+本地开发者仍可在 Windows 环境使用 `make-release.ps1` 构建 Linux amd64/arm64 服务器包和 Windows 桌面包；该脚本不生成 macOS 包，也不负责上传 GitHub Release。正式四平台发布请使用上述标签工作流。
+
+> Linux 服务器包使用 `CGO_ENABLED=0` 构建，SQLite 使用纯 Go 实现；安装包内含二进制、安装/卸载脚本及宝塔 Nginx 辅助文件。
 
 ---
+
 
 ## 🔧 从源码构建（开发模式）
 
@@ -384,8 +384,8 @@ release/
 | 工具 | 版本 | 说明 |
 |------|------|------|
 | **Go** | 1.25+ | 后端语言 |
-| **Node.js** | 18+ | 前端构建 |
-| **Wails CLI** | v2.10+ | 桌面框架（开发模式用） |
+| **Node.js** | 22+ | 前端构建 |
+| **Wails CLI** | v2.15.0 | 桌面框架（开发模式用） |
 
 > **无需 GCC/CMake** — DBBridge 使用纯 Go SQLite，不需要 CGO 编译。
 
@@ -397,7 +397,7 @@ git clone https://github.com/suoten/dbbridge.git
 cd dbbridge
 
 # 2. 安装 Wails CLI
-go install github.com/wailsapp/wails/v2/cmd/wails@latest
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
 
 # 3. 开发模式（热重载）
 wails dev
@@ -629,9 +629,7 @@ xattr -cr /Applications/DBBridge.app
 
 ```bash
 # 正确流程
-wget <download-url>/dbbridge-2.0.0-linux-amd64.zip
-unzip dbbridge-2.0.0-linux-amd64.zip
-cd dbbridge-2.0.0-linux-amd64
+从 GitHub Releases 下载与你架构匹配的 Linux ZIP 包，解压后进入解压目录
 sudo bash install.sh
 ```
 
@@ -719,7 +717,7 @@ wails dev
 wails build
 
 # 打包多平台发布包（Windows PowerShell）
-powershell -ExecutionPolicy Bypass -File make-release.ps1 -Version 2.0.0
+powershell -ExecutionPolicy Bypass -File make-release.ps1 -Version <版本号>
 ```
 
 ---

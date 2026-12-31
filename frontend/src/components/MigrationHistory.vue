@@ -30,7 +30,10 @@ interface TableReport {
   rows: number
   status: string
   error?: string
+  rollbackError?: string
   duration: string
+  backupTable?: string
+  rolledBack?: boolean
 }
 
 interface MigrationRecord {
@@ -47,6 +50,7 @@ interface MigrationRecord {
   tablesTotal: number
   tablesSuccess: number
   tablesFailed: number
+  tablesCancelled?: number
   totalRows: number
   status: string
   tableDetails?: TableReport[]
@@ -202,6 +206,10 @@ onMounted(() => {
               <XCircle :size="12" />
               {{ r.tablesFailed }} 失败
             </span>
+            <span class="mh-stat" v-if="r.tablesCancelled && r.tablesCancelled > 0">
+              <AlertTriangle :size="12" />
+              {{ r.tablesCancelled }} 已取消
+            </span>
             <span class="mh-stat">
               <Hash :size="12" />
               {{ formatNumber(r.totalRows) }} 行
@@ -230,7 +238,8 @@ onMounted(() => {
                   <th>行数</th>
                   <th>状态</th>
                   <th>耗时</th>
-                  <th>错误</th>
+                  <th>备份表</th>
+                  <th>错误 / 回滚结果</th>
                 </tr>
               </thead>
               <tbody>
@@ -241,7 +250,11 @@ onMounted(() => {
                     {{ detailStatus(d.status).label }}
                   </td>
                   <td class="mh-det-num">{{ d.duration }}</td>
-                  <td class="mh-det-err" :title="d.error">{{ d.error || '-' }}</td>
+                  <td class="mh-det-err" :title="d.backupTable">{{ d.backupTable || '-' }}</td>
+                  <td class="mh-det-err" :title="[d.error, d.rollbackError].filter(Boolean).join(' / ')">
+                    <div>{{ d.error || '-' }}</div>
+                    <div v-if="d.rollbackError" class="mh-rollback-error">回滚失败：{{ d.rollbackError }}</div>
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -521,5 +534,9 @@ onMounted(() => {
 
 .animate-spin {
   animation: spin 1s linear infinite;
+}
+ .mh-rollback-error {
+  color: var(--color-warning);
+  font-weight: 600;
 }
 </style>

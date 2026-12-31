@@ -2,6 +2,7 @@ package types
 
 import (
 	"context"
+	"fmt"
 	"strings"
 )
 
@@ -320,6 +321,7 @@ type MigrationReport struct {
 	Backups          []BackupInfo  `json:"backups,omitempty"`          // 备份记录
 	RollbackCount    int           `json:"rollbackCount,omitempty"`    // 回滚的表数
 	Error            string        `json:"error,omitempty"`            // 迁移失败原因（含取消）
+	CleanupWarnings  []string      `json:"cleanupWarnings,omitempty"`     // 数据迁移结束后的资源清理警告
 	TriggersMigrated int           `json:"triggersMigrated,omitempty"` // 迁移的触发器数
 	RoutinesMigrated int           `json:"routinesMigrated,omitempty"` // 迁移的存储过程/函数数
 	TriggerErrors    []string      `json:"triggerErrors,omitempty"`    // 触发器迁移失败列表
@@ -331,13 +333,14 @@ type MigrationReport struct {
 
 // TableReport 单表迁移报告
 type TableReport struct {
-	TableName   string `json:"tableName"`
-	Rows        int64  `json:"rows"`
-	Status      string `json:"status"` // "success", "failed", "skipped", "rolled_back"
-	Error       string `json:"error,omitempty"`
-	Duration    string `json:"duration"`
-	BackupTable string `json:"backupTable,omitempty"` // 备份表名（如果有）
-	RolledBack  bool   `json:"rolledBack,omitempty"`  // 是否已回滚
+	TableName     string `json:"tableName"`
+	Rows          int64  `json:"rows"`
+	Status        string `json:"status"` // "success", "failed", "skipped", "rolled_back"
+	Error         string `json:"error,omitempty"`
+	RollbackError string `json:"rollbackError,omitempty"` // 自动回滚失败原因（保留原始迁移错误）
+	Duration      string `json:"duration"`
+	BackupTable   string `json:"backupTable,omitempty"` // 备份表名（如果有）
+	RolledBack    bool   `json:"rolledBack,omitempty"`  // 是否已回滚
 }
 
 // BackupInfo 单表备份信息
@@ -380,4 +383,102 @@ type WatermarkResult struct {
 type SimpleResult struct {
 	OK    bool   `json:"ok,omitempty"`
 	Error string `json:"error,omitempty"`
+}
+
+
+// RestoreCommittedError indicates that a restore transaction committed, but a
+// post-commit cleanup step failed. Callers must report the data as restored
+// while surfacing the cleanup problem as a warning.
+type RestoreCommittedError struct {
+	Err error
+}
+
+func (e *RestoreCommittedError) Error() string {
+	if e == nil || e.Err == nil {
+		return "restore committed, but post-commit cleanup failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *RestoreCommittedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+ 
+// BackupDeletedError indicates that the backup was deleted, but a subsequent
+// cleanup step (such as closing the database connection) failed. Callers must
+// report deletion as completed while surfacing the cleanup problem as a warning.
+type BackupDeletedError struct {
+	Err error
+}
+
+func (e *BackupDeletedError) Error() string {
+	if e == nil || e.Err == nil {
+		return "backup deleted, but post-delete cleanup failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *BackupDeletedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+ 
+// BackupListWarning indicates that the backup list was read successfully, but
+// a subsequent cleanup step failed. The returned list remains usable.
+type BackupListWarning struct {
+	Err error
+}
+
+func (e *BackupListWarning) Error() string {
+	if e == nil || e.Err == nil {
+		return "backup list retrieved, but post-query cleanup failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *BackupListWarning) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+
+// PartialWriteError reports a non-transactional batch write whose outcome is
+// not fully successful. CommittedRows counts confirmed successful input rows;
+// UncertainRows counts commands whose outcome could not be confirmed; the
+// remainder were not attempted. It is safe for callers to use CommittedRows
+// for progress accounting without treating uncertain writes as committed.
+type PartialWriteError struct {
+	CommittedRows    int64
+	UncertainRows    int64
+	NotAttemptedRows int64
+	TotalRows        int64
+	Err              error
+}
+
+func (e *PartialWriteError) Error() string {
+	if e == nil {
+		return "partial batch write"
+	}
+	if e.Err == nil {
+		return fmt.Sprintf("partial batch write: committed %d/%d rows, %d uncertain, %d not attempted",
+			e.CommittedRows, e.TotalRows, e.UncertainRows, e.NotAttemptedRows)
+	}
+	return fmt.Sprintf("partial batch write: committed %d/%d rows, %d uncertain, %d not attempted: %v",
+		e.CommittedRows, e.TotalRows, e.UncertainRows, e.NotAttemptedRows, e.Err)
+}
+
+func (e *PartialWriteError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
 }

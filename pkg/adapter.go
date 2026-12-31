@@ -1,14 +1,20 @@
 package types
 
-import "context"
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+)
 
 // DatabaseAdapter 数据库适配器接口
 // 每种数据库（MySQL、PostgreSQL、SQLite 等）实现此接口。
 //
 // 设计约定：
 //   - 所有涉及网络/IO 的方法都接收 context.Context，以支持取消与超时；
-//   - 每次写入操作（WriteData）自身是原子的（内部事务），适配器不再暴露
-//     跨调用的会话级事务（历史版本的裸 BEGIN/COMMIT 在连接池上不成立，已移除）；
+//   - 关系型数据库适配器的 WriteData 使用内部事务保证单批原子性；
+//     Redis、IoTDB 等不提供等价事务语义的存储可能部分提交，错误必须说明已提交/不确定的范围；
+//   - 适配器不暴露跨调用的会话级事务（历史版本的裸 BEGIN/COMMIT 在连接池上不成立，已移除）；
 //   - 适配器实例是无状态的（除连接本身），可安全并发使用。
 type DatabaseAdapter interface {
 	// 连接管理
@@ -40,7 +46,7 @@ type DatabaseAdapter interface {
 	ReadData(ctx context.Context, tableName string, offset, limit int) ([]Row, error)
 	// ReadDataKeyset 基于单列主键的游标分页读取，lastKey 为上一批末行的主键值（nil 表示从头开始）
 	ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]Row, error)
-	// WriteData 批量写入（内部事务保证批次原子性）
+	// WriteData 批量写入；批次原子性取决于具体适配器及底层存储的事务能力
 	WriteData(ctx context.Context, tableName string, columns []string, rows []Row) error
 	// ExecContext 执行原始 SQL（DDL 等）
 	ExecContext(ctx context.Context, sql string) error
@@ -197,6 +203,28 @@ type SegmentParallelReader interface {
 	ReadDataSegment(ctx context.Context, tableName string, keyColumns []string, lastKeys, endKeys []any, limit int) ([]Row, error)
 }
 
+// ValidateWriteData 检查关系型批量写入的列清单，避免空列或重复列生成无效/歧义 SQL。
+// 空 rows 由调用方先行作为 no-op 处理；有数据时至少需要一个有效且唯一的列名。
+func ValidateWriteData(columns []string, rows []Row) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	if len(columns) == 0 {
+		return fmt.Errorf("写入列清单不能为空")
+	}
+	seen := make(map[string]struct{}, len(columns))
+	for i, column := range columns {
+		if strings.TrimSpace(column) == "" {
+			return fmt.Errorf("第 %d 个写入列名为空", i+1)
+		}
+		if _, exists := seen[column]; exists {
+			return fmt.Errorf("写入列名重复: %q", column)
+		}
+		seen[column] = struct{}{}
+	}
+	return nil
+}
+
 // AdapterFactory 适配器工厂函数类型
 type AdapterFactory func() DatabaseAdapter
 
@@ -222,6 +250,9 @@ func SupportedDatabases() []DatabaseType {
 	for t := range adapterRegistry {
 		dbs = append(dbs, t)
 	}
+	sort.Slice(dbs, func(i, j int) bool {
+		return dbs[i] < dbs[j]
+	})
 	return dbs
 }
 

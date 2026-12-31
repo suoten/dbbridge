@@ -7,6 +7,7 @@ package mongodb
 
 import (
 	"context"
+	"errors"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -55,6 +57,13 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		return fmt.Errorf("MongoDB: 连接失败: %w", err)
 	}
 	if err := client.Ping(ctx, nil); err != nil {
+		// Ping failure must not leave the newly created client's monitoring
+		// goroutines and connections running in the background.
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if cleanupErr := client.Disconnect(cleanupCtx); cleanupErr != nil {
+			return fmt.Errorf("MongoDB: ping 失败: %w（断开失败: %v）", err, cleanupErr)
+		}
 		return fmt.Errorf("MongoDB: ping 失败: %w", err)
 	}
 	a.client = client
@@ -96,8 +105,8 @@ func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	return tables, nil
 }
 
-func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.TableSchema, error) {
-	schema := types.TableSchema{Name: tableName}
+func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (schema types.TableSchema, resultErr error) {
+	schema = types.TableSchema{Name: tableName}
 
 	// 采样前 100 个文档推断字段类型
 	collection := a.db.Collection(tableName)
@@ -106,29 +115,35 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	if err != nil {
 		return schema, fmt.Errorf("MongoDB: 查询集合失败: %w", err)
 	}
-	defer cursor.Close(ctx)
+	defer func() {
+		if closeErr := closeMongoCursor(cursor); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("MongoDB: 关闭查询游标失败: %w", closeErr))
+		}
+	}()
 
 	fieldTypes := map[string]string{}
+	fieldOrder := make([]string, 0)
 	for cursor.Next(ctx) {
-		var doc bson.M
+		// bson.D preserves the document's field order. bson.M is a map and
+		// would make generated schema column order nondeterministic.
+		var doc bson.D
 		if err := cursor.Decode(&doc); err != nil {
-			continue
+			return schema, fmt.Errorf("MongoDB: 解码 schema 采样文档失败: %w", err)
 		}
-		for k, v := range doc {
-			if k == "_id" {
-				fieldTypes[k] = "OBJECTID"
-				continue
-			}
-			if _, exists := fieldTypes[k]; !exists {
-				fieldTypes[k] = bsonTypeToSQL(v)
-			}
+		for _, element := range doc {
+			appendMongoSchemaField(fieldTypes, &fieldOrder, element.Key, element.Value)
 		}
 	}
 
-	// 转换为列信息
+	if err := cursor.Err(); err != nil {
+		return schema, fmt.Errorf("MongoDB: 遍历 schema 采样文档失败: %w", err)
+	}
+
+	// Convert fields in their first-seen order for stable generated DDL.
 	idFirst := false
-	for k, t := range fieldTypes {
-		if k == "_id" {
+	for _, name := range fieldOrder {
+		t := fieldTypes[name]
+		if name == "_id" {
 			idFirst = true
 			schema.Columns = append([]types.ColumnMeta{{
 				Name: "_id", DataType: "OBJECTID", BaseType: "VARCHAR",
@@ -137,7 +152,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 			continue
 		}
 		schema.Columns = append(schema.Columns, types.ColumnMeta{
-			Name: k, DataType: t, BaseType: t, Nullable: true,
+			Name: name, DataType: t, BaseType: t, Nullable: true,
 		})
 	}
 	if idFirst {
@@ -146,6 +161,18 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		})
 	}
 	return schema, nil
+}
+
+func appendMongoSchemaField(fieldTypes map[string]string, fieldOrder *[]string, name string, value any) {
+	if _, exists := fieldTypes[name]; exists {
+		return
+	}
+	if name == "_id" {
+		fieldTypes[name] = "OBJECTID"
+	} else {
+		fieldTypes[name] = bsonTypeToSQL(value)
+	}
+	*fieldOrder = append(*fieldOrder, name)
 }
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
@@ -164,32 +191,256 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 	return len(collections) > 0, nil
 }
 
+const mongoCopyBatchSize = 500
+
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405"))
-	// MongoDB 没有 RENAME，用聚合管道 $out 复制再删原集合
-	collection := a.db.Collection(tableName)
-	pipeline := []bson.D{{{Key: "$match", Value: bson.D{}}}, {{Key: "$out", Value: backupName}}}
-	if _, err := collection.Aggregate(ctx, pipeline); err != nil {
-		return "", fmt.Errorf("MongoDB: 备份集合失败: %w", err)
+	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405.000000000"))
+	backupExists, err := a.TableExists(ctx, backupName)
+	if err != nil {
+		return "", fmt.Errorf("MongoDB: 检查备份集合失败: %w", err)
 	}
-	if err := collection.Drop(ctx); err != nil {
-		return backupName, fmt.Errorf("MongoDB: 备份后删除原集合失败: %w", err)
+	if backupExists {
+		return "", fmt.Errorf("MongoDB: 备份集合 %q 已存在，拒绝覆盖", backupName)
 	}
-	return backupName, nil
+	sourceExists, err := a.TableExists(ctx, tableName)
+	if err != nil {
+		return "", fmt.Errorf("MongoDB: 检查源集合失败: %w", err)
+	}
+	if !sourceExists {
+		return "", fmt.Errorf("MongoDB: 源集合 %q 不存在", tableName)
+	}
+
+	// renameCollection is a server-side namespace operation: unlike a
+	// cursor-copy followed by Drop, it does not create a mixed-time snapshot
+	// or lose writes committed while the copy is running. It also preserves
+	// collection indexes and options without reconstructing them client-side.
+	databaseName := a.db.Name()
+	sourceNamespace := databaseName + "." + tableName
+	backupNamespace := databaseName + "." + backupName
+	err = a.client.Database("admin").RunCommand(ctx, bson.D{
+		{Key: "renameCollection", Value: sourceNamespace},
+		{Key: "to", Value: backupNamespace},
+		{Key: "dropTarget", Value: false},
+	}).Err()
+	if err == nil {
+		return backupName, nil
+	}
+
+	// A network error can arrive after MongoDB committed the rename. Inspect
+	// both namespaces before reporting the outcome; never delete either one.
+	inspectCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sourceNow, sourceErr := a.TableExists(inspectCtx, tableName)
+	backupNow, backupErr := a.TableExists(inspectCtx, backupName)
+	if inspectErr := errors.Join(sourceErr, backupErr); inspectErr != nil {
+		return backupName, errors.Join(
+			fmt.Errorf("MongoDB: rename source %q to backup %q returned an ambiguous error: %w", tableName, backupName, err),
+			fmt.Errorf("MongoDB: inspect source and backup namespaces failed: %w; preserve both names for manual inspection", inspectErr),
+		)
+	}
+	switch classifyMongoRenameOutcome(sourceNow, backupNow) {
+	case "renamed":
+		return backupName, nil
+	case "unchanged":
+		return "", fmt.Errorf("MongoDB: rename source %q to backup %q failed; source remains unchanged: %w", tableName, backupName, err)
+	default:
+		return backupName, fmt.Errorf("MongoDB: rename source %q to backup %q has an ambiguous namespace state (source=%t backup=%t); preserve all data for manual inspection: %w", tableName, backupName, sourceNow, backupNow, err)
+	}
+}
+
+func classifyMongoRenameOutcome(sourceExists, backupExists bool) string {
+	if !sourceExists && backupExists {
+		return "renamed"
+	}
+	if sourceExists && !backupExists {
+		return "unchanged"
+	}
+	return "unknown"
 }
 
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	backupCol := a.db.Collection(backupName)
-	pipeline := []bson.D{{{Key: "$match", Value: bson.D{}}}, {{Key: "$out", Value: originalName}}}
-	if _, err := backupCol.Aggregate(ctx, pipeline); err != nil {
-		return fmt.Errorf("MongoDB: 恢复备份失败: %w", err)
+	backupExists, err := a.TableExists(ctx, backupName)
+	if err != nil {
+		return fmt.Errorf("MongoDB: 检查备份集合失败: %w", err)
 	}
-	if err := backupCol.Drop(ctx); err != nil {
-		return fmt.Errorf("MongoDB: 恢复后删除备份集合失败: %w", err)
+	if !backupExists {
+		return fmt.Errorf("MongoDB: 备份集合 %q 不存在", backupName)
+	}
+	targetExists, err := a.TableExists(ctx, originalName)
+	if err != nil {
+		return fmt.Errorf("MongoDB: 检查恢复目标失败: %w", err)
+	}
+	if targetExists {
+		return fmt.Errorf("MongoDB: 恢复目标集合 %q 已存在，拒绝覆盖；请先显式处理目标集合", originalName)
+	}
+	if err := a.copyCollection(ctx, backupName, originalName); err != nil {
+		// 目标集合可能在前置检查后由其他客户端创建。copyCollection
+		// 失败并不能证明目标集合由本次恢复独占创建，因此禁止盲目 Drop。
+		// 保留现场供调用方检查，同时保留备份以便安全重试。
+		return fmt.Errorf("MongoDB: 恢复失败: %w；目标集合 %q 可能包含部分恢复数据，请检查后再处理；备份集合 %q 仍保留", err, originalName, backupName)
+	}
+	// 恢复成功也保留备份，清理由调用方通过 DropBackup 显式完成。
+	return nil
+}
+
+// copyCollection 以有界批次复制文档，并在数据完整写入后重建源集合索引。
+func (a *Adapter) copyCollection(ctx context.Context, sourceName, destinationName string) (resultErr error) {
+	source := a.db.Collection(sourceName)
+	destination := a.db.Collection(destinationName)
+	if err := a.db.CreateCollection(ctx, destinationName); err != nil {
+		return fmt.Errorf("创建目标集合失败: %w", err)
+	}
+	cursor, err := source.Find(ctx, bson.D{})
+	if err != nil {
+		return fmt.Errorf("读取源集合失败: %w", err)
+	}
+	defer func() {
+		if closeErr := closeMongoCursor(cursor); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("关闭源集合游标失败: %w", closeErr))
+		}
+	}()
+
+	batch := make([]any, 0, mongoCopyBatchSize)
+	copied := 0
+	for cursor.Next(ctx) {
+		var document bson.M
+		if err := cursor.Decode(&document); err != nil {
+			return fmt.Errorf("解码源文档失败（复制序号 %d；此前完整批次成功写入 %d 个文档）: %w", copied+len(batch)+1, copied, err)
+		}
+		batch = append(batch, document)
+		if len(batch) == mongoCopyBatchSize {
+			if _, err := destination.InsertMany(ctx, batch); err != nil {
+				return fmt.Errorf("写入目标集合失败（本批复制序号 %d-%d，共 %d 个文档；此前完整批次成功写入 %d 个文档；当前 InsertMany 失败批次可能部分写入，不能据此确认实际写入数）: %w",
+					copied+1, copied+len(batch), len(batch), copied, err)
+			}
+			copied += len(batch)
+			batch = batch[:0]
+		}
+	}
+	if err := cursor.Err(); err != nil {
+		return fmt.Errorf("遍历源集合失败（此前完整批次成功写入 %d 个文档；当前批次已读取 %d 个文档）: %w", copied, len(batch), err)
+	}
+	if len(batch) > 0 {
+		if _, err := destination.InsertMany(ctx, batch); err != nil {
+			return fmt.Errorf("写入目标集合失败（最后一批复制序号 %d-%d，共 %d 个文档；此前完整批次成功写入 %d 个文档；当前 InsertMany 失败批次可能部分写入，不能据此确认实际写入数）: %w",
+				copied+1, copied+len(batch), len(batch), copied, err)
+		}
+		copied += len(batch)
+	}
+	if err := copyCollectionIndexes(ctx, source, destination); err != nil {
+		return fmt.Errorf("重建集合索引失败: %w", err)
 	}
 	return nil
 }
 
+// closeMongoCursor closes server cursors even when the request context has
+// already been cancelled, preventing early failures from leaking cursor resources.
+func closeMongoCursor(cursor *mongo.Cursor) error {
+	if cursor == nil { return nil }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return cursor.Close(ctx)
+}
+
+func copyCollectionIndexes(ctx context.Context, source, destination *mongo.Collection) (resultErr error) {
+	cursor, err := source.Indexes().List(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := closeMongoCursor(cursor); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("关闭索引游标失败: %w", closeErr))
+		}
+	}()
+	models := make([]mongo.IndexModel, 0)
+	for cursor.Next(ctx) {
+		// bson.D preserves compound-index key order. Decoding through bson.M
+		// would turn nested documents into maps and lose that guarantee.
+		var index bson.D
+		if err := cursor.Decode(&index); err != nil {
+			return err
+		}
+		nameValue, _ := mongoIndexDocumentValue(index, "name")
+		name, _ := nameValue.(string)
+		if name == "_id_" {
+			continue // 每个 MongoDB 集合都会自动创建 _id 索引。
+		}
+		if err := validateMongoIndexOptions(index); err != nil {
+			return fmt.Errorf("索引 %q 包含当前适配器无法无损复制的选项: %w", name, err)
+		}
+		keysValue, ok := mongoIndexDocumentValue(index, "key")
+		if !ok {
+			return fmt.Errorf("索引 %q 缺少 key 定义", name)
+		}
+		keys, ok := keysValue.(bson.D)
+		if !ok {
+			return fmt.Errorf("索引 %q 的 key 类型为 %T，无法保留复合键顺序", name, keysValue)
+		}
+		model := mongo.IndexModel{Keys: keys, Options: options.Index().SetName(name)}
+		if unique, ok := mongoIndexDocumentValue(index, "unique"); ok {
+			if value, valid := unique.(bool); valid { model.Options.SetUnique(value) }
+		}
+		if sparse, ok := mongoIndexDocumentValue(index, "sparse"); ok {
+			if value, valid := sparse.(bool); valid { model.Options.SetSparse(value) }
+		}
+		if hidden, ok := mongoIndexDocumentValue(index, "hidden"); ok {
+			if value, valid := hidden.(bool); valid { model.Options.Hidden = &value }
+		}
+		if expire, ok := mongoIndexDocumentValue(index, "expireAfterSeconds"); ok {
+			if value, valid := expire.(int32); valid { model.Options.SetExpireAfterSeconds(value) }
+		}
+		if partial, ok := mongoIndexDocumentValue(index, "partialFilterExpression"); ok {
+			model.Options.SetPartialFilterExpression(partial)
+		}
+		if collationDoc, ok := mongoIndexDocumentValue(index, "collation"); ok {
+			raw, marshalErr := bson.Marshal(collationDoc)
+			if marshalErr != nil {
+				return fmt.Errorf("编码索引 %q 的 collation 失败: %w", name, marshalErr)
+			}
+			var collation options.Collation
+			if unmarshalErr := bson.Unmarshal(raw, &collation); unmarshalErr != nil {
+				return fmt.Errorf("解析索引 %q 的 collation 失败: %w", name, unmarshalErr)
+			}
+			model.Options.SetCollation(&collation)
+		}
+		models = append(models, model)
+	}
+	if err := cursor.Err(); err != nil {
+		return err
+	}
+	if len(models) == 0 {
+		return nil
+	}
+	_, err = destination.Indexes().CreateMany(ctx, models)
+	return err
+}
+
+
+// validateMongoIndexOptions prevents a backup/restore from silently changing
+// index semantics when the server reports options this adapter does not copy.
+func validateMongoIndexOptions(index bson.D) error {
+	preserved := map[string]struct{}{
+		"name": {}, "key": {}, "unique": {}, "sparse": {}, "hidden": {},
+		"expireAfterSeconds": {}, "partialFilterExpression": {}, "collation": {},
+		"v": {}, "ns": {}, "background": {},
+	}
+	for _, element := range index {
+		if _, ok := preserved[element.Key]; !ok {
+			return fmt.Errorf("unsupported index option %q", element.Key)
+		}
+	}
+	return nil
+}
+
+// mongoIndexDocumentValue reads a field from an ordered BSON document.
+func mongoIndexDocumentValue(document bson.D, key string) (any, bool) {
+	for _, element := range document {
+		if element.Key == key {
+			return element.Value, true
+		}
+	}
+	return nil, false
+}
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	if err := a.db.Collection(backupName).Drop(ctx); err != nil {
 		return fmt.Errorf("MongoDB: 删除备份集合失败: %w", err)
@@ -208,16 +459,25 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 	return fmt.Sprintf(`{"drop": "%s"}`, tableName), nil
 }
 
-func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) (result []types.Row, resultErr error) {
+	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
+		return nil, fmt.Errorf("MongoDB: invalid pagination: %w", err)
+	}
+	if limit <= 0 {
+		return nil, nil
+	}
 	collection := a.db.Collection(tableName)
 	opts := options.Find().SetSkip(int64(offset)).SetLimit(int64(limit))
 	cursor, err := collection.Find(ctx, bson.D{}, opts)
 	if err != nil {
 		return nil, fmt.Errorf("MongoDB: 查询数据失败: %w", err)
 	}
-	defer cursor.Close(ctx)
+	defer func() {
+		if closeErr := closeMongoCursor(cursor); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("MongoDB: 关闭查询游标失败: %w", closeErr))
+		}
+	}()
 
-	var result []types.Row
 	for cursor.Next(ctx) {
 		var doc bson.M
 		if err := cursor.Decode(&doc); err != nil {
@@ -235,7 +495,10 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 	return result, nil
 }
 
-func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) (result []types.Row, resultErr error) {
+	if limit <= 0 {
+		return nil, nil
+	}
 	collection := a.db.Collection(tableName)
 	filter := bson.D{}
 	if lastKey != nil {
@@ -246,9 +509,12 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 	if err != nil {
 		return nil, fmt.Errorf("MongoDB: 查询数据失败: %w", err)
 	}
-	defer cursor.Close(ctx)
+	defer func() {
+		if closeErr := closeMongoCursor(cursor); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("MongoDB: 关闭查询游标失败: %w", closeErr))
+		}
+	}()
 
-	var result []types.Row
 	for cursor.Next(ctx) {
 		var doc bson.M
 		if err := cursor.Decode(&doc); err != nil {
@@ -271,43 +537,57 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		return nil
 	}
 	collection := a.db.Collection(tableName)
-	docs := make([]any, 0, len(rows))
-	for _, row := range rows {
-		doc := make(bson.M)
-		for _, col := range columns {
-			if val, ok := row[col]; ok {
-				// _id 列：如果是 24 位 hex 字符串，转回 ObjectID 以保持主键一致性
-				if col == "_id" {
-					if s, ok := val.(string); ok && len(s) == 24 {
-						if oid, err := primitive.ObjectIDFromHex(s); err == nil {
-							doc[col] = oid
+	const batchSize = 500
+	inserted := 0
+	for start := 0; start < len(rows); start += batchSize {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("MongoDB: 写入已取消（已提交 %d/%d 行）: %w", inserted, len(rows), err)
+		}
+		end := min(start+batchSize, len(rows))
+		docs := make([]any, 0, end-start)
+		for rowIndex := start; rowIndex < end; rowIndex++ {
+			row := rows[rowIndex]
+			doc := make(bson.M)
+			for _, col := range columns {
+				if val, ok := row[col]; ok {
+					// _id 列：如果是 24 位 hex 字符串，转回 ObjectID 以保持主键一致性
+					if col == "_id" {
+						if s, ok := val.(string); ok && len(s) == 24 {
+							if oid, err := primitive.ObjectIDFromHex(s); err == nil {
+								doc[col] = oid
+								continue
+							}
+						}
+					}
+					// 尝试将 JSON 字符串还原为嵌套文档（关系型 → MongoDB 场景）
+					if s, ok := val.(string); ok && len(s) > 1 && s[0] == '{' {
+						var m map[string]any
+						if err := json.Unmarshal([]byte(s), &m); err == nil {
+							doc[col] = m
 							continue
 						}
 					}
-				}
-				// 尝试将 JSON 字符串还原为嵌套文档（关系型 → MongoDB 场景）
-				if s, ok := val.(string); ok && len(s) > 1 && s[0] == '{' {
-					var m map[string]any
-					if err := json.Unmarshal([]byte(s), &m); err == nil {
-						doc[col] = m
-						continue
+					// 还原 hex 编码的二进制数据
+					if s, ok := val.(string); ok && strings.HasPrefix(s, "hex:") {
+						if b, err := hex.DecodeString(s[4:]); err == nil {
+							doc[col] = b
+							continue
+						}
 					}
+					doc[col] = val
 				}
-				// 还原 hex 编码的二进制数据
-				if s, ok := val.(string); ok && strings.HasPrefix(s, "hex:") {
-					if b, err := hex.DecodeString(s[4:]); err == nil {
-						doc[col] = b
-						continue
-					}
-				}
-				doc[col] = val
 			}
+			docs = append(docs, doc)
 		}
-		docs = append(docs, doc)
-	}
-	_, err := collection.InsertMany(ctx, docs)
-	if err != nil {
-		return fmt.Errorf("MongoDB: 写入数据失败: %w", err)
+		result, err := collection.InsertMany(ctx, docs)
+		if err != nil {
+			if result != nil {
+				inserted += len(result.InsertedIDs)
+			}
+			return fmt.Errorf("MongoDB: 写入数据失败（当前批次输入行 %d-%d，至少已确认写入 %d/%d 行；失败批次可能存在部分成功）: %w",
+				start+1, end, inserted, len(rows), err)
+		}
+		inserted += len(docs)
 	}
 	return nil
 }
@@ -362,11 +642,13 @@ func bsonTypeToSQL(v any) string {
 		return "BIGINT"
 	case float64:
 		return "DOUBLE"
+	case primitive.Decimal128:
+		return "DECIMAL"
 	case bool:
 		return "BOOLEAN"
 	case string:
 		return "VARCHAR"
-	case time.Time:
+	case primitive.DateTime, time.Time:
 		return "DATETIME"
 	case primitive.ObjectID:
 		return "OBJECTID"
@@ -388,6 +670,10 @@ func normalizeBSONValue(v any) any {
 	switch val := v.(type) {
 	case primitive.ObjectID:
 		return val.Hex()
+	case primitive.Decimal128:
+		// Decimal128.String preserves the exact decimal representation; do not
+		// convert through float64, which would lose significant digits.
+		return val.String()
 	case bson.M:
 		// 递归转换嵌套文档为 map[string]any
 		result := make(map[string]any, len(val))
@@ -410,11 +696,13 @@ func normalizeBSONValue(v any) any {
 		}
 		return result
 	case primitive.DateTime:
-		return val.Time().Format("2006-01-02 15:04:05")
+		// BSON Date stores milliseconds; retain the fractional part when
+		// converting to the shared row representation.
+		return val.Time().Format("2006-01-02 15:04:05.999999999")
 	case primitive.Timestamp:
 		return fmt.Sprintf("%d:%d", val.T, val.I)
 	case time.Time:
-		return val.Format("2006-01-02 15:04:05")
+		return val.Format("2006-01-02 15:04:05.999999999")
 	case []byte:
 		// Binary data 转为 hex 字符串
 		return fmt.Sprintf("hex:%x", val)

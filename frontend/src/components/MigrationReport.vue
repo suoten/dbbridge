@@ -26,6 +26,7 @@ interface TableReport {
   rows: number
   status: string
   error?: string
+  rollbackError?: string
   duration: string
   backupTable?: string
   rolledBack?: boolean
@@ -45,6 +46,7 @@ interface MigrationReport {
   tablesTotal: number
   tablesSuccess: number
   tablesFailed: number
+  tablesCancelled?: number
   totalRows: number
   failedTables?: string[]
   tableDetails: TableReport[]
@@ -57,6 +59,9 @@ interface MigrationReport {
   pluginsMigrated?: number
   pluginErrors?: string[]
   logFile?: string
+  cleanupWarnings?: string[]
+  fkErrors?: string[]
+  error?: string
 }
 
 defineProps<{
@@ -95,6 +100,7 @@ async function copyLogPath(path: string) {
 const statusConfig: Record<string, { label: string; icon: any; color: string; bg: string }> = {
   success: { label: '成功', icon: CheckCircle2, color: 'var(--color-success)', bg: 'var(--color-success-light)' },
   failed: { label: '失败', icon: XCircle, color: 'var(--color-danger)', bg: 'var(--color-danger-light)' },
+  cancelled: { label: '已取消', icon: AlertCircle, color: 'var(--color-text-secondary)', bg: 'var(--color-bg)' },
   rolled_back: { label: '已回滚', icon: RotateCcw, color: 'var(--color-warning)', bg: 'var(--color-warning-light)' },
   skipped: { label: '跳过', icon: AlertCircle, color: 'var(--color-text-secondary)', bg: 'var(--color-bg)' },
 }
@@ -106,6 +112,18 @@ function getStatus(s: string) {
 
 <template>
   <div v-if="report" class="report-panel">
+    <div class="details-section" v-if="report.error">
+      <div class="details-header">
+        <AlertCircle :size="16" />
+        <span>迁移未完全完成</span>
+      </div>
+      <div class="error-list">
+        <div class="error-item">
+          <AlertCircle :size="12" />
+          <span>{{ report.error }}</span>
+        </div>
+      </div>
+    </div>
     <!-- ====== Summary Cards ====== -->
     <div class="summary-grid">
       <div class="summary-card success-card">
@@ -121,6 +139,14 @@ function getStatus(s: string) {
         <div class="summary-body">
           <span class="summary-value">{{ report.tablesFailed }}</span>
           <span class="summary-label">失败表</span>
+        </div>
+      </div>
+
+      <div class="summary-card neutral-card" v-if="report.tablesCancelled && report.tablesCancelled > 0">
+        <div class="summary-icon"><AlertCircle :size="24" /></div>
+        <div class="summary-body">
+          <span class="summary-value">{{ report.tablesCancelled }}</span>
+          <span class="summary-label">已取消表</span>
         </div>
       </div>
 
@@ -172,6 +198,20 @@ function getStatus(s: string) {
       </button>
     </div>
 
+    <!-- ====== Resource Cleanup Warnings ====== -->
+    <div class="details-section" v-if="report.cleanupWarnings && report.cleanupWarnings.length > 0">
+      <div class="details-header">
+        <AlertCircle :size="16" />
+        <span>资源清理警告</span>
+      </div>
+      <div class="error-list">
+        <div class="error-item" v-for="(warning, i) in report.cleanupWarnings" :key="'cleanup-' + i">
+          <AlertCircle :size="12" />
+          <span>{{ warning }}</span>
+        </div>
+      </div>
+    </div>
+
     <!-- ====== Table Details ====== -->
     <div class="details-section">
       <div class="details-header">
@@ -213,6 +253,10 @@ function getStatus(s: string) {
               <AlertCircle :size="12" />
               {{ t.error }}
             </span>
+            <span class="meta-rollback-error" v-if="t.rollbackError" :title="t.rollbackError">
+              <ShieldCheck :size="12" />
+              回滚失败：{{ t.rollbackError }}
+            </span>
           </div>
         </div>
       </div>
@@ -252,6 +296,20 @@ function getStatus(s: string) {
       </div>
       <div class="error-list" v-if="report.routineErrors && report.routineErrors.length > 0">
         <div class="error-item" v-for="(err, i) in report.routineErrors" :key="'rout-' + i">
+          <AlertCircle :size="12" />
+          <span>{{ err }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- ====== Foreign Key Migration Results ====== -->
+    <div class="details-section" v-if="report.fkErrors && report.fkErrors.length > 0">
+      <div class="details-header">
+        <ShieldCheck :size="16" />
+        <span>外键约束补建结果</span>
+      </div>
+      <div class="error-list">
+        <div class="error-item" v-for="(err, i) in report.fkErrors" :key="'fk-' + i">
           <AlertCircle :size="12" />
           <span>{{ err }}</span>
         </div>
@@ -491,17 +549,20 @@ color: var(--color-text);
   font-family: var(--font-mono);
 }
 
-.meta-error {
+.meta-error,
+.meta-rollback-error {
   display: flex;
   align-items: center;
   gap: 4px;
   font-size: 11px;
   color: var(--color-danger);
-  max-width: 200px;
+  max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.meta-rollback-error { color: var(--color-warning); }
 
 .meta-item.backup {
   color: var(--color-warning);
@@ -587,7 +648,8 @@ color: var(--color-text);
     gap: 8px;
   }
 
-  .meta-error {
+  .meta-error,
+  .meta-rollback-error {
     max-width: 100%;
     white-space: normal;
   }

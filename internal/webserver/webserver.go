@@ -8,12 +8,16 @@ package webserver
 
 import (
 	"context"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,7 +58,12 @@ type Server struct {
 }
 
 // Run 启动 Web 服务（阻塞）
-func Run(port int, assets embed.FS, version string) {
+func Run(host string, port int, assets embed.FS, version string) {
+	authUser := os.Getenv("DBBRIDGE_WEB_USER")
+	authPassword := os.Getenv("DBBRIDGE_WEB_PASSWORD")
+	if err := validateListenSecurity(host, authUser, authPassword); err != nil {
+		log.Fatalf("Web 服务安全配置错误: %v", err)
+	}
 	// 迁移历史存储（与桌面模式同一套 SQLite 存储，位于用户配置目录）
 	store, err := history.NewStore()
 	if err != nil {
@@ -91,6 +100,8 @@ func Run(port int, assets embed.FS, version string) {
 	mux.HandleFunc("/api/history", s.handleHistory)
 	mux.HandleFunc("/api/history/delete", s.handleHistoryDelete)
 	mux.HandleFunc("/api/backups", s.handleBackups)
+	mux.HandleFunc("/api/backup-audit", s.handleBackupAudit)
+	mux.HandleFunc("/api/backup-audit/clear", s.handleBackupAuditClear)
 	mux.HandleFunc("/api/backups/restore", s.handleRestoreBackup)
 	mux.HandleFunc("/api/backups/delete", s.handleDeleteBackup)
 	mux.HandleFunc("/api/convert-sql", s.handleConvertSQL)
@@ -118,8 +129,8 @@ func Run(port int, assets embed.FS, version string) {
 		log.Printf("警告: 前端静态资源加载失败: %v", err)
 	}
 
-	addr := fmt.Sprintf(":%d", port)
-	log.Printf("DBBridge Web 服务已启动 (版本 %s): http://0.0.0.0%s", version, addr)
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	log.Printf("DBBridge Web 服务已启动 (版本 %s): http://%s", version, addr)
 	log.Printf("API: GET /api/health, GET /api/version, GET /api/databases,")
 	log.Printf("  POST /api/test-connection {ConnectionConfig}, POST /api/tables {ConnectionConfig},")
 	log.Printf("  POST /api/schema {config, table}, POST /api/migrate {MigrationConfig}（阻塞，返回报告）,")
@@ -133,7 +144,7 @@ func Run(port int, assets embed.FS, version string) {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           s.withSecurityHeaders(mux),
+		Handler:           s.withSecurityHeaders(mux, authUser, authPassword),
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      0, // 迁移接口需长连接，逐处理器控制超时
 		IdleTimeout:       120 * time.Second,
@@ -143,12 +154,41 @@ func Run(port int, assets embed.FS, version string) {
 	}
 }
 
-// withSecurityHeaders 添加安全响应头中间件
-func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
+// validateListenSecurity 防止无认证的 Web API 暴露到非本机网络。
+func validateListenSecurity(host, user, password string) error {
+	if (user == "") != (password == "") {
+		return fmt.Errorf("DBBRIDGE_WEB_USER 与 DBBRIDGE_WEB_PASSWORD 必须同时设置")
+	}
+	if !isLoopbackHost(host) && (user == "" || password == "") {
+		return fmt.Errorf("监听地址 %q 可被远程访问，必须同时设置 DBBRIDGE_WEB_USER 和 DBBRIDGE_WEB_PASSWORD；仅本机使用请绑定 127.0.0.1", host)
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// withSecurityHeaders 添加安全响应头与可选 Basic Auth 中间件。
+func (s *Server) withSecurityHeaders(next http.Handler, user, password string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		if user != "" {
+			gotUser, gotPassword, ok := r.BasicAuth()
+			userOK := subtle.ConstantTimeCompare([]byte(gotUser), []byte(user)) == 1
+			passwordOK := subtle.ConstantTimeCompare([]byte(gotPassword), []byte(password)) == 1
+			if !ok || !userOK || !passwordOK {
+				w.Header().Set("WWW-Authenticate", `Basic realm="DBBridge", charset="UTF-8"`)
+				writeError(w, http.StatusUnauthorized, "需要有效的 DBBridge Web 认证")
+				return
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -524,6 +564,42 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, records)
 }
 
+func (s *Server) handleBackupAudit(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if s.store == nil {
+		writeJSON(w, http.StatusOK, []history.BackupAuditRecord{})
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	records, err := s.store.QueryBackupAudit(
+		r.URL.Query().Get("action"),
+		r.URL.Query().Get("status"),
+		limit,
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, records)
+}
+
+func (s *Server) handleBackupAuditClear(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusInternalServerError, "备份审计存储不可用")
+		return
+	}
+	if err := s.store.DeleteAllBackupAudit(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
 // handleHistoryDelete 删除单条迁移历史
 func (s *Server) handleHistoryDelete(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
@@ -596,6 +672,26 @@ func (s *Server) progressSnapshot(sinceSeq int64) (running bool, hasInfo bool, i
 	return
 }
 
+func (s *Server) saveBackupAudit(config types.ConnectionConfig, action, backupName, status, details string) error {
+	if s.store == nil {
+		return nil
+	}
+	host := config.Host
+	if config.Type == "sqlite" || config.Type == "access" {
+		host = "(file)"
+	}
+	record := history.BackupAuditRecord{
+		Action: action, DatabaseType: string(config.Type), Host: host, Database: config.Database,
+		BackupName: backupName, Status: status, Details: details,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if err := s.store.SaveBackupAudit(record); err != nil {
+		log.Printf("保存备份操作审计失败: %v", err)
+		return fmt.Errorf("备份操作已完成，但审计记录保存失败: %w", err)
+	}
+	return nil
+}
+
 func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
@@ -612,6 +708,11 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	backups, err := s.backup.GetBackupTables(ctx, req.Config)
 	if err != nil {
+		var listWarning *types.BackupListWarning
+		if errors.As(err, &listWarning) {
+			writeJSON(w, http.StatusOK, map[string]any{"backups": backups, "warning": err.Error()})
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -634,15 +735,57 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if len(req.BackupNames) > 0 {
 		result := s.backup.RestoreAllTables(ctx, req.Config, req.BackupNames)
+		status := "success"
+		if result.FailedCount > 0 || result.CancelledCount > 0 {
+			status = "partial"
+		}
+		if result.SuccessCount == 0 && result.FailedCount > 0 && result.CancelledCount == 0 {
+			status = "failed"
+		}
+		if len(result.Warnings) > 0 && result.FailedCount == 0 && result.CancelledCount == 0 {
+			status = "warning"
+		}
+		details := fmt.Sprintf("成功 %d，失败 %d，取消 %d", result.SuccessCount, result.FailedCount, result.CancelledCount)
+		if len(result.RestoredItems) > 0 {
+			details += "；恢复明细: " + strings.Join(result.RestoredItems, "；")
+		}
+		if len(result.Warnings) > 0 {
+			details += "；警告: " + strings.Join(result.Warnings, "；")
+		}
+		if len(result.FailedItems) > 0 {
+			details += "；失败明细: " + strings.Join(result.FailedItems, "；")
+		}
+		if len(result.CancelledItems) > 0 {
+			details += "；取消明细: " + strings.Join(result.CancelledItems, "；")
+		}
+		if auditErr := s.saveBackupAudit(req.Config, "restore_batch", strings.Join(req.BackupNames, ", "), status, details); auditErr != nil {
+			result.Warnings = append(result.Warnings, auditErr.Error())
+		}
 		writeJSON(w, http.StatusOK, result)
 		return
 	}
 	originalName, err := s.backup.RestoreTable(ctx, req.Config, req.BackupName)
 	if err != nil {
+		var committedErr *types.RestoreCommittedError
+		if errors.As(err, &committedErr) {
+			warning := err.Error()
+			if auditErr := s.saveBackupAudit(req.Config, "restore", req.BackupName, "warning", warning); auditErr != nil {
+				warning += "；" + auditErr.Error()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"success": true, "restored": originalName, "warning": warning})
+			return
+		}
+		if auditErr := s.saveBackupAudit(req.Config, "restore", req.BackupName, "failed", err.Error()); auditErr != nil {
+			err = errors.Join(err, auditErr)
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "restored": originalName})
+	warning := ""
+	if auditErr := s.saveBackupAudit(req.Config, "restore", req.BackupName, "success", "恢复完成"); auditErr != nil {
+		warning = auditErr.Error()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "restored": originalName, "warning": warning})
 }
 
 func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
@@ -659,10 +802,26 @@ func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	if err := s.backup.DeleteBackup(ctx, req.Config, req.BackupName); err != nil {
+		var deletedErr *types.BackupDeletedError
+		if errors.As(err, &deletedErr) {
+			warning := err.Error()
+			if auditErr := s.saveBackupAudit(req.Config, "delete_backup", req.BackupName, "warning", warning); auditErr != nil {
+				warning += "；" + auditErr.Error()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"success": true, "warning": warning})
+			return
+		}
+		if auditErr := s.saveBackupAudit(req.Config, "delete_backup", req.BackupName, "failed", err.Error()); auditErr != nil {
+			err = errors.Join(err, auditErr)
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+	warning := ""
+	if auditErr := s.saveBackupAudit(req.Config, "delete_backup", req.BackupName, "success", "备份已删除"); auditErr != nil {
+		warning = auditErr.Error()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "warning": warning})
 }
 
 // handleConvertSQL SQL 脚本方言转换

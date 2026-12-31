@@ -1,6 +1,7 @@
 package types
 
 import (
+	"sort"
 	"testing"
 )
 
@@ -33,5 +34,10 @@ func TestSupportedDatabases(t *testing.T) {
 	dbs := SupportedDatabases()
 	if len(dbs) == 0 {
 		t.Error("SupportedDatabases 不应为空")
+	}
+	if !sort.SliceIsSorted(dbs, func(i, j int) bool {
+		return dbs[i] < dbs[j]
+	}) {
+		t.Fatalf("SupportedDatabases 应按数据库类型稳定排序，实际顺序: %v", dbs)
 	}
 }

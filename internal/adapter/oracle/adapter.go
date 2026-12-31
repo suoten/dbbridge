@@ -6,13 +6,18 @@ package oracle
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -267,23 +272,31 @@ ORDER BY COLUMN_ID
 	WHERE c.OWNER = NVL(:1, USER) AND c.TABLE_NAME = UPPER(:2) AND c.CONSTRAINT_TYPE = 'P'
 	ORDER BY cc.POSITION
 `, schemaName, table)
-	if err == nil {
-		var pkCols []string
-		for pkRows.Next() {
-			var colName string
-			pkRows.Scan(&colName)
-			pkCols = append(pkCols, colName)
+	if err != nil {
+		return schema, fmt.Errorf("Oracle: 查询主键信息失败: %w", err)
+	}
+	var pkCols []string
+	for pkRows.Next() {
+		var colName string
+		if err := pkRows.Scan(&colName); err != nil {
+			return schema, errors.Join(fmt.Errorf("Oracle: 读取主键信息失败: %w", err), pkRows.Close())
 		}
-		pkRows.Close()
-		if len(pkCols) > 0 {
-			schema.Indexes = append(schema.Indexes, types.IndexMeta{
-				Name: "PRIMARY", Columns: pkCols, IsUnique: true, IsPrimary: true,
-			})
-			for i := range schema.Columns {
-				for _, pk := range pkCols {
-					if strings.EqualFold(schema.Columns[i].Name, pk) {
-						schema.Columns[i].IsPrimaryKey = true
-					}
+		pkCols = append(pkCols, colName)
+	}
+	if err := pkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("Oracle: 遍历主键信息失败: %w", err), pkRows.Close())
+	}
+	if err := pkRows.Close(); err != nil {
+		return schema, fmt.Errorf("Oracle: 关闭主键信息结果失败: %w", err)
+	}
+	if len(pkCols) > 0 {
+		schema.Indexes = append(schema.Indexes, types.IndexMeta{
+			Name: "PRIMARY", Columns: pkCols, IsUnique: true, IsPrimary: true,
+		})
+		for i := range schema.Columns {
+			for _, pk := range pkCols {
+				if strings.EqualFold(schema.Columns[i].Name, pk) {
+					schema.Columns[i].IsPrimaryKey = true
 				}
 			}
 		}
@@ -302,29 +315,33 @@ AND i.INDEX_NAME NOT IN (
 )
 ORDER BY i.INDEX_NAME, ic.COLUMN_POSITION
 `, schemaName, table)
-	if err == nil {
-		idxMap := make(map[string]*types.IndexMeta)
-		var idxOrder []string
-		for idxRows.Next() {
-			var idxName, colName, uniqueness string
-			if err := idxRows.Scan(&idxName, &colName, &uniqueness); err != nil {
-				break
-			}
-			if _, ok := idxMap[idxName]; !ok {
-				idxMap[idxName] = &types.IndexMeta{
-					Name:     idxName,
-					IsUnique: uniqueness == "UNIQUE",
-				}
-				idxOrder = append(idxOrder, idxName)
-			}
-			idxMap[idxName].Columns = append(idxMap[idxName].Columns, colName)
-		}
-		idxRows.Close()
-		for _, name := range idxOrder {
-			schema.Indexes = append(schema.Indexes, *idxMap[name])
-		}
+	if err != nil {
+		return schema, fmt.Errorf("Oracle: 查询二级索引失败: %w", err)
 	}
-
+	idxMap := make(map[string]*types.IndexMeta)
+	var idxOrder []string
+	for idxRows.Next() {
+		var idxName, colName, uniqueness string
+		if err := idxRows.Scan(&idxName, &colName, &uniqueness); err != nil {
+			return schema, errors.Join(fmt.Errorf("Oracle: 读取二级索引失败: %w", err), idxRows.Close())
+		}
+		if _, ok := idxMap[idxName]; !ok {
+			idxMap[idxName] = &types.IndexMeta{
+				Name: idxName, IsUnique: uniqueness == "UNIQUE",
+			}
+			idxOrder = append(idxOrder, idxName)
+		}
+		idxMap[idxName].Columns = append(idxMap[idxName].Columns, colName)
+	}
+	if err := idxRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("Oracle: 遍历二级索引失败: %w", err), idxRows.Close())
+	}
+	if err := idxRows.Close(); err != nil {
+		return schema, fmt.Errorf("Oracle: 关闭二级索引结果失败: %w", err)
+	}
+	for _, name := range idxOrder {
+		schema.Indexes = append(schema.Indexes, *idxMap[name])
+	}
 	// 获取外键
 	fkRows, err := a.db.QueryContext(ctx, `
 SELECT c.CONSTRAINT_NAME, cc.COLUMN_NAME, r.TABLE_NAME, rc.COLUMN_NAME,
@@ -337,35 +354,40 @@ WHERE c.OWNER = NVL(:1, USER) AND c.TABLE_NAME = UPPER(:2)
 AND c.CONSTRAINT_TYPE = 'R'
 ORDER BY c.CONSTRAINT_NAME, cc.POSITION
 `, schemaName, table)
-	if err == nil {
-		fkMap := make(map[string]*types.ForeignKeyMeta)
-		var fkOrder []string
-		for fkRows.Next() {
-			var cname, colName, refTable, refCol string
-			var onDel, onUpd sql.NullString
-			if err := fkRows.Scan(&cname, &colName, &refTable, &refCol, &onDel, &onUpd); err != nil {
-				break
-			}
-			if _, ok := fkMap[cname]; !ok {
-				fk := &types.ForeignKeyMeta{Name: cname, RefTable: refTable}
-				if onDel.Valid {
-					fk.OnDelete = strings.ToLower(onDel.String)
-				}
-				if onUpd.Valid {
-					fk.OnUpdate = strings.ToLower(onUpd.String)
-				}
-				fkMap[cname] = fk
-				fkOrder = append(fkOrder, cname)
-			}
-			fkMap[cname].Columns = append(fkMap[cname].Columns, colName)
-			fkMap[cname].RefColumns = append(fkMap[cname].RefColumns, refCol)
-		}
-		fkRows.Close()
-		for _, name := range fkOrder {
-			schema.ForeignKeys = append(schema.ForeignKeys, *fkMap[name])
-		}
+	if err != nil {
+		return schema, fmt.Errorf("Oracle: 查询外键信息失败: %w", err)
 	}
-
+	fkMap := make(map[string]*types.ForeignKeyMeta)
+	var fkOrder []string
+	for fkRows.Next() {
+		var cname, colName, refTable, refCol string
+		var onDel, onUpd sql.NullString
+		if err := fkRows.Scan(&cname, &colName, &refTable, &refCol, &onDel, &onUpd); err != nil {
+			return schema, errors.Join(fmt.Errorf("Oracle: 读取外键信息失败: %w", err), fkRows.Close())
+		}
+		if _, ok := fkMap[cname]; !ok {
+			fk := &types.ForeignKeyMeta{Name: cname, RefTable: refTable}
+			if onDel.Valid {
+				fk.OnDelete = strings.ToLower(onDel.String)
+			}
+			if onUpd.Valid {
+				fk.OnUpdate = strings.ToLower(onUpd.String)
+			}
+			fkMap[cname] = fk
+			fkOrder = append(fkOrder, cname)
+		}
+		fkMap[cname].Columns = append(fkMap[cname].Columns, colName)
+		fkMap[cname].RefColumns = append(fkMap[cname].RefColumns, refCol)
+	}
+	if err := fkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("Oracle: 遍历外键信息失败: %w", err), fkRows.Close())
+	}
+	if err := fkRows.Close(); err != nil {
+		return schema, fmt.Errorf("Oracle: 关闭外键信息结果失败: %w", err)
+	}
+	for _, name := range fkOrder {
+		schema.ForeignKeys = append(schema.ForeignKeys, *fkMap[name])
+	}
 	// 获取 CHECK 约束
 	checkRows, err := a.db.QueryContext(ctx, `
 SELECT c.CONSTRAINT_NAME, c.SEARCH_CONDITION
@@ -375,18 +397,27 @@ AND c.CONSTRAINT_TYPE = 'C'
 AND c.GENERATED = 'USER NAME'
 ORDER BY c.CONSTRAINT_NAME
 `, schemaName, table)
-	if err == nil {
-		for checkRows.Next() {
-			var name string
-			var def sql.NullString
-			if err := checkRows.Scan(&name, &def); err == nil && def.Valid {
-				schema.Checks = append(schema.Checks, types.CheckMeta{
-					Name:       name,
-					Definition: def.String,
-				})
-			}
+	if err != nil {
+		return schema, fmt.Errorf("Oracle: 查询 CHECK 约束失败: %w", err)
+	}
+	for checkRows.Next() {
+		var name string
+		var def sql.NullString
+		if err := checkRows.Scan(&name, &def); err != nil {
+			return schema, errors.Join(fmt.Errorf("Oracle: 读取 CHECK 约束失败: %w", err), checkRows.Close())
 		}
-		checkRows.Close()
+		if def.Valid {
+			schema.Checks = append(schema.Checks, types.CheckMeta{
+				Name:       name,
+				Definition: def.String,
+			})
+		}
+	}
+	if err := checkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("Oracle: 遍历 CHECK 约束失败: %w", err), checkRows.Close())
+	}
+	if err := checkRows.Close(); err != nil {
+		return schema, fmt.Errorf("Oracle: 关闭 CHECK 约束结果失败: %w", err)
 	}
 
 	return schema, nil
@@ -415,18 +446,37 @@ SELECT COUNT(*) FROM ALL_TABLES WHERE OWNER = NVL(:1, USER) AND TABLE_NAME = UPP
 	return count > 0, nil
 }
 
+// tableObjectID returns Oracle's stable object identity for a table. Unlike
+// name existence, this can prove that a backup table itself was renamed into
+// the target name after an ambiguous DDL response.
+func (a *Adapter) tableObjectID(ctx context.Context, tableName string) (int64, error) {
+	schemaName, table := types.SplitQualified(tableName)
+	var objectID int64
+	err := a.db.QueryRowContext(ctx, `
+SELECT OBJECT_ID FROM ALL_OBJECTS
+WHERE OWNER = NVL(:1, USER) AND OBJECT_NAME = UPPER(:2) AND OBJECT_TYPE = 'TABLE'
+`, schemaName, table).Scan(&objectID)
+	if err != nil {
+		return 0, fmt.Errorf("Oracle: inspect table object identity for %s failed: %w", tableName, err)
+	}
+	return objectID, nil
+}
+
 // BackupTable 将表重命名为备份表名（支持 "schema.table" 限定名）。
 // Oracle 的 RENAME 只能在当前 Schema 下操作，跨 Schema 统一用
 // ALTER TABLE ... RENAME TO（重命名后留在原 Schema），返回限定名
 // 便于后续恢复/删除定位。
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	schemaName, table := types.SplitQualified(tableName)
-	backupName := fmt.Sprintf("_bak_%s_%s", table, time.Now().Format("20060102_150405"))
+	schemaName, _ := types.SplitQualified(tableName)
+	backupName, err := newOracleBackupTableName(tableName)
+	if err != nil {
+		return "", fmt.Errorf("Oracle: generate backup table name for %s failed: %w", tableName, err)
+	}
 	qualifiedBackup := backupName
 	if schemaName != "" {
 		qualifiedBackup = schemaName + "." + backupName
 	}
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO %s`,
+	_, err = a.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO %s`,
 		qualifyTable(tableName), oraIdent(backupName)))
 	if err != nil {
 		return "", fmt.Errorf("Oracle: 备份表失败 (%s→%s): %w", tableName, qualifiedBackup, err)
@@ -436,21 +486,230 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 
 // RestoreFromBackup 从备份表恢复
 // 注意：RENAME TO 目标侧不能带 schema（Oracle 语法限制），
-// 重命名后留在备份表所在 schema（与原表同 schema，语义正确）
+// 重命名后留在备份表所在 schema（与原表一致）。
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	exists, _ := a.TableExists(ctx, originalName)
-	if exists {
-		_, err := a.db.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s PURGE`, qualifyTable(originalName)))
-		if err != nil {
-			return fmt.Errorf("Oracle: 恢复备份时删除当前表失败: %w", err)
+	if backupName == originalName {
+		return fmt.Errorf("Oracle: backup table and restore target must be different: %q", originalName)
+	}
+	backupSchema, _ := types.SplitQualified(backupName)
+	targetSchema, _ := types.SplitQualified(originalName)
+	if !strings.EqualFold(backupSchema, targetSchema) {
+		return fmt.Errorf("Oracle: backup table %s and restore target %s must be in the same schema", backupName, originalName)
+	}
+
+	rollbackBare := oracleRollbackTableName(originalName)
+	rollbackName := rollbackBare
+	if targetSchema != "" {
+		rollbackName = targetSchema + "." + rollbackBare
+	}
+	rollbackExists, err := a.TableExists(ctx, rollbackName)
+	if err != nil {
+		return fmt.Errorf("Oracle: check recovery table %s failed: %w", rollbackName, err)
+	}
+
+	backupExists, err := a.TableExists(ctx, backupName)
+	if err != nil {
+		return fmt.Errorf("Oracle: check backup table %s failed: %w", backupName, err)
+	}
+	if !backupExists {
+		if rollbackExists {
+			return fmt.Errorf("Oracle: backup table %s is missing but recovery table %s remains; inspect target %s before retrying or removing the recovery table", backupName, rollbackName, originalName)
+		}
+		return fmt.Errorf("Oracle: backup table %s does not exist; target %s was not changed", backupName, originalName)
+	}
+
+	targetExists, err := a.TableExists(ctx, originalName)
+	if err != nil {
+		return fmt.Errorf("Oracle: check restore target %s failed: %w", originalName, err)
+	}
+	targetExistedBefore := targetExists
+	// Capture the backup object's identity before any rename. If the target
+	// was originally absent, this is the only safe way to distinguish a
+	// committed backup promotion from an unrelated table created concurrently.
+	backupObjectID, err := a.tableObjectID(ctx, backupName)
+	if err != nil {
+		return err
+	}
+	if err := validateOracleRecoveryTableAvailable(rollbackExists, rollbackName, originalName); err != nil {
+		return err
+	}
+
+	if targetExists {
+		if _, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(originalName), oraIdent(rollbackBare))); err != nil {
+			// As with promotion, an Oracle DDL error does not prove that the
+			// rename was rolled back. Verify both names before deciding whether
+			// the target is still in place or has moved to the recovery name.
+			inspectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			targetNow, targetErr := a.TableExists(inspectCtx, originalName)
+			rollbackNow, rollbackErr := a.TableExists(inspectCtx, rollbackName)
+			cancel()
+			if inspectErr := errors.Join(targetErr, rollbackErr); inspectErr != nil {
+				return errors.Join(
+					fmt.Errorf("Oracle: preserve existing target %s returned an ambiguous error: %w", originalName, err),
+					fmt.Errorf("Oracle: inspect target and recovery table failed: %w; retain both names for manual inspection", inspectErr),
+				)
+			}
+			switch classifyOraclePreserveOutcome(targetNow, rollbackNow) {
+			case "preserved":
+				return fmt.Errorf("Oracle: preserve existing target %s failed; original target remains unchanged: %w", originalName, err)
+			case "moved":
+				rollbackExists = true
+				targetExists = false
+			default:
+				return fmt.Errorf("Oracle: preserve existing target %s returned an ambiguous error (target=%t recovery=%t); retain both names for manual inspection: %w", originalName, targetNow, rollbackNow, err)
+			}
+		} else {
+			rollbackExists = true
+			targetExists = false
 		}
 	}
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO %s`,
-		qualifyTable(backupName), oraIdent(qualifyBare(originalName))))
-	if err != nil {
-		return fmt.Errorf("Oracle: 恢复备份失败: %w", err)
+
+	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(backupName), oraIdent(qualifyBare(originalName)))); err != nil {
+		// Oracle DDL may commit even when the client loses the response. Inspect
+		// all three names with an independent context before compensating; never
+		// blindly rename the rollback table into a possibly occupied target.
+		inspectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		targetNow, targetErr := a.TableExists(inspectCtx, originalName)
+		backupNow, backupErr := a.TableExists(inspectCtx, backupName)
+		rollbackNow, rollbackErr := a.TableExists(inspectCtx, rollbackName)
+		cancel()
+		if inspectErr := errors.Join(targetErr, backupErr, rollbackErr); inspectErr != nil {
+			return errors.Join(
+				fmt.Errorf("Oracle: promote backup %s to %s returned an ambiguous error: %w", backupName, originalName, err),
+				fmt.Errorf("Oracle: inspect target/backup/recovery tables after ambiguous DDL failed: %w; retain %s and %s for manual inspection", inspectErr, backupName, rollbackName),
+			)
+		}
+
+		var targetObjectID int64
+		if !targetExistedBefore && targetNow && !backupNow && !rollbackNow {
+			identityCtx, identityCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			targetObjectID, err = a.tableObjectID(identityCtx, originalName)
+			identityCancel()
+			if err != nil {
+				return fmt.Errorf("Oracle: backup promotion response was ambiguous and target identity could not be verified; retain target %s for manual inspection: %w", originalName, err)
+			}
+		}
+		switch classifyOraclePromotionOutcomeWithIdentity(targetNow, backupNow, rollbackNow, targetExistedBefore, targetObjectID, backupObjectID) {
+		case "promoted":
+			if rollbackNow {
+				return &types.RestoreCommittedError{Err: fmt.Errorf("Oracle: backup promotion appears committed despite the DDL response error; previous target remains at %s for inspection: %w", rollbackName, err)}
+			}
+			return nil
+		case "restore_previous":
+			// The backup remains in place and the target is absent, so restoring
+			// the previous target cannot overwrite a newly-created target.
+			restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, restoreErr := a.db.ExecContext(restoreCtx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(rollbackName), oraIdent(qualifyBare(originalName))))
+			restoreCancel()
+			if restoreErr != nil {
+				return errors.Join(
+					fmt.Errorf("Oracle: promote backup %s failed: %w", backupName, err),
+					fmt.Errorf("Oracle: restoring previous target also failed: %w; previous target remains at %s and backup remains at %s", restoreErr, rollbackName, backupName),
+				)
+			}
+			return fmt.Errorf("Oracle: promote backup %s failed; previous target was restored and backup remains available: %w", backupName, err)
+		default:
+			return fmt.Errorf("Oracle: promote backup %s to %s returned an ambiguous error and table state is not safe to reconcile (target=%t backup=%t recovery=%t); retain all remaining tables for manual inspection: %w", backupName, originalName, targetNow, backupNow, rollbackNow, err)
+		}
+	}
+
+	if rollbackExists {
+		if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s PURGE", qualifyTable(rollbackName))); err != nil {
+			// DROP may have committed even if the response was lost. Verify the
+			// recovery table with an independent context before describing its
+			// state; never retry the destructive DDL blindly.
+			inspectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			rollbackNow, inspectErr := a.TableExists(inspectCtx, rollbackName)
+			cancel()
+			if inspectErr != nil {
+				return &types.RestoreCommittedError{Err: errors.Join(
+					fmt.Errorf("Oracle: restore succeeded, but previous-target cleanup returned an ambiguous error: %w", err),
+					fmt.Errorf("Oracle: inspect recovery table %s after cleanup failed: %w; target %s is restored", rollbackName, inspectErr, originalName),
+				)}
+			}
+			switch classifyOracleCleanupOutcome(rollbackNow) {
+			case "remains":
+				return &types.RestoreCommittedError{Err: fmt.Errorf("Oracle: restore succeeded, but previous target remains at %s because cleanup failed: %w", rollbackName, err)}
+			case "removed":
+				return &types.RestoreCommittedError{Err: fmt.Errorf("Oracle: restore succeeded and recovery table %s is absent; cleanup returned an ambiguous response: %w", rollbackName, err)}
+			}
+		}
 	}
 	return nil
+}
+
+func classifyOracleCleanupOutcome(rollbackExists bool) string {
+	if rollbackExists {
+		return "remains"
+	}
+	return "removed"
+}
+
+func classifyOraclePreserveOutcome(targetExists, rollbackExists bool) string {
+	if targetExists && !rollbackExists {
+		return "preserved"
+	}
+	if !targetExists && rollbackExists {
+		return "moved"
+	}
+	return "unknown"
+}
+
+func classifyOraclePromotionOutcome(targetExists, backupExists, rollbackExists bool) string {
+	// A target with no backup is not sufficient evidence of promotion: a
+	// concurrent actor could have created the target after the backup was
+	// removed. The rollback table proves that the original target was moved
+	// aside as part of this restore, so require it before reporting success.
+	if targetExists && !backupExists && rollbackExists {
+		return "promoted"
+	}
+	if !targetExists && backupExists && rollbackExists {
+		return "restore_previous"
+	}
+	return "unknown"
+}
+
+func classifyOraclePromotionOutcomeWithIdentity(targetExists, backupExists, rollbackExists, targetExistedBefore bool, targetObjectID, backupObjectID int64) string {
+	if outcome := classifyOraclePromotionOutcome(targetExists, backupExists, rollbackExists); outcome != "unknown" {
+		return outcome
+	}
+	// When no target existed before restore there is no rollback table to
+	// prove promotion. Oracle preserves OBJECT_ID across ALTER TABLE RENAME,
+	// so matching the pre-rename backup identity proves this exact object
+	// became the target without accepting an unrelated same-name table.
+	if !targetExistedBefore && targetExists && !backupExists && !rollbackExists &&
+		targetObjectID > 0 && targetObjectID == backupObjectID {
+		return "promoted"
+	}
+	return "unknown"
+}
+
+func newOracleBackupTableName(tableName string) (string, error) {
+	// Oracle identifiers are limited to 30 bytes. Keep the generated name
+	// fixed-width and use random entropy so concurrent backups in the same
+	// second cannot collide on the old timestamp-only naming scheme.
+	sum := sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(tableName))))
+	random := make([]byte, 8)
+	if _, err := rand.Read(random); err != nil {
+		return "", fmt.Errorf("generate unique suffix: %w", err)
+	}
+	return "DBB_" + hex.EncodeToString(sum[:4]) + "_" + hex.EncodeToString(random), nil
+}
+
+func validateOracleRecoveryTableAvailable(exists bool, rollbackName, originalName string) error {
+	if !exists {
+		return nil
+	}
+	// The deterministic recovery name may belong to an earlier interrupted
+	// restore. Never treat it as disposable: even when the live target is
+	// absent, promoting this backup and dropping rollbackName could destroy
+	// the only surviving copy of the previous target.
+	return fmt.Errorf("Oracle: recovery table %s already exists; refusing to reuse or delete it during restore of %s; inspect the recovery table before retrying", rollbackName, originalName)
+}
+
+func oracleRollbackTableName(originalName string) string {
+	sum := sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(originalName))))
+	return fmt.Sprintf("DBB_RC_%x", sum[:8])
 }
 
 // DropBackup 删除备份表
@@ -642,6 +901,12 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 // 三层嵌套：最内层取数据 + ROWNUM，中间层限制上限，最外层过滤偏移并去掉 rn 列。
 // 最外层显式列出列名（不含 rn），确保 rows.Scan 列数与 schema 一致。
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
+		return nil, fmt.Errorf("Oracle: 分页参数无效: %w", err)
+	}
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("Oracle: 获取表结构失败: %w", err)
@@ -667,6 +932,9 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 // ReadDataKeyset 基于单列主键的游标分页读取
 // Oracle 11g 不支持 FETCH FIRST，使用 ROWNUM 限制行数。
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("Oracle: 获取表结构失败: %w", err)
@@ -1165,6 +1433,9 @@ func oraIdent(name string) string {
 // ROWID 是 Oracle 内置的物理行标识符，即使无主键也可做 O(1) 游标分页。
 // 返回的每行包含 _physrowid 列存储 ROWID 字符串，编排器用它推进游标并在写入前移除。
 func (a *Adapter) ReadDataByPhysicalRowID(ctx context.Context, tableName string, lastRowID any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("Oracle: 获取表结构失败: %w", err)

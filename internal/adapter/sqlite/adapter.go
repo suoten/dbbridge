@@ -4,10 +4,14 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"database/sql/driver"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
+	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -87,275 +91,269 @@ func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: 查询表列表失败: %w", err)
 	}
-	defer rows.Close()
 
 	var tables []types.TableMeta
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			return nil, fmt.Errorf("sqlite: 读取表信息失败: %w", err)
+			return nil, errors.Join(fmt.Errorf("sqlite: 读取表信息失败: %w", err), rows.Close())
 		}
 		tables = append(tables, types.TableMeta{Name: name})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("sqlite: 遍历表列表失败: %w", err)
+		return nil, errors.Join(fmt.Errorf("sqlite: 遍历表列表失败: %w", err), rows.Close())
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("sqlite: 关闭表列表结果失败: %w", err)
 	}
 	return tables, nil
 }
 
 // GetTableSchema 获取表结构
 func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.TableSchema, error) {
-	schema := types.TableSchema{
-		Name: tableName,
-	}
+	schema := types.TableSchema{Name: tableName}
 
-	// 获取列信息（使用 table_xinfo 而非 table_info，以检测生成列）
-	// table_xinfo 是 SQLite 3.26.0+ 引入，额外返回 hidden 列：
-	// 0=正常, 1=隐藏(OUT), 2=生成列(STORED), 3=生成列(VIRTUAL)
+	// Read the column metadata first and close the result before issuing any
+	// nested query. SQLite connections are deliberately limited to one.
 	rows, err := a.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_xinfo(%s)", escapeIdent(tableName)))
 	if err != nil {
-		// 旧版 SQLite 不支持 table_xinfo，回退到 table_info
+		// Older SQLite versions may not support table_xinfo.
 		rows, err = a.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", escapeIdent(tableName)))
 		if err != nil {
 			return schema, fmt.Errorf("sqlite: 获取表结构失败: %w", err)
 		}
 	}
-	defer rows.Close()
-
-	// 检测返回列数：table_info=6 列，table_xinfo=7 列
-	colTypes, _ := rows.ColumnTypes()
+	colTypes, err := rows.ColumnTypes()
+	if err != nil {
+		return schema, errors.Join(fmt.Errorf("sqlite: 获取列元数据失败: %w", err), rows.Close())
+	}
 	hasHidden := len(colTypes) >= 7
 
-	var columns []types.ColumnMeta
 	var pkColumns []string
-
 	for rows.Next() {
-		var cid int
+		var cid, notnull, pk, hidden int
 		var name, ctype string
-		var notnull int
 		var dfltValue sql.NullString
-		var pk int
-		var hidden int // table_xinfo 额外列；table_info 回退时默认 0
-
-		var scanErr error
 		if hasHidden {
-			scanErr = rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk, &hidden)
+			err = rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk, &hidden)
 		} else {
-			scanErr = rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk)
+			err = rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk)
 		}
-		if scanErr != nil {
-			return schema, fmt.Errorf("sqlite: 读取列信息失败: %w", scanErr)
+		if err != nil {
+			return schema, errors.Join(fmt.Errorf("sqlite: 读取列信息失败: %w", err), rows.Close())
 		}
 
 		col := types.ColumnMeta{
-			Name:         name,
-			DataType:     ctype,
-			BaseType:     strings.ToUpper(strings.SplitN(ctype, "(", 2)[0]),
-			Nullable:     notnull == 0 && pk == 0,
-			IsPrimaryKey: pk > 0,
-			// hidden >= 2 表示生成列（STORED=2, VIRTUAL=3）
+			Name: name, DataType: ctype,
+			BaseType: strings.ToUpper(strings.SplitN(ctype, "(", 2)[0]),
+			Nullable: notnull == 0 && pk == 0, IsPrimaryKey: pk > 0,
 			Generated: hidden >= 2,
 		}
-
 		if dfltValue.Valid && dfltValue.String != "" {
-			val := dfltValue.String
-			col.DefaultValue = &val
+			value := dfltValue.String
+			col.DefaultValue = &value
 		}
-
 		if pk > 0 {
 			pkColumns = append(pkColumns, name)
 		}
-
-		// 解析长度，如 VARCHAR(255)
 		if openIdx := strings.Index(ctype, "("); openIdx >= 0 {
-			closePart := ctype[openIdx+1:]
-			if closeIdx := strings.Index(closePart, ")"); closeIdx >= 0 {
-				lengthStr := closePart[:closeIdx]
+			if closeIdx := strings.Index(ctype[openIdx+1:], ")"); closeIdx >= 0 {
 				var length int
-				if _, err := fmt.Sscanf(lengthStr, "%d", &length); err == nil {
+				if _, scanErr := fmt.Sscanf(ctype[openIdx+1:openIdx+1+closeIdx], "%d", &length); scanErr == nil {
 					col.Length = &length
 				}
 			}
 		}
-
-		columns = append(columns, col)
+		schema.Columns = append(schema.Columns, col)
+	}
+	if err := rows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("sqlite: 遍历列信息失败: %w", err), rows.Close())
+	}
+	if err := rows.Close(); err != nil {
+		return schema, fmt.Errorf("sqlite: 关闭列信息结果失败: %w", err)
 	}
 
-	schema.Columns = columns
-
-	// 识别 rowid 别名：SQLite 中单列 INTEGER PRIMARY KEY（无论写成列约束还是表约束）
-	// 等价于自增主键（MySQL AUTO_INCREMENT / PG SERIAL），迁移时需标记 AutoIncrement，
-	// 否则反向迁移（SQLite→MySQL）会丢失自增属性。
+	// INTEGER PRIMARY KEY aliases rowid and is auto-incrementing in SQLite.
 	if len(pkColumns) == 1 {
 		var ddl sql.NullString
 		err := a.db.QueryRowContext(ctx,
-			`SELECT sql FROM sqlite_master WHERE type='table' AND name = ?`, tableName,
+			"SELECT sql FROM sqlite_master WHERE type='table' AND name = ?", tableName,
 		).Scan(&ddl)
+		if err != nil && err != sql.ErrNoRows {
+			return schema, fmt.Errorf("sqlite: 读取表定义失败: %w", err)
+		}
 		if err == nil && ddl.Valid {
 			for i := range schema.Columns {
-				c := &schema.Columns[i]
-				if c.IsPrimaryKey && strings.EqualFold(strings.TrimSpace(c.DataType), "INTEGER") {
-					c.AutoIncrement = true
-					// MySQL 中自增列必须非空，显式补 NOT NULL
-					c.Nullable = false
+				col := &schema.Columns[i]
+				if col.IsPrimaryKey && strings.EqualFold(strings.TrimSpace(col.DataType), "INTEGER") {
+					col.AutoIncrement = true
+					col.Nullable = false
 					break
 				}
 			}
 		}
 	}
 
-	// TEXT 列值采样：SQLite 无原生日期时间类型，MySQL/PG 迁来时时间列都变成 TEXT，
-	// 通过采样还原时间语义（全部非空样本都是 datetime 形态才推断），避免反向迁移丢失时间类型
+	// Infer temporal semantics from TEXT samples without accepting partial reads.
 	for i := range schema.Columns {
 		col := &schema.Columns[i]
 		if col.BaseType != "TEXT" || col.IsPrimaryKey {
 			continue
 		}
-		srows, err := a.db.QueryContext(ctx, fmt.Sprintf(
-			`SELECT %s FROM %s WHERE %s IS NOT NULL AND %s != '' LIMIT 50`,
+		sampleRows, err := a.db.QueryContext(ctx, fmt.Sprintf(
+			"SELECT %s FROM %s WHERE %s IS NOT NULL AND %s != '' LIMIT 50",
 			escapeIdent(col.Name), escapeIdent(tableName), escapeIdent(col.Name), escapeIdent(col.Name)))
 		if err != nil {
-			continue
+			return schema, fmt.Errorf("sqlite: 采样列 %q 失败: %w", col.Name, err)
 		}
 		total, temporal := 0, 0
-		for srows.Next() {
-			var v string
-			if srows.Scan(&v) != nil {
-				break
+		for sampleRows.Next() {
+			var value string
+			if err := sampleRows.Scan(&value); err != nil {
+				return schema, errors.Join(fmt.Errorf("sqlite: 读取列 %q 样本失败: %w", col.Name, err), sampleRows.Close())
 			}
 			total++
-			if typeconv.LooksLikeDateTime(v) {
+			if typeconv.LooksLikeDateTime(value) {
 				temporal++
 			}
 		}
-		srows.Close()
+		if err := sampleRows.Err(); err != nil {
+			return schema, errors.Join(fmt.Errorf("sqlite: 遍历列 %q 样本失败: %w", col.Name, err), sampleRows.Close())
+		}
+		if err := sampleRows.Close(); err != nil {
+			return schema, fmt.Errorf("sqlite: 关闭列 %q 样本结果失败: %w", col.Name, err)
+		}
 		if total > 0 && temporal == total {
 			col.BaseType = "DATETIME"
 		}
 	}
 
-	// 如果有主键列，创建主键索引
 	if len(pkColumns) > 0 {
 		schema.Indexes = append(schema.Indexes, types.IndexMeta{
-			Name:      "PRIMARY",
-			Columns:   pkColumns,
-			IsUnique:  true,
-			IsPrimary: true,
+			Name: "PRIMARY", Columns: pkColumns, IsUnique: true, IsPrimary: true,
 		})
 	}
 
-	// 获取索引信息：先收集索引名并关闭结果集，
-	// 再逐个查询索引列（连接池有限，遍历时嵌套查询会死锁）
-	type idxInfo struct {
-		name   string
+	// Collect index descriptors and close the PRAGMA result before querying
+	// individual index columns, avoiding a one-connection pool deadlock.
+	type indexInfo struct {
+		name string
 		unique bool
 	}
-	var idxList []idxInfo
 	indexRows, err := a.db.QueryContext(ctx, fmt.Sprintf("PRAGMA index_list(%s)", escapeIdent(tableName)))
-	if err == nil {
-		for indexRows.Next() {
-			// 现代 SQLite 返回 5 列 (seq,name,unique,origin,partial)，老版本 3 列；
-			// 列数不匹配会导致 Scan 失败，此处做兼容，避免静默丢失全部二级索引
-			var seq, unique, partial int
-			var name, origin string
-			if err := indexRows.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
-				if err := indexRows.Scan(&seq, &name, &unique); err != nil {
-					continue
-				}
-			}
-			// sqlite_autoindex_<table>_<n> 索引有两类来源：
-			//   origin=pk → PRIMARY KEY 自动索引（已在主键处理，跳过避免冗余）
-			//   origin=u  → 列级 UNIQUE 约束自动索引（必须保留，否则 UNIQUE 丢失）
-			// 老版本 SQLite 无 origin 列（3 列模式）：保留 sqlite_autoindex_ 以防丢失 UNIQUE
-			if name == "PRIMARY" {
-				continue
-			}
-			if origin == "pk" {
-				continue
-			}
-			if strings.HasPrefix(name, "sqlite_") && origin != "u" && origin != "" {
-				continue
-			}
-			idxList = append(idxList, idxInfo{name: name, unique: unique == 1})
-		}
-		indexRows.Close()
+	if err != nil {
+		return schema, fmt.Errorf("sqlite: 查询索引列表失败: %w", err)
 	}
-
-	for _, it := range idxList {
-		// 获取索引列
-		idxColRows, err := a.db.QueryContext(ctx, fmt.Sprintf("PRAGMA index_info(%s)", escapeIdent(it.name)))
+	indexTypes, err := indexRows.ColumnTypes()
+	if err != nil {
+		return schema, errors.Join(fmt.Errorf("sqlite: 获取索引列表元数据失败: %w", err), indexRows.Close())
+	}
+	legacyIndexList := len(indexTypes) < 5
+	var indexes []indexInfo
+	for indexRows.Next() {
+		var seq, unique, partial int
+		var name, origin string
+		if legacyIndexList {
+			err = indexRows.Scan(&seq, &name, &unique)
+		} else {
+			err = indexRows.Scan(&seq, &name, &unique, &origin, &partial)
+		}
 		if err != nil {
+			return schema, errors.Join(fmt.Errorf("sqlite: 读取索引列表失败: %w", err), indexRows.Close())
+		}
+		if name == "PRIMARY" || origin == "pk" {
 			continue
 		}
-		var idxCols []string
-		for idxColRows.Next() {
-			var seqno, cid int
-			var colName string
-			if err := idxColRows.Scan(&seqno, &cid, &colName); err != nil {
-				continue
-			}
-			idxCols = append(idxCols, colName)
+		if strings.HasPrefix(name, "sqlite_") && origin != "u" && origin != "" {
+			continue
 		}
-		idxColRows.Close()
+		indexes = append(indexes, indexInfo{name: name, unique: unique == 1})
+	}
+	if err := indexRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("sqlite: 遍历索引列表失败: %w", err), indexRows.Close())
+	}
+	if err := indexRows.Close(); err != nil {
+		return schema, fmt.Errorf("sqlite: 关闭索引列表失败: %w", err)
+	}
 
+	for _, index := range indexes {
+		indexColRows, err := a.db.QueryContext(ctx, fmt.Sprintf("PRAGMA index_info(%s)", escapeIdent(index.name)))
+		if err != nil {
+			return schema, fmt.Errorf("sqlite: 查询索引 %q 列失败: %w", index.name, err)
+		}
+		var indexColumns []string
+		for indexColRows.Next() {
+			var seqno, cid int
+			var columnName string
+			if err := indexColRows.Scan(&seqno, &cid, &columnName); err != nil {
+				return schema, errors.Join(fmt.Errorf("sqlite: 读取索引 %q 列失败: %w", index.name, err), indexColRows.Close())
+			}
+			indexColumns = append(indexColumns, columnName)
+		}
+		if err := indexColRows.Err(); err != nil {
+			return schema, errors.Join(fmt.Errorf("sqlite: 遍历索引 %q 列失败: %w", index.name, err), indexColRows.Close())
+		}
+		if err := indexColRows.Close(); err != nil {
+			return schema, fmt.Errorf("sqlite: 关闭索引 %q 列结果失败: %w", index.name, err)
+		}
+		if len(indexColumns) == 0 {
+			return schema, fmt.Errorf("sqlite: 索引 %q 未返回任何列", index.name)
+		}
 		schema.Indexes = append(schema.Indexes, types.IndexMeta{
-			Name:     it.name,
-			Columns:  idxCols,
-			IsUnique: it.unique,
+			Name: index.name, Columns: indexColumns, IsUnique: index.unique,
 		})
 	}
 
-	// 外键：PRAGMA foreign_key_list 返回列 (id, seq, table, from, to, on_update, on_delete, match)，
-	// 复合外键每个成员列一行（seq 递增），按 id 分组聚合。
-	// 此前外键完全没有读取，SQLite→任意目标的外键约束会静默丢失。
+	// Aggregate composite foreign keys in the order returned by SQLite.
 	fkRows, err := a.db.QueryContext(ctx, fmt.Sprintf("PRAGMA foreign_key_list(%s)", escapeIdent(tableName)))
-	if err == nil {
-		type fkAcc struct {
-			refTable           string
-			cols, refCols      []string
-			onUpdate, onDelete string
+	if err != nil {
+		return schema, fmt.Errorf("sqlite: 查询外键信息失败: %w", err)
+	}
+	type foreignKeyInfo struct {
+		refTable string
+		columns, refColumns []string
+		onUpdate, onDelete string
+	}
+	foreignKeys := map[int]*foreignKeyInfo{}
+	var foreignKeyIDs []int
+	for fkRows.Next() {
+		var id, seq int
+		var refTable, from string
+		var to sql.NullString
+		var onUpdate, onDelete string
+		var match any
+		if err := fkRows.Scan(&id, &seq, &refTable, &from, &to, &onUpdate, &onDelete, &match); err != nil {
+			return schema, errors.Join(fmt.Errorf("sqlite: 读取外键信息失败: %w", err), fkRows.Close())
 		}
-		acc := map[int]*fkAcc{}
-		var ids []int
-		for fkRows.Next() {
-			var id, seq int
-			var refTable, from string
-			var to sql.NullString
-			var onUpdate, onDelete string
-			var match any
-			if err := fkRows.Scan(&id, &seq, &refTable, &from, &to, &onUpdate, &onDelete, &match); err != nil {
-				break
-			}
-			f, ok := acc[id]
-			if !ok {
-				f = &fkAcc{refTable: refTable, onUpdate: onUpdate, onDelete: onDelete}
-				acc[id] = f
-				ids = append(ids, id)
-			}
-			f.cols = append(f.cols, from)
-			if to.Valid && to.String != "" {
-				f.refCols = append(f.refCols, to.String)
-			} else {
-				// 未显式指定引用列 = 引用父表主键；SQLite 只支持单列 rowid 主键场景，
-				// 置空由生成端跳过（避免错误引用）
-				f.refCols = append(f.refCols, "")
-			}
+		fk, ok := foreignKeys[id]
+		if !ok {
+			fk = &foreignKeyInfo{refTable: refTable, onUpdate: onUpdate, onDelete: onDelete}
+			foreignKeys[id] = fk
+			foreignKeyIDs = append(foreignKeyIDs, id)
 		}
-		fkRows.Close()
-		for _, id := range ids {
-			f := acc[id]
-			if len(f.cols) == 0 || f.refTable == "" {
-				continue
-			}
-			schema.ForeignKeys = append(schema.ForeignKeys, types.ForeignKeyMeta{
-				Name:       fmt.Sprintf("FK_%d", id),
-				Columns:    f.cols,
-				RefTable:   f.refTable,
-				RefColumns: f.refCols,
-				OnDelete:   f.onDelete,
-				OnUpdate:   f.onUpdate,
-			})
+		fk.columns = append(fk.columns, from)
+		if to.Valid && to.String != "" {
+			fk.refColumns = append(fk.refColumns, to.String)
+		} else {
+			fk.refColumns = append(fk.refColumns, "")
 		}
+	}
+	if err := fkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("sqlite: 遍历外键信息失败: %w", err), fkRows.Close())
+	}
+	if err := fkRows.Close(); err != nil {
+		return schema, fmt.Errorf("sqlite: 关闭外键信息结果失败: %w", err)
+	}
+	for _, id := range foreignKeyIDs {
+		fk := foreignKeys[id]
+		if len(fk.columns) == 0 || fk.refTable == "" {
+			return schema, fmt.Errorf("sqlite: 外键 %d 元数据不完整", id)
+		}
+		schema.ForeignKeys = append(schema.ForeignKeys, types.ForeignKeyMeta{
+			Name: fmt.Sprintf("FK_%d", id), Columns: fk.columns,
+			RefTable: fk.refTable, RefColumns: fk.refColumns,
+			OnDelete: fk.onDelete, OnUpdate: fk.onUpdate,
+		})
 	}
 
 	return schema, nil
@@ -384,9 +382,38 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 	return count > 0, nil
 }
 
+var sqliteBackupNamePattern = regexp.MustCompile("^_bak_(.+)_(\\d{8}_\\d{6}(?:_\\d{9})?)$")
+
+func isValidSQLiteBackupName(backupName string) bool {
+	match := sqliteBackupNamePattern.FindStringSubmatch(backupName)
+	if match == nil {
+		return false
+	}
+	timestamp := match[2]
+	layout := "20060102_150405"
+	if len(timestamp) == len("20060102_150405_000000000") {
+		timestamp = timestamp[:15] + "." + timestamp[16:]
+		layout = "20060102_150405.000000000"
+	}
+	_, err := time.Parse(layout, timestamp)
+	return err == nil
+}
+
+func validateSQLiteRestoreNames(backupName, originalName string) error {
+	if !isValidSQLiteBackupName(backupName) {
+		return fmt.Errorf("sqlite: invalid backup name %q", backupName)
+	}
+	match := sqliteBackupNamePattern.FindStringSubmatch(backupName)
+	if originalName == "" || match[1] != originalName {
+		return fmt.Errorf("sqlite: backup %q does not belong to target table %q", backupName, originalName)
+	}
+	return nil
+}
+
 // BackupTable 将表重命名为备份表名
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405"))
+	now := time.Now().UTC()
+	backupName := fmt.Sprintf("_bak_%s_%s_%09d", tableName, now.Format("20060102_150405"), now.Nanosecond())
 	_, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", escapeIdent(tableName), escapeIdent(backupName)))
 	if err != nil {
 		return "", fmt.Errorf("sqlite: 备份表失败 (%s→%s): %w", tableName, backupName, err)
@@ -395,40 +422,223 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 }
 
 // RestoreFromBackup 从备份表恢复
-func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	// DROP 被其他表外键引用的父表时会触发 FOREIGN KEY constraint failed
-	// （DROP 对父表行做隐式参照检查）。恢复是原子的改名操作，恢复后约束依然成立，
-	// 参照检查只会误伤中间状态，参照 SQLite 官方批量操作建议临时关闭，结束再恢复。
-	if _, err := a.db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
-		return fmt.Errorf("sqlite: 关闭外键检查失败: %w", err)
+func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) (retErr error) {
+	if err := validateSQLiteRestoreNames(backupName, originalName); err != nil {
+		return err
 	}
+
+	// Pin one physical connection for the entire operation. PRAGMA
+	// foreign_keys is connection-scoped; issuing it through *sql.DB and then
+	// starting a transaction leaves a window where another goroutine can use
+	// the same pooled connection while enforcement is disabled.
+	conn, err := a.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("sqlite: 获取恢复专用连接失败: %w", err)
+	}
+	committed := false
 	defer func() {
-		_, _ = a.db.ExecContext(context.Background(), "PRAGMA foreign_keys=ON")
+		if _, restoreErr := conn.ExecContext(context.Background(), "PRAGMA foreign_keys=ON"); restoreErr != nil {
+			// A connection with foreign-key enforcement disabled must never
+			// return to database/sql's pool. ErrBadConn makes Raw discard it.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			if committed {
+				retErr = &types.RestoreCommittedError{Err: fmt.Errorf("sqlite: 恢复事务已提交，但重新启用外键检查失败，连接已从连接池淘汰: %w", restoreErr)}
+			} else if retErr == nil {
+				retErr = fmt.Errorf("sqlite: 恢复后重新启用外键检查失败，连接已从连接池淘汰: %w", restoreErr)
+			} else {
+				retErr = fmt.Errorf("%w；重新启用外键检查失败，连接已从连接池淘汰: %v", retErr, restoreErr)
+			}
+		}
+		if closeErr := conn.Close(); closeErr != nil {
+			cleanupErr := fmt.Errorf("sqlite: 释放恢复专用连接失败: %w", closeErr)
+			if retErr != nil {
+				cleanupErr = fmt.Errorf("%w；%v", retErr, cleanupErr)
+			}
+			if committed {
+				retErr = &types.RestoreCommittedError{Err: cleanupErr}
+			} else {
+				retErr = cleanupErr
+			}
+		}
 	}()
 
-	exists, _ := a.TableExists(ctx, originalName)
-	if exists {
-		_, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", escapeIdent(originalName)))
-		if err != nil {
-			return fmt.Errorf("sqlite: 恢复备份时删除当前表失败: %w", err)
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+		return fmt.Errorf("sqlite: 关闭外键检查失败: %w", err)
+	}
+
+	// SQLite 支持事务性 DDL。事务也必须从已固定的连接创建，确保
+	// foreign_keys 的开关、DROP/RENAME、foreign_key_check 全部在同一连接。
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlite: 开始恢复事务失败: %w", err)
+	}
+	rollback := func(cause error) error {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && rollbackErr != sql.ErrTxDone {
+			return fmt.Errorf("%w；回滚恢复事务失败: %v", cause, rollbackErr)
+		}
+		return cause
+	}
+
+	invalidViewsBefore, err := sqliteInvalidViews(ctx, tx)
+	if err != nil {
+		return rollback(fmt.Errorf("sqlite: 恢复前检查视图失败: %w", err))
+	}
+
+	var count int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND lower(name)=lower(?)", originalName).Scan(&count); err != nil {
+		return rollback(fmt.Errorf("sqlite: 检查恢复目标是否存在失败: %w", err))
+	}
+	if count > 0 {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s", escapeIdent(originalName))); err != nil {
+			return rollback(fmt.Errorf("sqlite: 恢复备份时删除当前表失败: %w", err))
 		}
 	}
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", escapeIdent(backupName), escapeIdent(originalName)))
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", escapeIdent(backupName), escapeIdent(originalName))); err != nil {
+		return rollback(fmt.Errorf("sqlite: 恢复备份失败 (%s→%s): %w", backupName, originalName, err))
+	}
+
+	// integrity_check(table) 检查恢复表及其索引的底层结构；在事务提交前
+	// 执行，避免结构损坏的备份被当作成功恢复。
+	quickRows, err := tx.QueryContext(ctx, fmt.Sprintf("PRAGMA integrity_check(%s)", escapeIdent(originalName)))
 	if err != nil {
-		return fmt.Errorf("sqlite: 恢复备份失败 (%s→%s): %w", backupName, originalName, err)
+		return rollback(fmt.Errorf("sqlite: 检查恢复表结构完整性失败: %w", err))
+	}
+	quickCheckCount := 0
+	var quickCheckFailure string
+	for quickRows.Next() {
+		var result string
+		if err := quickRows.Scan(&result); err != nil {
+			_ = quickRows.Close()
+			return rollback(fmt.Errorf("sqlite: 读取恢复表完整性检查结果失败: %w", err))
+		}
+		quickCheckCount++
+		if result != "ok" && quickCheckFailure == "" {
+			quickCheckFailure = result
+		}
+	}
+	if err := quickRows.Err(); err != nil {
+		_ = quickRows.Close()
+		return rollback(fmt.Errorf("sqlite: 遍历恢复表完整性检查结果失败: %w", err))
+	}
+	if err := quickRows.Close(); err != nil {
+		return rollback(fmt.Errorf("sqlite: 关闭恢复表完整性检查结果失败: %w", err))
+	}
+	if quickCheckCount == 0 {
+		return rollback(fmt.Errorf("sqlite: 恢复表 %q 的完整性检查未返回结果", originalName))
+	}
+	if quickCheckFailure != "" {
+		return rollback(fmt.Errorf("sqlite: 恢复表结构完整性检查失败，已回滚: %s", quickCheckFailure))
+	}
+
+	// foreign_keys=ON 不会追溯检查关闭期间写入的数据；提交前显式检查
+	// 整个数据库，避免恢复父表时留下其他表的孤立外键引用。
+	fkRows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return rollback(fmt.Errorf("sqlite: 检查恢复后的外键约束失败: %w", err))
+	}
+	var violation string
+	for fkRows.Next() {
+		var tableName, parentName string
+		var rowID sql.NullInt64
+		var fkID int
+		if err := fkRows.Scan(&tableName, &rowID, &parentName, &fkID); err != nil {
+			_ = fkRows.Close()
+			return rollback(fmt.Errorf("sqlite: 读取外键检查结果失败: %w", err))
+		}
+		violation = fmt.Sprintf("table %q rowid %v references %q (foreign key %d)", tableName, rowID, parentName, fkID)
+		break
+	}
+	if err := fkRows.Err(); err != nil {
+		_ = fkRows.Close()
+		return rollback(fmt.Errorf("sqlite: 遍历外键检查结果失败: %w", err))
+	}
+	if err := fkRows.Close(); err != nil {
+		return rollback(fmt.Errorf("sqlite: 关闭外键检查结果失败: %w", err))
+	}
+	if violation != "" {
+		return rollback(fmt.Errorf("sqlite: 恢复会产生外键冲突，已回滚: %s", violation))
+	}
+
+	// SQLite integrity_check and foreign_key_check do not validate view SQL.
+	// A restored table can therefore leave a view present but unqueryable when
+	// its columns changed. Validate every view before committing the DDL.
+	if err := validateSQLiteViews(ctx, tx, invalidViewsBefore); err != nil {
+		return rollback(fmt.Errorf("sqlite: 恢复后视图验证失败，已回滚: %w", err))
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlite: 提交恢复事务失败: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+
+func sqliteInvalidViews(ctx context.Context, tx *sql.Tx) (map[string]string, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT name FROM sqlite_master WHERE type='view' ORDER BY name")
+	if err != nil {
+		return nil, fmt.Errorf("读取视图列表失败: %w", err)
+	}
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("读取视图名称失败: %w", err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("遍历视图列表失败: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("关闭视图列表失败: %w", err)
+	}
+	invalid := make(map[string]string)
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("视图验证上下文已结束: %w", err)
+		}
+		viewRows, err := tx.QueryContext(ctx, fmt.Sprintf("SELECT * FROM %s LIMIT 0", escapeIdent(name)))
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("验证视图 %q 时上下文已结束: %w", name, ctxErr)
+			}
+			invalid[name] = err.Error()
+			continue
+		}
+		if err := viewRows.Close(); err != nil {
+			return nil, fmt.Errorf("关闭视图 %q 验证结果失败: %w", name, err)
+		}
+	}
+	return invalid, nil
+}
+
+func validateSQLiteViews(ctx context.Context, tx *sql.Tx, invalidBefore map[string]string) error {
+	invalidAfter, err := sqliteInvalidViews(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for name, cause := range invalidAfter {
+		if _, existedBefore := invalidBefore[name]; !existedBefore {
+			return fmt.Errorf("视图 %q 在恢复后无法解析: %s", name, cause)
+		}
 	}
 	return nil
 }
 
 // DropBackup 删除备份表
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
+	if !isValidSQLiteBackupName(backupName) {
+		return fmt.Errorf("sqlite: refusing to drop non-backup table %q", backupName)
+	}
 	_, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", escapeIdent(backupName)))
 	if err != nil {
 		return fmt.Errorf("sqlite: 删除备份表失败: %w", err)
 	}
 	return nil
 }
-
 // GenerateCreateTableDDL 生成建表 SQL（类型经 typeconv 映射，支持异构迁移）
 // 注意：禁止使用 CREATE TABLE IF NOT EXISTS —— 目标表已存在时建表会被
 // 静默跳过，掩盖前置的备份/删除判断失效，导致数据重复追加。
@@ -608,6 +818,12 @@ func (a *Adapter) resolveActualTableName(ctx context.Context, tableName string) 
 
 // ReadData 按偏移量分页读取数据
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
+		return nil, fmt.Errorf("sqlite: 分页参数无效: %w", err)
+	}
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: 获取表结构失败: %w", err)
@@ -620,6 +836,9 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 
 // ReadDataKeyset 基于单列主键的游标分页读取
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: 获取表结构失败: %w", err)
@@ -642,6 +861,10 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []string, rows []types.Row) error {
 	if len(rows) == 0 {
 		return nil
+	}
+
+	if err := types.ValidateWriteData(columns, rows); err != nil {
+		return fmt.Errorf("%s: 无效的批量写入参数: %w", "sqlite", err)
 	}
 
 	// 预处理 time.Time 值，统一格式化为标准 datetime
@@ -724,15 +947,22 @@ func (a *Adapter) MapType(col types.ColumnMeta) string {
 // scanRows 执行查询并按列名映射为 Row
 // 二进制安全：通过 ColumnTypes 识别 BLOB 列，保留 []byte 不转 string，
 // 防止 BLOB 数据被损坏（NULL 字节、非 UTF-8 字节丢失）。
-func (a *Adapter) scanRows(ctx context.Context, query string, args []any, cols []string) ([]types.Row, error) {
+func (a *Adapter) scanRows(ctx context.Context, query string, args []any, cols []string) (result []types.Row, resultErr error) {
 	rows, err := a.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: 查询数据失败: %w", err)
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("sqlite: 关闭数据查询结果失败: %w", closeErr))
+		}
+	}()
 
 	// 检测二进制列（BLOB），保留 []byte 不转 string
-	colTypes, _ := rows.ColumnTypes()
+	colTypes, err := rows.ColumnTypes()
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: 读取查询列类型失败: %w", err)
+	}
 	isBinary := make([]bool, len(cols))
 	for i, ct := range colTypes {
 		if i >= len(cols) {
@@ -745,7 +975,6 @@ func (a *Adapter) scanRows(ctx context.Context, query string, args []any, cols [
 		}
 	}
 
-	var result []types.Row
 	for rows.Next() {
 		values := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
@@ -785,7 +1014,7 @@ func schemaColumnNames(schema types.TableSchema) []string {
 }
 
 // GetTriggers 获取 SQLite 触发器定义
-func (a *Adapter) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) {
+func (a *Adapter) GetTriggers(ctx context.Context) (triggers []types.TriggerMeta, resultErr error) {
 	rows, err := a.db.QueryContext(ctx, `
 		SELECT name, sql FROM sqlite_master
 		WHERE type='trigger' AND name NOT LIKE 'sqlite_%'
@@ -794,9 +1023,12 @@ func (a *Adapter) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) 
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: 查询触发器失败: %w", err)
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("sqlite: 关闭触发器查询结果失败: %w", closeErr))
+		}
+	}()
 
-	var triggers []types.TriggerMeta
 	for rows.Next() {
 		var name, sqlText sql.NullString
 		if err := rows.Scan(&name, &sqlText); err != nil {
@@ -853,6 +1085,9 @@ func escapeIdent(s string) string {
 // SQLite 的 rowid 是内置的物理行标识符（整数自增），即使无主键也可用。
 // 返回的每行包含 _physrowid 列存储 rowid，编排器用它推进游标并在写入前移除。
 func (a *Adapter) ReadDataByPhysicalRowID(ctx context.Context, tableName string, lastRowID any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: 获取表结构失败: %w", err)

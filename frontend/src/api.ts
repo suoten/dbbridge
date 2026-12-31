@@ -39,6 +39,7 @@ export interface GetTablesResult {
 export interface SimpleResult {
   success: boolean
   error?: string
+  warning?: string
 }
 
 export interface BackupItem {
@@ -50,6 +51,19 @@ export interface GetBackupTablesResult {
   success: boolean
   tables?: BackupItem[]
   error?: string
+  warning?: string
+}
+
+export interface BackupAuditRecord {
+  id: number
+  action: string
+  databaseType: string
+  host: string
+  database: string
+  backupName: string
+  status: string
+  details?: string
+  createdAt: string
 }
 
 export interface RestoreRequest {
@@ -63,12 +77,17 @@ export interface RestoreTableResult {
   backupName?: string
   original?: string
   error?: string
+  warning?: string
 }
 
 export interface RestoreAllResult {
   successCount: number
   failedCount: number
+  cancelledCount: number
+  restoredItems?: string[]
   failedItems?: string[]
+  cancelledItems?: string[]
+  warnings?: string[]
 }
 
 export interface MigrationRecord {
@@ -301,21 +320,42 @@ export async function OpenInFolder(path: string): Promise<SimpleResult> {
 // ====================================================================
 
 // Web 端点请求体为 {config}，响应为 {backups}；对齐成绑定层的 {success, tables}
+export async function GetBackupAudit(action = '', status = ''): Promise<BackupAuditRecord[]> {
+  const app = wailsApp()
+  if (app) return app.GetBackupAuditFiltered(action, status)
+  const params = new URLSearchParams()
+  if (action) params.set('action', action)
+  if (status) params.set('status', status)
+  params.set('limit', '100')
+  return getJSON<BackupAuditRecord[]>(`/api/backup-audit?${params.toString()}`)
+}
+
+export async function ClearBackupAudit(): Promise<SimpleResult> {
+  const app = wailsApp()
+  if (app) return app.ClearBackupAudit()
+  return postJSON<SimpleResult>('/api/backup-audit/clear', {})
+}
+
 export async function GetBackupTables(config: ConnectionConfig): Promise<GetBackupTablesResult> {
   const app = wailsApp()
   if (app) return app.GetBackupTables(config)
-  const data = await postJSON<{ backups?: BackupItem[] }>('/api/backups', { config })
-  return { success: true, tables: data.backups || [] }
+  const data = await postJSON<{ backups?: BackupItem[]; warning?: string }>('/api/backups', { config })
+  return { success: true, tables: data.backups || [], warning: data.warning }
 }
 
 export async function RestoreTable(req: RestoreRequest): Promise<RestoreTableResult> {
   const app = wailsApp()
   if (app) return app.RestoreTable(req)
-  const data = await postJSON<{ success: boolean; restored?: string }>('/api/backups/restore', {
+  const data = await postJSON<{ success: boolean; restored?: string; warning?: string }>('/api/backups/restore', {
     config: req.connection,
     backupName: req.backupName,
   })
-  return { success: !!data.success, backupName: req.backupName, original: data.restored }
+  return {
+    success: !!data.success,
+    backupName: req.backupName,
+    original: data.restored,
+    warning: data.warning,
+  }
 }
 
 // 绑定层与 Web 端点响应形状一致（{successCount, failedCount, failedItems}）

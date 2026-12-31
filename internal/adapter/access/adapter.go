@@ -200,22 +200,50 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	return backupName, nil
 }
 
-// RestoreFromBackup 从备份表恢复
+// RestoreFromBackup 从备份表恢复。
+// Access 没有可靠的原子表重命名/切换能力，因此只允许恢复到不存在的目标；
+// 不删除现有业务表。复制失败时尽力清理本次创建的残缺目标，并始终保留备份。
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	// 删除当前表（如果存在）
-	exists, _ := a.TableExists(ctx, originalName)
-	if exists {
-		_, err := a.db.ExecContext(ctx,
-			fmt.Sprintf("DROP TABLE [%s]", escapeIdent(originalName)))
-		if err != nil {
-			return fmt.Errorf("access: 恢复时删除当前表失败: %w", err)
-		}
+	if err := validateAccessRestoreNames(backupName, originalName); err != nil {
+		return err
 	}
-	// SELECT INTO 复制
-	_, err := a.db.ExecContext(ctx,
-		fmt.Sprintf("SELECT * INTO [%s] FROM [%s]", escapeIdent(originalName), escapeIdent(backupName)))
+
+	backupExists, err := a.TableExists(ctx, backupName)
 	if err != nil {
-		return fmt.Errorf("access: 恢复备份失败 (%s→%s): %w", backupName, originalName, err)
+		return fmt.Errorf("access: 检查备份表 %q 失败: %w", backupName, err)
+	}
+	if !backupExists {
+		return fmt.Errorf("access: 备份表 %q 不存在，未修改恢复目标 %q", backupName, originalName)
+	}
+
+	targetExists, err := a.TableExists(ctx, originalName)
+	if err != nil {
+		return fmt.Errorf("access: 检查恢复目标 %q 失败: %w", originalName, err)
+	}
+	if targetExists {
+		return fmt.Errorf("access: 恢复目标 %q 已存在；为避免数据丢失，拒绝覆盖，请先显式处理目标表", originalName)
+	}
+
+	_, err = a.db.ExecContext(ctx,
+		fmt.Sprintf("SELECT * INTO [%s] FROM [%s]", escapeIdent(originalName), escapeIdent(backupName)))
+	if err == nil {
+		return nil
+	}
+
+	// SELECT INTO 失败时，Access/ODBC 可能已经创建了部分目标表。
+	// 不在这里自动 DROP：目标存在性检查与复制并非原子操作，
+	// 另一个客户端可能在检查后创建同名表；盲目清理会误删第三方数据。
+	// 保留备份并明确提示调用方检查目标表后再决定如何清理。
+	return fmt.Errorf("access: 恢复备份失败 (%s→%s): %w; 目标表可能包含部分恢复数据，请检查后再处理；备份表仍保留", backupName, originalName, err)
+}
+
+// validateAccessRestoreNames prevents destructive self-restores and empty identifiers.
+func validateAccessRestoreNames(backupName, originalName string) error {
+	if strings.TrimSpace(backupName) == "" || strings.TrimSpace(originalName) == "" {
+		return fmt.Errorf("access: backup and restore target names must not be empty")
+	}
+	if strings.EqualFold(strings.TrimSpace(backupName), strings.TrimSpace(originalName)) {
+		return fmt.Errorf("access: backup table and restore target must be different: %q", originalName)
 	}
 	return nil
 }

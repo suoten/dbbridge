@@ -175,3 +175,26 @@ func TestGenerateRoutineDDLNotSupported(t *testing.T) {
 		t.Error("GenerateRoutineDDL 应返回错误")
 	}
 }
+
+func TestValidateAccessRestoreNames(t *testing.T) {
+	tests := []struct {
+		name       string
+		backup     string
+		target     string
+		wantErr    bool
+	}{
+		{name: "distinct names", backup: "_bak_users_20261231_120000", target: "users"},
+		{name: "empty backup", backup: " ", target: "users", wantErr: true},
+		{name: "empty target", backup: "_bak_users_20261231_120000", target: "", wantErr: true},
+		{name: "same names", backup: "users", target: "users", wantErr: true},
+		{name: "same names ignoring case", backup: "Users", target: " users ", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateAccessRestoreNames(tt.backup, tt.target)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validateAccessRestoreNames(%q, %q) error = %v, wantErr %v", tt.backup, tt.target, err, tt.wantErr)
+			}
+		})
+	}
+}

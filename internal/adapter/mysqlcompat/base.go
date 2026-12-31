@@ -7,17 +7,19 @@ package mysqlcompat
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
+	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
 	"github.com/go-sql-driver/mysql"
-	_ "github.com/go-sql-driver/mysql"
 )
 
 // Base MySQL 兼容协议适配器基座。
@@ -92,7 +94,7 @@ func (a *Base) GetVersion(ctx context.Context) (string, error) {
 }
 
 // GetTables 获取所有表
-func (a *Base) GetTables(ctx context.Context) ([]types.TableMeta, error) {
+func (a *Base) GetTables(ctx context.Context) (tables []types.TableMeta, retErr error) {
 	rows, err := a.db.QueryContext(ctx, `
 		SELECT TABLE_NAME, TABLE_COMMENT
 		FROM information_schema.TABLES
@@ -103,9 +105,9 @@ func (a *Base) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询表列表失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, rows.Close()) }()
 
-	var tables []types.TableMeta
+	tables = nil
 	for rows.Next() {
 		var name, comment string
 		if err := rows.Scan(&name, &comment); err != nil {
@@ -125,8 +127,8 @@ func (a *Base) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 // GetTableSchema 获取表结构。
 // tableName 支持 "schema.table" 限定名（Schema 映射场景由 orchestrator 传入）；
 // 未配置映射时为普通表名，行为与既往版本一致。
-func (a *Base) GetTableSchema(ctx context.Context, tableName string) (types.TableSchema, error) {
-	schema := types.TableSchema{
+func (a *Base) GetTableSchema(ctx context.Context, tableName string) (schema types.TableSchema, retErr error) {
+	schema = types.TableSchema{
 		Name: tableName,
 	}
 	schemaName, table := types.SplitQualified(tableName)
@@ -169,7 +171,7 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 	if err != nil {
 		return schema, fmt.Errorf("%s: 查询列信息失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, rows.Close()) }()
 
 	var columns []types.ColumnMeta
 	var pkColumns []string
@@ -239,7 +241,7 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 	if err != nil {
 		return schema, fmt.Errorf("%s: 查询索引信息失败: %w", a.brand(), err)
 	}
-	defer indexRows.Close()
+	defer func() { retErr = errors.Join(retErr, indexRows.Close()) }()
 
 	indexMap := make(map[string]*types.IndexMeta)
 	var indexOrder []string
@@ -295,7 +297,7 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 	if err != nil {
 		return schema, fmt.Errorf("%s: 查询外键信息失败: %w", a.brand(), err)
 	}
-	defer fkRows.Close()
+	defer func() { retErr = errors.Join(retErr, fkRows.Close()) }()
 	fkMap := make(map[string]*types.ForeignKeyMeta)
 	var fkOrder []string
 	for fkRows.Next() {
@@ -335,17 +337,22 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 		WHERE cc.CONSTRAINT_SCHEMA = CASE WHEN ? = '' THEN DATABASE() ELSE ? END
 		AND cc.TABLE_NAME = ?
 	`, append(schemaArgs, table)...)
-	if err == nil {
-		for checkRows.Next() {
-			var name, clause string
-			if err := checkRows.Scan(&name, &clause); err == nil {
-				schema.Checks = append(schema.Checks, types.CheckMeta{
-					Name:       name,
-					Definition: clause,
-				})
-			}
+	if err != nil {
+		return schema, fmt.Errorf("%s: 查询 CHECK 约束失败: %w", a.brand(), err)
+	}
+	defer func() { retErr = errors.Join(retErr, checkRows.Close()) }()
+	for checkRows.Next() {
+		var name, clause string
+		if err := checkRows.Scan(&name, &clause); err != nil {
+			return schema, fmt.Errorf("%s: 读取 CHECK 约束失败: %w", a.brand(), err)
 		}
-		checkRows.Close()
+		schema.Checks = append(schema.Checks, types.CheckMeta{
+			Name:       name,
+			Definition: clause,
+		})
+	}
+	if err := checkRows.Err(); err != nil {
+		return schema, fmt.Errorf("%s: 遍历 CHECK 约束失败: %w", a.brand(), err)
 	}
 
 	return schema, nil
@@ -387,13 +394,20 @@ func (a *Base) TableExists(ctx context.Context, tableName string) (bool, error) 
 // BackupTable 将表重命名为备份表名（支持 "schema.table" 限定名，
 // 备份表落在同一 Schema 下，返回限定名便于后续恢复/删除定位）
 func (a *Base) BackupTable(ctx context.Context, tableName string) (string, error) {
-	schemaName, table := types.SplitQualified(tableName)
-	backupName := fmt.Sprintf("_bak_%s_%s", table, time.Now().Format("20060102_150405"))
+	schemaName, _ := types.SplitQualified(tableName)
+	backupName, err := newBackupTableName()
+	if err != nil {
+		return "", fmt.Errorf("%s: 生成备份表名失败: %w", a.brand(), err)
+	}
 	qualifiedBackup := backupName
 	if schemaName != "" {
 		qualifiedBackup = schemaName + "." + backupName
 	}
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s",
+	// A random, fixed-length name avoids same-second collisions and keeps
+	// the identifier within MySQL-compatible servers' 64-character limit.
+	// RENAME TABLE itself arbitrates concurrent attempts atomically: if the
+	// generated name is already occupied, the rename fails without replacing it.
+	_, err = a.db.ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s",
 		qualifyTable(tableName), qualifyTable(qualifiedBackup)))
 	if err != nil {
 		return "", fmt.Errorf("%s: 备份表失败 (%s→%s): %w", a.brand(), tableName, qualifiedBackup, err)
@@ -401,21 +415,118 @@ func (a *Base) BackupTable(ctx context.Context, tableName string) (string, error
 	return qualifiedBackup, nil
 }
 
-// RestoreFromBackup 从备份表恢复（删除当前同名表，将备份表重命名回去）
-func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	exists, _ := a.TableExists(ctx, originalName)
-	if exists {
-		_, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", qualifyTable(originalName)))
-		if err != nil {
-			return fmt.Errorf("%s: 恢复备份时删除当前表失败: %w", a.brand(), err)
-		}
+func newBackupTableName() (string, error) {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return "", err
 	}
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s",
-		qualifyTable(backupName), qualifyTable(originalName)))
+	return fmt.Sprintf("_dbb_bak_%x", suffix[:]), nil
+}
+
+// RestoreFromBackup 从备份表恢复（删除当前同名表，将备份表重命名回去）
+func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName string) (retErr error) {
+	if backupName == originalName {
+		return fmt.Errorf("MySQL-compatible: backup table and restore target must be different: %q", originalName)
+	}
+	lockName := restoreLockName(originalName)
+	conn, err := a.db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("%s: 恢复备份失败 (%s→%s): %w", a.brand(), backupName, originalName, err)
+		return fmt.Errorf("%s: 获取恢复专用连接失败: %w", a.brand(), err)
+	}
+	restoreCommitted := false
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			combined := errors.Join(retErr, fmt.Errorf("%s: 关闭恢复专用连接失败: %w", a.brand(), closeErr))
+			if restoreCommitted {
+				retErr = &types.RestoreCommittedError{Err: combined}
+			} else {
+				retErr = combined
+			}
+		}
+	}()
+	var lockResult sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 30)", lockName).Scan(&lockResult); err != nil {
+		return fmt.Errorf("%s: 获取恢复锁失败: %w", a.brand(), err)
+	}
+	if !lockResult.Valid || lockResult.Int64 != 1 {
+		return fmt.Errorf("%s: 无法获取目标 %s 的恢复锁（GET_LOCK 返回 %v）", a.brand(), originalName, lockResult)
+	}
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var releaseResult sql.NullInt64
+		releaseErr := conn.QueryRowContext(releaseCtx, "SELECT RELEASE_LOCK(?)", lockName).Scan(&releaseResult)
+		if releaseErr == nil && (!releaseResult.Valid || releaseResult.Int64 != 1) {
+			releaseErr = fmt.Errorf("RELEASE_LOCK returned %v", releaseResult)
+		}
+		if releaseErr != nil {
+			combined := errors.Join(retErr, fmt.Errorf("%s: 释放恢复锁失败: %w", a.brand(), releaseErr))
+			if restoreCommitted {
+				retErr = &types.RestoreCommittedError{Err: combined}
+			} else {
+				retErr = combined
+			}
+		}
+	}()
+	backupExists, err := tableExistsOnConn(ctx, conn, backupName)
+	if err != nil {
+		return fmt.Errorf("MySQL-compatible: 检查备份表是否存在失败: %w", err)
+	}
+	if !backupExists {
+		return fmt.Errorf("MySQL-compatible: 备份表 %s 不存在，拒绝恢复目标 %s", backupName, originalName)
+	}
+	targetExists, err := tableExistsOnConn(ctx, conn, originalName)
+	if err != nil {
+		return fmt.Errorf("%s: 检查恢复目标是否存在失败: %w", a.brand(), err)
+	}
+	if !targetExists {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s", qualifyTable(backupName), qualifyTable(originalName))); err != nil {
+			return fmt.Errorf("%s: 恢复备份失败 (%s→%s): %w", a.brand(), backupName, originalName, err)
+		}
+		restoreCommitted = true
+		return nil
+	}
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return fmt.Errorf("%s: 生成恢复回滚表名失败: %w", a.brand(), err)
+	}
+	schema, _ := types.SplitQualified(originalName)
+	rollbackBare := fmt.Sprintf("_dbbridge_restore_old_%x", suffix[:])
+	rollbackName := rollbackBare
+	if schema != "" {
+		rollbackName = schema + "." + rollbackBare
+	}
+	rollbackExists, err := tableExistsOnConn(ctx, conn, rollbackName)
+	if err != nil {
+		return fmt.Errorf("%s: 检查恢复临时表名失败: %w", a.brand(), err)
+	}
+	if rollbackExists {
+		return fmt.Errorf("%s: 恢复临时表 %s 已存在，拒绝覆盖", a.brand(), rollbackName)
+	}
+	statement := fmt.Sprintf("RENAME TABLE %s TO %s, %s TO %s", qualifyTable(originalName), qualifyTable(rollbackName), qualifyTable(backupName), qualifyTable(originalName))
+	if _, err := conn.ExecContext(ctx, statement); err != nil {
+		return fmt.Errorf("%s: 原子切换恢复目标失败；原目标和备份表均应保持原状: %w", a.brand(), err)
+	}
+	restoreCommitted = true
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s", qualifyTable(rollbackName))); err != nil {
+		return &types.RestoreCommittedError{Err: fmt.Errorf("%s: 恢复已成功，但旧目标表清理失败；旧目标保留在 %s: %w", a.brand(), rollbackName, err)}
 	}
 	return nil
+}
+
+func restoreLockName(target string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(target))))
+	return fmt.Sprintf("dbbridge:restore:%x", sum[:16])
+}
+
+func tableExistsOnConn(ctx context.Context, conn *sql.Conn, tableName string) (bool, error) {
+	schema, table := types.SplitQualified(tableName)
+	query := "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = COALESCE(NULLIF(?, ''), DATABASE()) AND TABLE_NAME = ?"
+	var count int
+	if err := conn.QueryRowContext(ctx, query, schema, table).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 // DropBackup 删除备份表
@@ -604,6 +715,12 @@ func (a *Base) GenerateDropTableDDL(tableName string) (string, error) {
 
 // ReadData 按偏移量分页读取数据
 func (a *Base) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
+		return nil, fmt.Errorf("%s: 分页参数无效: %w", a.brand(), err)
+	}
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
@@ -616,6 +733,9 @@ func (a *Base) ReadData(ctx context.Context, tableName string, offset, limit int
 
 // ReadDataKeyset 基于单列主键的游标分页读取（深翻页 O(1)，替代 OFFSET）
 func (a *Base) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
@@ -640,22 +760,26 @@ func (a *Base) WriteData(ctx context.Context, tableName string, columns []string
 		return nil
 	}
 
-		// 预处理 time.Time 值，统一格式化为标准 datetime（保留微秒精度）
-		processedRows := make([][]any, len(rows))
-		for i, row := range rows {
-			values := make([]any, len(columns))
-			for j, col := range columns {
-				if val, ok := row[col]; ok {
-					if t, isTime := val.(time.Time); isTime {
-						val = t.Format("2006-01-02 15:04:05.999999")
-					}
-					values[j] = val
-				} else {
-					values[j] = nil
+	if err := types.ValidateWriteData(columns, rows); err != nil {
+		return fmt.Errorf("%s: 无效的批量写入参数: %w", a.brand(), err)
+	}
+
+	// 预处理 time.Time 值，统一格式化为标准 datetime（保留微秒精度）
+	processedRows := make([][]any, len(rows))
+	for i, row := range rows {
+		values := make([]any, len(columns))
+		for j, col := range columns {
+			if val, ok := row[col]; ok {
+				if t, isTime := val.(time.Time); isTime {
+					val = t.Format("2006-01-02 15:04:05.999999")
 				}
+				values[j] = val
+			} else {
+				values[j] = nil
 			}
-			processedRows[i] = values
 		}
+		processedRows[i] = values
+	}
 
 	oneRowPlaceholders := "(" + strings.Repeat("?,", len(columns)-1) + "?)"
 
@@ -663,6 +787,7 @@ func (a *Base) WriteData(ctx context.Context, tableName string, columns []string
 	if err != nil {
 		return fmt.Errorf("%s: 开启事务失败: %w", a.brand(), err)
 	}
+	defer tx.Rollback()
 
 	// 多值 INSERT 批次大小：MySQL max_allowed_packet 默认 64MB，
 	// 限制每批不超过 500 行（避免 SQL 过长）
@@ -741,12 +866,12 @@ func mysqlTemporalPrecision(columnType, dataType string) *int {
 // 直接 string(b) 会破坏 BLOB 中的非 UTF-8 字节（NULL 字节、二进制数据）。
 // 安全方案：对 TEXT 类列转 string（便于 NormalizeTimeValue 等字符串处理），
 // 对 BLOB/BINARY 列保留 []byte 原样传递给目标库驱动。
-func (a *Base) scanRows(ctx context.Context, query string, args []any, cols []string) ([]types.Row, error) {
+func (a *Base) scanRows(ctx context.Context, query string, args []any, cols []string) (result []types.Row, retErr error) {
 	rows, err := a.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询数据失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, rows.Close()) }()
 
 	// 获取列类型信息，区分文本和二进制列
 	colTypes, err := rows.ColumnTypes()
@@ -765,7 +890,7 @@ func (a *Base) scanRows(ctx context.Context, query string, args []any, cols []st
 			strings.Contains(typeStr, "VARBINARY")
 	}
 
-	var result []types.Row
+	result = nil
 	for rows.Next() {
 		values := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
@@ -992,6 +1117,9 @@ func escapeIdent(name string) string {
 // OFFSET/行号路径时已有漏行/重复行风险告警。
 // 返回的每行包含 _physrowid 列存储行号，编排器用它推进游标并在写入前移除。
 func (a *Base) ReadDataByPhysicalRowID(ctx context.Context, tableName string, lastRowID any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)

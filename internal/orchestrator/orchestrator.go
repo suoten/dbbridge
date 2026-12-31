@@ -9,6 +9,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -298,8 +299,16 @@ func (o *Orchestrator) applyFKs(ctx context.Context, report *types.MigrationRepo
 	if !ok {
 		return
 	}
-	for _, p := range fks {
-		if ctx.Err() != nil {
+	for i, p := range fks {
+		if err := ctx.Err(); err != nil {
+			// Do not silently omit constraints that remain unapplied when the
+			// user cancels post-processing. Keep each affected table/constraint
+			// visible in the migration report for manual follow-up.
+			for _, pending := range fks[i:] {
+				msg := fmt.Sprintf("外键 %s.%s: 因迁移取消未执行", pending.table, pending.fk.Name)
+				report.FKErrors = append(report.FKErrors, msg)
+				o.log("WARN", pending.table, msg)
+			}
 			return
 		}
 		ddl, err := gen.GenerateAddForeignKeyDDL(p.table, p.fk)
@@ -430,7 +439,13 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	// 创建失败仅告警降级，不阻塞迁移。
 	logWriter, logErr := migrationlog.NewWriter()
 	if logErr == nil {
-		defer logWriter.Close()
+		defer func() {
+			if err := logWriter.Close(); err != nil {
+				warning := "关闭迁移日志文件失败或存在日志写入错误: " + err.Error()
+				report.CleanupWarnings = append(report.CleanupWarnings, warning)
+				o.log("WARN", "", warning)
+			}
+		}()
 		o.logFile = logWriter
 		report.LogFile = logWriter.Path()
 	} else {
@@ -447,6 +462,7 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	defer runCancel()
 
 	// 1. 连接源和目标
+	var closeSource func() error
 	if o.config.SQLFilePath == "" {
 		// 直连模式
 		o.log("INFO", "", "连接源数据库...")
@@ -454,10 +470,22 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		if o.sourceAdapter == nil {
 			return report, fmt.Errorf("不支持的源数据库类型: %s", o.config.Source.Type)
 		}
+		var sourceCloseOnce sync.Once
+		var sourceCloseErr error
+		closeSource = func() error {
+			sourceCloseOnce.Do(func() { sourceCloseErr = o.sourceAdapter.Close() })
+			return sourceCloseErr
+		}
+		defer func() {
+			if err := closeSource(); err != nil {
+				warning := "关闭源数据库连接失败: " + err.Error()
+				report.CleanupWarnings = append(report.CleanupWarnings, warning)
+				o.log("WARN", "", warning)
+			}
+		}()
 		if err := o.sourceAdapter.Connect(runCtx, o.config.Source); err != nil {
 			return report, fmt.Errorf("连接源数据库失败: %w", err)
 		}
-		defer o.sourceAdapter.Close()
 
 		// 按表 WHERE 过滤注入源端适配器（数据读取与行数统计生效，结构全量）
 		if len(o.config.TableFilters) > 0 {
@@ -481,10 +509,22 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	if o.targetAdapter == nil {
 		return report, fmt.Errorf("不支持的目标数据库类型: %s", o.config.Target.Type)
 	}
+	var targetCloseOnce sync.Once
+	var targetCloseErr error
+	closeTarget := func() error {
+		targetCloseOnce.Do(func() { targetCloseErr = o.targetAdapter.Close() })
+		return targetCloseErr
+	}
+	defer func() {
+		if err := closeTarget(); err != nil {
+			warning := "关闭目标数据库连接失败: " + err.Error()
+			report.CleanupWarnings = append(report.CleanupWarnings, warning)
+			o.log("WARN", "", warning)
+		}
+	}()
 	if err := o.targetAdapter.Connect(runCtx, o.config.Target); err != nil {
 		return report, fmt.Errorf("连接目标数据库失败: %w", err)
 	}
-	defer o.targetAdapter.Close()
 
 	version, _ := o.targetAdapter.GetVersion(runCtx)
 	o.log("INFO", "", fmt.Sprintf("目标数据库: %s", version))
@@ -508,11 +548,15 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		case <-time.After(5 * time.Second):
 		}
 		o.log("WARN", "", "取消等待超时，强制断开数据库连接以中止迁移")
-		if o.sourceAdapter != nil {
-			_ = o.sourceAdapter.Close() // database/sql 的 Close 会中断所有挂起查询
+		if closeSource != nil {
+			if err := closeSource(); err != nil {
+				o.log("WARN", "", "强制关闭源数据库连接失败: "+err.Error())
+			}
 		}
 		if o.targetAdapter != nil {
-			_ = o.targetAdapter.Close()
+			if err := closeTarget(); err != nil {
+				o.log("WARN", "", "强制关闭目标数据库连接失败: "+err.Error())
+			}
 		}
 	}()
 
@@ -672,27 +716,40 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 				tStart := time.Now()
 				rows, err := o.migrateTable(runCtx, t.name, t.target)
 				tReport := types.TableReport{
-					TableName: t.name,
-					Duration:  time.Since(tStart).Round(time.Millisecond).String(),
+					TableName:   t.name,
+					Rows:        rows, // 失败/取消时也保留已成功写入的行数
+					BackupTable: o.backupTableFor(t.name),
+					Duration:    time.Since(tStart).Round(time.Millisecond).String(),
 				}
+				failureErr := err
 				if err != nil {
-					// 用户主动取消与真实失败区分开
-					if runCtx.Err() != nil {
+					// fail-fast 内部取消和用户取消都可能发生在写入中途；
+					// 只要本表确有迁移前备份，就用独立的限时上下文尽力恢复。
+					cancelled := runCtx.Err() != nil
+					if cancelled {
 						tReport.Status = "cancelled"
 						tReport.Error = "迁移已取消"
-						tReport.Rows = rows // 已取消的表也要记录实际已迁移行数（此前显示 0 造成误导）
 					} else {
 						o.log("ERROR", t.name, err.Error())
 						tReport.Status = "failed"
 						tReport.Error = err.Error()
+					}
 
-						// 尝试回滚（备份记录按源表名查找，恢复发生在目标库的目标表上）
-						if o.config.BackupBefore && o.config.AutoRollback {
-							if o.tryRollback(runCtx, t.name, t.target) {
-								tReport.RolledBack = true
+					if o.config.BackupBefore && o.config.AutoRollback && tReport.BackupTable != "" {
+						rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+						rollbackErr := o.tryRollback(rollbackCtx, t.name, t.target)
+						rollbackCancel()
+						if rollbackErr != nil {
+							tReport.RollbackError = rollbackErr.Error()
+							tReport.Error = fmt.Sprintf("%s；自动回滚失败：%v", tReport.Error, rollbackErr)
+							failureErr = fmt.Errorf("%w；自动回滚失败：%w", err, rollbackErr)
+							o.log("ERROR", t.name, fmt.Sprintf("自动回滚失败，备份保留待人工恢复: %v", rollbackErr))
+						} else {
+							tReport.RolledBack = true
+							if !cancelled {
 								tReport.Status = "rolled_back"
-								o.log("WARN", t.name, "已回滚到迁移前状态")
 							}
+							o.log("WARN", t.name, "已回滚到迁移前状态")
 						}
 					}
 				} else {
@@ -710,7 +767,7 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 					// fail-fast：记录首个错误，取消其余任务（解除派发阻塞，避免死锁）
 					o.mu.Lock()
 					if firstErr == nil {
-						firstErr = fmt.Errorf("迁移表 %s 失败: %w", t.name, err)
+						firstErr = fmt.Errorf("迁移表 %s 失败: %w", t.name, failureErr)
 					}
 					o.mu.Unlock()
 					runCancel()
@@ -837,8 +894,18 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		return report, fmt.Errorf("迁移已中止")
 	}
 	if ctx.Err() != nil {
-		report.Error = "迁移已取消"
-		return report, fmt.Errorf("迁移已取消")
+		cancelMessage := "迁移已取消"
+		var rollbackFailures []string
+		for _, detail := range report.TableDetails {
+			if detail.RollbackError != "" {
+				rollbackFailures = append(rollbackFailures, fmt.Sprintf("%s: %s", detail.TableName, detail.RollbackError))
+			}
+		}
+		if len(rollbackFailures) > 0 {
+			cancelMessage += "；自动回滚失败: " + strings.Join(rollbackFailures, "；")
+		}
+		report.Error = cancelMessage
+		return report, fmt.Errorf("%s", cancelMessage)
 	}
 
 	// 4.5 补建延后的外键约束（StructureOnly 模式也需要：建表时刻意未带外键）
@@ -856,6 +923,22 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		o.migrateRoutines(runCtx, report)
 	}
 
+	// 后处理阶段（外键、触发器、存储过程）也可能执行较长的数据库操作。
+	// 若用户在这些阶段取消，不能因为表 worker 已全部完成就错误地报告整个迁移成功。
+	if err := ctx.Err(); err != nil {
+		report.Error = "迁移已取消"
+		o.log("WARN", "", "迁移后处理阶段收到取消请求，已停止后续操作")
+		return report, fmt.Errorf("迁移已取消: %w", err)
+	}
+
+	// 表数据迁移成功不代表完整迁移成功：后处理对象失败必须进入最终错误，
+	// 让桌面端、历史记录和调用方都能识别“部分成功”，而不是误报完全成功。
+	if postErr := postProcessingError(report); postErr != nil {
+		report.Error = postErr.Error()
+		o.log("ERROR", "", "迁移后处理存在未完成项目: "+postErr.Error())
+		return report, postErr
+	}
+
 	// done 事件必须携带真实累计行数（report.TotalRows 已在上方汇总），否则前端进度条归零
 	o.reportProgress(ctx, "done", "", report.TotalRows, report.TotalRows)
 	o.log("INFO", "", fmt.Sprintf("迁移完成！成功: %d, 失败: %d, 耗时: %s",
@@ -866,6 +949,23 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	}
 
 	return report, nil
+}
+
+func postProcessingError(report *types.MigrationReport) error {
+	if report == nil {
+		return nil
+	}
+	var failures []error
+	appendFailures := func(label string, items []string) {
+		if len(items) > 0 {
+			failures = append(failures, fmt.Errorf("%s失败 %d 项: %s", label, len(items), strings.Join(items, "；")))
+		}
+	}
+	appendFailures("外键约束", report.FKErrors)
+	appendFailures("触发器", report.TriggerErrors)
+	appendFailures("存储过程/函数", report.RoutineErrors)
+	appendFailures("插件/扩展", report.PluginErrors)
+	return errors.Join(failures...)
 }
 
 // indexedTable 带原始序号的表任务（保证报告顺序稳定）
@@ -880,8 +980,24 @@ type indexedTable struct {
 // 表迁移在并行 worker 中执行，因此 schema 解析必须无状态：
 // 禁止在目标连接上做 SetSchema（连接池复用会产生竞争），
 // 统一用 "schema.table" 限定名传递。
-func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName string) (int64, error) {
-	var processed int64
+func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName string) (processed int64, retErr error) {
+	// 仅清理本次迁移新建的目标表；DataOnly 写入已有表，不能安全地整表删除。
+	createdTarget := false
+	defer func() {
+		if retErr == nil || !createdTarget {
+			return
+		}
+		// 即使迁移因用户取消而失败，也尽力清理本次创建的部分目标表。
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := o.dropTargetTable(cleanupCtx, targetName); err != nil {
+			retErr = fmt.Errorf("%w；清理本次创建的目标表 %s 失败: %w", retErr, targetName, err)
+			o.log("ERROR", tableName, fmt.Sprintf("部分目标表清理失败: %v", err))
+			return
+		}
+		o.log("WARN", tableName, fmt.Sprintf("迁移失败，已清理本次创建的部分目标表 %s", targetName))
+	}()
+
 	// 延后索引模式收集的二级索引 DDL（结构迁移时收集，数据迁移完成后统一创建）
 	var deferredIndexDDLs []string
 
@@ -1005,6 +1121,9 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			if err := o.targetAdapter.ExecContext(ctx, stmt); err != nil {
 				return 0, fmt.Errorf("执行建表SQL失败: %w (SQL: %s)%s", err, truncate(stmt, 500), missingTypeHint(schema, err))
 			}
+			if isCreateTableStatement(stmt) {
+				createdTarget = true
+			}
 		}
 		o.log("INFO", tableName, "表结构创建完成")
 		if len(deferredIndexDDLs) > 0 {
@@ -1053,36 +1172,13 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 		totalRows, _ := o.sourceAdapter.GetRowCount(ctx, tableName)
 		o.log("INFO", tableName, fmt.Sprintf("开始迁移数据, 总行数: %d", totalRows))
 
-		batchSize := o.config.BatchSize
-		if batchSize <= 0 {
-			batchSize = 5000
+		batchSize, hasLOB := effectiveBatchSize(o.config, schema)
+		requestedBatchSize := o.config.BatchSize
+		if requestedBatchSize <= 0 {
+			requestedBatchSize = 5000
 		}
-
-		// 大字段自适应：表含 BLOB/TEXT/JSON/CLOB 列时减小批量，避免 OOM。
-		// 每行可能携带数 MB 的 LOB 数据，5000 行 × 1MB = 5GB 会触发 OOM。
-		// 默认降至 200 行；COPY 流式写入（v2.1.5 起）整批一次传输、
-		// 内存占用低于参数化 INSERT，可通过 LobBatchSize 配置调大提速。
-		lobLimit := 200
-		if o.config.LobBatchSize > 0 {
-			lobLimit = o.config.LobBatchSize
-		}
-		hasLOB := false
-		for _, c := range schema.Columns {
-			switch typeconv.Normalize(c.BaseType) {
-			case typeconv.KindBlob, typeconv.KindText, typeconv.KindJSON:
-				hasLOB = true
-			}
-			// 扩展类型（如 PostGIS geometry）的十六进制文本编码可能很大，同样按大字段处理
-			if c.ExactType {
-				hasLOB = true
-			}
-			if hasLOB {
-				break
-			}
-		}
-		if hasLOB && batchSize > lobLimit {
-			o.log("INFO", tableName, fmt.Sprintf("检测到大字段列(LOB)，批量大小 %d → %d 以控制内存（可在迁移选项中调整）", batchSize, lobLimit))
-			batchSize = lobLimit
+		if hasLOB && requestedBatchSize > batchSize {
+			o.log("INFO", tableName, fmt.Sprintf("检测到大字段列(LOB)，批量大小 %d → %d 以控制内存（可在迁移选项中调整）", requestedBatchSize, batchSize))
 		}
 
 		// 主键游标分页优先级：单列主键 keyset > 复合主键行值比较 keyset
@@ -1156,11 +1252,11 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 		// 段数取并发表数配置（clamp 2~8），段间行不相交可安全并发写入。
 		if segReader, okSeg := o.sourceAdapter.(types.SegmentParallelReader); okSeg &&
 			len(pkCols) > 0 && totalRows >= segmentParallelMinRows {
-			rows, err := o.migrateTableParallel(ctx, segReader, tableName, targetName, pkCols, totalRows)
+			rows, err := o.migrateTableParallel(ctx, segReader, tableName, targetName, pkCols, totalRows, batchSize)
+			processed += rows // 即使某个分段失败，也保留其他分段已成功写入的行数
 			if err != nil {
 				return processed, err
 			}
-			processed += rows
 			o.log("INFO", tableName, fmt.Sprintf("数据迁移完成, 已迁移 %d 行（分段并行）", processed))
 			o.finalizeTableData(ctx, tableName, targetName, schema, deferredIndexDDLs)
 			return processed, nil
@@ -1275,7 +1371,12 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			}
 
 			if err := o.targetAdapter.WriteData(ctx, targetName, columns, br.rows); err != nil {
-				return processed, fmt.Errorf("写入数据失败 (已处理 %d 行): %w", processed, err)
+				var partial *types.PartialWriteError
+				if errors.As(err, &partial) {
+					processed += partial.CommittedRows
+					o.reportProgress(ctx, "data", tableName, processed, totalRows)
+				}
+				return processed, fmt.Errorf("写入数据失败 (已确认处理 %d 行): %w", processed, err)
 			}
 
 			processed += int64(len(br.rows))
@@ -1301,6 +1402,39 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 	return processed, nil
 }
 
+// effectiveBatchSize 统一计算串行与并行迁移的批量大小及 LOB 内存保护。
+func effectiveBatchSize(config types.MigrationConfig, schema types.TableSchema) (int, bool) {
+	batchSize := config.BatchSize
+	if batchSize <= 0 {
+		batchSize = 5000
+	}
+
+	hasLOB := false
+	for _, column := range schema.Columns {
+		switch typeconv.Normalize(column.BaseType) {
+		case typeconv.KindBlob, typeconv.KindText, typeconv.KindJSON:
+			hasLOB = true
+		}
+		if column.ExactType {
+			hasLOB = true
+		}
+		if hasLOB {
+			break
+		}
+	}
+
+	if hasLOB {
+		lobLimit := config.LobBatchSize
+		if lobLimit <= 0 {
+			lobLimit = 200
+		}
+		if batchSize > lobLimit {
+			batchSize = lobLimit
+		}
+	}
+	return batchSize, hasLOB
+}
+
 // segmentParallelMinRows 单表并行分段的行数阈值：NTILE 切分要全表扫一遍
 // 主键，小表上切分成本高于收益，行数不足时走串行流水线。
 const segmentParallelMinRows = 50000
@@ -1310,7 +1444,7 @@ const segmentParallelMinRows = 50000
 // 段间行不相交（(prev, cur] 半开区间）可安全并发写入；
 // 任一段失败即整表失败，其余段跑完后返回首个错误。
 func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types.SegmentParallelReader,
-	tableName, targetName string, pkCols []string, totalRows int64) (int64, error) {
+	tableName, targetName string, pkCols []string, totalRows int64, batchSize int) (int64, error) {
 
 	segments := o.config.Concurrency
 	if segments < 2 {
@@ -1341,10 +1475,21 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 		}
 	}
 
+	parallelCtx, cancelParallel := context.WithCancel(ctx)
+	defer cancelParallel()
+
 	var mu sync.Mutex
 	var processed int64
 	var firstErr error
 	var wg sync.WaitGroup
+	recordSegmentError := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancelParallel()
+		}
+		mu.Unlock()
+	}
 
 	// 段 worker：段间并行 + 段内双缓冲流水线（producer 预读下一批与
 	// consumer 写当前批重叠），单段吞吐同样趋近读取/写入较大者
@@ -1356,7 +1501,7 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 		go func(segIdx int, start, end []any) {
 			defer wg.Done()
 
-			segCtx, segCancel := context.WithCancel(ctx)
+			segCtx, segCancel := context.WithCancel(parallelCtx)
 			defer segCancel()
 
 			type segBatch struct {
@@ -1376,12 +1521,15 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 					if segCtx.Err() != nil {
 						return
 					}
-					rows, err := segReader.ReadDataSegment(segCtx, tableName, pkCols, lastKeys, end, o.config.BatchSize)
+					rows, err := segReader.ReadDataSegment(segCtx, tableName, pkCols, lastKeys, end, batchSize)
 					if err != nil {
 						if segCtx.Err() != nil {
 							return // 取消中断不算失败
 						}
-						batches <- segBatch{err: fmt.Errorf("读取数据失败: %w", err)}
+						select {
+						case batches <- segBatch{err: fmt.Errorf("读取数据失败: %w", err)}:
+						case <-segCtx.Done():
+						}
 						return
 					}
 					if len(rows) == 0 {
@@ -1405,7 +1553,10 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 					for i, c := range pkCols {
 						v := last[c]
 						if v == nil {
-							batches <- segBatch{err: fmt.Errorf("主键列 %s 存在 NULL 值，无法使用游标分页", c)}
+							select {
+							case batches <- segBatch{err: fmt.Errorf("主键列 %s 存在 NULL 值，无法使用游标分页", c)}:
+							case <-segCtx.Done():
+							}
 							return
 						}
 						lastKeys[i] = v
@@ -1422,19 +1573,23 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 			// consumer：写入 + 进度汇总
 			for br := range batches {
 				if br.err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("段 %d: %w", segIdx+1, br.err)
+					if parallelCtx.Err() == nil {
+						recordSegmentError(fmt.Errorf("段 %d: %w", segIdx+1, br.err))
 					}
-					mu.Unlock()
 					return
 				}
-				if err := o.targetAdapter.WriteData(ctx, targetName, columns, br.rows); err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("段 %d 写入失败: %w", segIdx+1, err)
+				if err := o.targetAdapter.WriteData(segCtx, targetName, columns, br.rows); err != nil {
+					var partial *types.PartialWriteError
+					if errors.As(err, &partial) {
+						mu.Lock()
+						processed += partial.CommittedRows
+						cur := processed
+						mu.Unlock()
+						o.reportProgress(ctx, "data", tableName, cur, totalRows)
 					}
-					mu.Unlock()
+					if parallelCtx.Err() == nil {
+						recordSegmentError(fmt.Errorf("段 %d 写入失败: %w", segIdx+1, err))
+					}
 					return
 				}
 				mu.Lock()
@@ -1450,7 +1605,16 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 	if ctx.Err() != nil {
 		return processed, fmt.Errorf("迁移已取消")
 	}
-	return processed, firstErr
+	return processed, parallelMigrationError(firstErr, processed)
+}
+
+// parallelMigrationError 将并行分段的已确认写入量附加到失败信息中，
+// 使部分提交后失败时调用方能够区分已落库数据与未完成数据。
+func parallelMigrationError(err error, processed int64) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w (已确认处理 %d 行)", err, processed)
 }
 
 // finalizeTableData 数据迁移完成后的公共收尾：延后索引创建 + 自增序列修复。
@@ -1487,6 +1651,19 @@ func (o *Orchestrator) finalizeTableData(ctx context.Context, tableName, targetN
 	} else {
 		o.log("INFO", tableName, "目标表统计信息已更新（ANALYZE）")
 	}
+}
+
+// backupTableFor 返回指定源表对应的备份表名；在迁移 worker 结束后调用，
+// 确保单表报告能关联到本次实际创建的备份记录。
+func (o *Orchestrator) backupTableFor(sourceName string) string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for i := len(o.backups) - 1; i >= 0; i-- {
+		if o.backups[i].OriginalTable == sourceName {
+			return o.backups[i].BackupTable
+		}
+	}
+	return ""
 }
 
 // tryRollback 尝试回滚单张表到迁移前状态
@@ -1623,31 +1800,43 @@ func (o *Orchestrator) dropStalePartitionChildren(ctx context.Context, sourceTab
 	}
 }
 
-func (o *Orchestrator) tryRollback(ctx context.Context, sourceName, targetName string) bool {
+func (o *Orchestrator) tryRollback(ctx context.Context, sourceName, targetName string) error {
 	o.mu.Lock()
-	var backup *types.BackupInfo
+	backupIndex := -1
+	backupTable := ""
 	for i := range o.backups {
 		if o.backups[i].OriginalTable == sourceName && !o.backups[i].Restored {
-			backup = &o.backups[i]
+			backupIndex = i
+			backupTable = o.backups[i].BackupTable
 			break
 		}
 	}
 	o.mu.Unlock()
 
-	if backup == nil {
-		// 没有备份记录，无法回滚
-		return false
+	if backupIndex < 0 {
+		return fmt.Errorf("未找到表 %s 可用的未恢复备份记录", sourceName)
+	}
+	if o.targetAdapter == nil {
+		return fmt.Errorf("恢复表 %s 失败：目标数据库适配器不可用", targetName)
 	}
 
-	err := o.targetAdapter.RestoreFromBackup(ctx, backup.BackupTable, targetName)
-	if err != nil {
+	if err := o.targetAdapter.RestoreFromBackup(ctx, backupTable, targetName); err != nil {
 		o.log("ERROR", sourceName, fmt.Sprintf("回滚失败: %v", err))
-		return false
+		return fmt.Errorf("从备份 %s 恢复目标表 %s 失败: %w", backupTable, targetName, err)
 	}
 	o.mu.Lock()
-	backup.Restored = true
+	// 不跨锁持有 slice 元素指针：并发 append 可能触发底层数组扩容，
+	// 旧指针将不再指向 o.backups 中的记录。
+	if backupIndex < len(o.backups) &&
+		o.backups[backupIndex].OriginalTable == sourceName &&
+		o.backups[backupIndex].BackupTable == backupTable {
+		o.backups[backupIndex].Restored = true
+	} else {
+		o.mu.Unlock()
+		return fmt.Errorf("表 %s 已从备份恢复，但备份记录在并发更新后无法匹配；请核对备份 %s", targetName, backupTable)
+	}
 	o.mu.Unlock()
-	return true
+	return nil
 }
 
 // countRollbacks 统计已回滚的表数
@@ -1659,6 +1848,47 @@ func (o *Orchestrator) countRollbacks(reports []types.TableReport) int {
 		}
 	}
 	return count
+}
+
+// isCreateTableStatement recognizes common dialect variants so failed migrations
+// still clean up a table created by CREATE TEMP, CREATE UNLOGGED, etc.
+func isCreateTableStatement(stmt string) bool {
+	remaining := strings.TrimSpace(stmt)
+	for {
+		switch {
+		case strings.HasPrefix(remaining, "--"):
+			newline := strings.IndexByte(remaining, '\n')
+			if newline < 0 {
+				return false
+			}
+			remaining = strings.TrimSpace(remaining[newline+1:])
+		case strings.HasPrefix(remaining, "/*"):
+			end := strings.Index(remaining[2:], "*/")
+			if end < 0 {
+				return false
+			}
+			remaining = strings.TrimSpace(remaining[end+4:])
+		default:
+			goto parse
+		}
+	}
+
+parse:
+	fields := strings.Fields(strings.ToUpper(remaining))
+	if len(fields) < 2 || fields[0] != "CREATE" {
+		return false
+	}
+	for i := 1; i < len(fields); i++ {
+		switch fields[i] {
+		case "GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED":
+			continue
+		case "TABLE":
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // splitSQL 分割多条 SQL 语句（忽略引号内的分号与反斜杠转义；
@@ -1837,7 +2067,9 @@ func (o *Orchestrator) migrateTriggers(ctx context.Context, report *types.Migrat
 
 	triggers, err := o.sourceAdapter.GetTriggers(ctx)
 	if err != nil {
-		o.log("WARN", "", fmt.Sprintf("读取源库触发器失败: %v", err))
+		msg := fmt.Sprintf("读取源库触发器失败: %v", err)
+		o.log("WARN", "", msg)
+		report.TriggerErrors = append(report.TriggerErrors, msg)
 		return
 	}
 	if len(triggers) == 0 {
@@ -1848,8 +2080,13 @@ func (o *Orchestrator) migrateTriggers(ctx context.Context, report *types.Migrat
 	o.log("INFO", "", fmt.Sprintf("发现 %d 个触发器，开始转换并执行...", len(triggers)))
 
 	targetDialect := o.config.Target.Type
-	for _, trigger := range triggers {
-		if ctx.Err() != nil {
+	for i, trigger := range triggers {
+		if err := ctx.Err(); err != nil {
+			for _, pending := range triggers[i:] {
+				msg := fmt.Sprintf("触发器 %s: 因迁移取消未执行", pending.Name)
+				report.TriggerErrors = append(report.TriggerErrors, msg)
+				o.log("WARN", pending.Table, msg)
+			}
 			return
 		}
 
@@ -1882,7 +2119,9 @@ func (o *Orchestrator) migrateRoutines(ctx context.Context, report *types.Migrat
 
 	routines, err := o.sourceAdapter.GetRoutines(ctx)
 	if err != nil {
-		o.log("WARN", "", fmt.Sprintf("读取源库存储过程失败: %v", err))
+		msg := fmt.Sprintf("读取源库存储过程失败: %v", err)
+		o.log("WARN", "", msg)
+		report.RoutineErrors = append(report.RoutineErrors, msg)
 		return
 	}
 	if len(routines) == 0 {
@@ -1893,8 +2132,13 @@ func (o *Orchestrator) migrateRoutines(ctx context.Context, report *types.Migrat
 	o.log("INFO", "", fmt.Sprintf("发现 %d 个存储过程/函数，开始转换并执行...", len(routines)))
 
 	targetDialect := o.config.Target.Type
-	for _, routine := range routines {
-		if ctx.Err() != nil {
+	for i, routine := range routines {
+		if err := ctx.Err(); err != nil {
+			for _, pending := range routines[i:] {
+				msg := fmt.Sprintf("存储过程 %s: 因迁移取消未执行", pending.Name)
+				report.RoutineErrors = append(report.RoutineErrors, msg)
+				o.log("WARN", "", msg)
+			}
 			return
 		}
 
@@ -1927,32 +2171,59 @@ func (o *Orchestrator) migrateRoutines(ctx context.Context, report *types.Migrat
 // 不会删除 users 表。此方法先尝试用源表名删除，失败后通过 GetTables 查找
 // 目标库中大小写不敏感匹配的实际表名再删除。
 func (o *Orchestrator) dropTargetTable(ctx context.Context, tableName string) error {
-	dropDDL, _ := o.targetAdapter.GenerateDropTableDDL(tableName)
-	if err := o.targetAdapter.ExecContext(ctx, dropDDL); err == nil {
-		// 删除成功，检查表是否真的不存在了（DROP TABLE IF EXISTS 在某些库中
-		// 即使表不存在也不报错，但大小写不匹配时可能"成功"但未实际删除）
-		stillExists, _ := o.targetAdapter.TableExists(ctx, tableName)
-		if !stillExists {
+	dropDDL, err := o.targetAdapter.GenerateDropTableDDL(tableName)
+	if err != nil {
+		return fmt.Errorf("生成删除目标表 SQL 失败: %w", err)
+	}
+	dropErr := o.targetAdapter.ExecContext(ctx, dropDDL)
+	if dropErr == nil {
+		// DROP TABLE IF EXISTS 在某些库中即使未删除也不报错，必须复查元数据。
+		stillExists, existsErr := o.targetAdapter.TableExists(ctx, tableName)
+		if existsErr == nil && !stillExists {
 			return nil
 		}
+		if existsErr != nil {
+			dropErr = fmt.Errorf("删除后检查目标表状态失败: %w", existsErr)
+		} else if stillExists {
+			dropErr = fmt.Errorf("执行删除语句后目标表 %s 仍然存在", tableName)
+		}
 	}
-	// 第一次删除失败或表仍然存在，通过 GetTables 查找实际表名
-	targetTables, err := o.targetAdapter.GetTables(ctx)
-	if err != nil {
-		return fmt.Errorf("查找目标库表列表失败: %w", err)
+
+	// 首次删除失败或表仍存在时，查找数据库返回的实际大小写名称。
+	targetTables, listErr := o.targetAdapter.GetTables(ctx)
+	if listErr != nil {
+		if dropErr != nil {
+			return fmt.Errorf("%w；查找目标库表列表失败: %v", dropErr, listErr)
+		}
+		return fmt.Errorf("查找目标库表列表失败: %w", listErr)
 	}
 	lowerTarget := strings.ToLower(tableName)
-	for _, t := range targetTables {
-		if strings.ToLower(t.Name) == lowerTarget && t.Name != tableName {
-			// 找到大小写不同的实际表名，用实际名称重新删除
-			actualDropDDL, _ := o.targetAdapter.GenerateDropTableDDL(t.Name)
-			if err := o.targetAdapter.ExecContext(ctx, actualDropDDL); err != nil {
-				return fmt.Errorf("删除目标表 %s (实际名 %s) 失败: %w", tableName, t.Name, err)
-			}
-			o.log("INFO", tableName, fmt.Sprintf("目标表大小写不匹配，已用实际名 %s 删除", t.Name))
-			return nil
+	for _, table := range targetTables {
+		if strings.ToLower(table.Name) != lowerTarget {
+			continue
 		}
+		if table.Name == tableName {
+			// 不能把"仍存在的同名表"误判为已清理；这会让迁移失败后留下半成品。
+			return fmt.Errorf("删除目标表 %s 失败，表仍存在: %w", tableName, dropErr)
+		}
+		actualDDL, genErr := o.targetAdapter.GenerateDropTableDDL(table.Name)
+		if genErr != nil {
+			return fmt.Errorf("为目标表 %s (实际名 %s) 生成删除 SQL 失败: %w", tableName, table.Name, genErr)
+		}
+		if execErr := o.targetAdapter.ExecContext(ctx, actualDDL); execErr != nil {
+			return fmt.Errorf("删除目标表 %s (实际名 %s) 失败: %w", tableName, table.Name, execErr)
+		}
+		stillExists, verifyErr := o.targetAdapter.TableExists(ctx, table.Name)
+		if verifyErr != nil {
+			return fmt.Errorf("删除目标表 %s 后验证失败: %w", table.Name, verifyErr)
+		}
+		if stillExists {
+			return fmt.Errorf("删除目标表 %s (实际名 %s) 后表仍然存在", tableName, table.Name)
+		}
+		o.log("INFO", tableName, fmt.Sprintf("目标表大小写不匹配，已用实际名 %s 删除", table.Name))
+		return nil
 	}
-	// 如果没找到匹配的表，说明表可能已被删除，忽略错误
+
+	// 元数据列表已确认不存在匹配表：即使首次 DROP 返回错误，也无需继续清理。
 	return nil
 }

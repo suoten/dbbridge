@@ -7,12 +7,15 @@ package mssql
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 	"time"
 
+	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -308,7 +311,12 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		}
 		pkColumns = append(pkColumns, colName)
 	}
-	pkRows.Close()
+	if err := pkRows.Err(); err != nil {
+		return schema, fmt.Errorf("MSSQL: 遍历主键信息失败: %w", err)
+	}
+	if err := pkRows.Close(); err != nil {
+		return schema, fmt.Errorf("MSSQL: 关闭主键信息结果失败: %w", err)
+	}
 
 	if len(pkColumns) > 0 {
 		schema.Indexes = append(schema.Indexes, types.IndexMeta{
@@ -347,12 +355,11 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	if err != nil {
 		return schema, fmt.Errorf("MSSQL: 查询索引信息失败: %w", err)
 	}
-	defer idxRows.Close()
 	for idxRows.Next() {
 		var idxName, colsStr string
 		var isUnique bool
 		if err := idxRows.Scan(&idxName, &isUnique, &colsStr); err != nil {
-			return schema, fmt.Errorf("MSSQL: 读取索引信息失败: %w", err)
+			return schema, errors.Join(fmt.Errorf("MSSQL: 读取索引信息失败: %w", err), idxRows.Close())
 		}
 		var cols []string
 		for _, c := range strings.Split(colsStr, ", ") {
@@ -366,6 +373,12 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 			Columns:  cols,
 			IsUnique: isUnique,
 		})
+	}
+	if err := idxRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("MSSQL: 遍历索引信息失败: %w", err), idxRows.Close())
+	}
+	if err := idxRows.Close(); err != nil {
+		return schema, fmt.Errorf("MSSQL: 关闭索引信息结果失败: %w", err)
 	}
 
 	// 获取外键
@@ -398,11 +411,10 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	if err != nil {
 		return schema, fmt.Errorf("MSSQL: 查询外键信息失败: %w", err)
 	}
-	defer fkRows.Close()
 	for fkRows.Next() {
 		var constraintName, colsStr, refTable, refColsStr, onDelete, onUpdate string
 		if err := fkRows.Scan(&constraintName, &colsStr, &refTable, &refColsStr, &onDelete, &onUpdate); err != nil {
-			return schema, fmt.Errorf("MSSQL: 读取外键信息失败: %w", err)
+			return schema, errors.Join(fmt.Errorf("MSSQL: 读取外键信息失败: %w", err), fkRows.Close())
 		}
 		fk := types.ForeignKeyMeta{
 			Name:     constraintName,
@@ -424,6 +436,12 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		}
 		schema.ForeignKeys = append(schema.ForeignKeys, fk)
 	}
+	if err := fkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("MSSQL: 遍历外键信息失败: %w", err), fkRows.Close())
+	}
+	if err := fkRows.Close(); err != nil {
+		return schema, fmt.Errorf("MSSQL: 关闭外键信息结果失败: %w", err)
+	}
 
 	// 获取 CHECK 约束（sys.tables.name 只存储裸表名，传入限定名时须用 table 变量）
 	checkRows, err := a.db.QueryContext(ctx, `
@@ -434,18 +452,27 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		WHERE t.name = @p1 AND s.name = COALESCE(NULLIF(@p2, ''), 'dbo')
 		ORDER BY cc.name
 	`, table, schemaName)
-	if err == nil {
-		for checkRows.Next() {
-			var name string
-			var definition sql.NullString
-			if err := checkRows.Scan(&name, &definition); err == nil && definition.Valid {
-				schema.Checks = append(schema.Checks, types.CheckMeta{
-					Name:       name,
-					Definition: definition.String,
-				})
-			}
+	if err != nil {
+		return schema, fmt.Errorf("MSSQL: 查询 CHECK 约束失败: %w", err)
+	}
+	for checkRows.Next() {
+		var name string
+		var definition sql.NullString
+		if err := checkRows.Scan(&name, &definition); err != nil {
+			return schema, errors.Join(fmt.Errorf("MSSQL: 读取 CHECK 约束失败: %w", err), checkRows.Close())
 		}
-		checkRows.Close()
+		if definition.Valid {
+			schema.Checks = append(schema.Checks, types.CheckMeta{
+				Name:       name,
+				Definition: definition.String,
+			})
+		}
+	}
+	if err := checkRows.Err(); err != nil {
+		return schema, errors.Join(fmt.Errorf("MSSQL: 遍历 CHECK 约束失败: %w", err), checkRows.Close())
+	}
+	if err := checkRows.Close(); err != nil {
+		return schema, fmt.Errorf("MSSQL: 关闭 CHECK 约束结果失败: %w", err)
 	}
 
 	// 获取表级触发器（sys.tables.name 只存储裸表名，传入限定名时须用 table 变量）
@@ -546,8 +573,8 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	// 而 @newname 必须是【裸名】——带方括号会把括号当成名字的一部分
 	// （真实库实测：备份表名变成字面 [_bak_xxx]，旧版本一直如此）
 	_, err := a.db.ExecContext(ctx,
-		fmt.Sprintf("EXEC sp_rename '%s', '%s'",
-			bracketQualified(tableName), strings.ReplaceAll(backupName, "'", "''")))
+		"EXEC sp_rename @objname=@p1, @newname=@p2, @objtype='OBJECT'",
+		bracketQualified(tableName), backupName)
 	if err != nil {
 		return "", fmt.Errorf("MSSQL: 备份表失败 (%s→%s): %w", tableName, qualifiedBackup, err)
 	}
@@ -556,24 +583,79 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 
 // RestoreFromBackup 从备份表恢复
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
-	exists, _ := a.TableExists(ctx, originalName)
-	if exists {
-		_, err := a.db.ExecContext(ctx,
-			fmt.Sprintf("DROP TABLE %s", qualifyTable(originalName)))
-		if err != nil {
-			return fmt.Errorf("MSSQL: 恢复备份时删除当前表失败: %w", err)
+	backupSchema, backupBare := types.SplitQualified(backupName)
+	targetSchema, targetBare := types.SplitQualified(originalName)
+	if !sameMSSQLSchema(backupSchema, targetSchema) {
+		return fmt.Errorf("MSSQL: backup table %s and restore target %s must be in the same schema because sp_rename cannot move objects between schemas", backupName, originalName)
+	}
+	if backupBare == targetBare && sameMSSQLSchema(backupSchema, targetSchema) {
+		return fmt.Errorf("MSSQL: backup table and restore target must be different: %q", originalName)
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("MSSQL: begin restore transaction failed: %w", err)
+	}
+	defer tx.Rollback()
+
+	// Serialize restores targeting the same table. The transaction-owned
+	// application lock is released automatically on commit or rollback.
+	var lockResult int
+	if err := tx.QueryRowContext(ctx, `DECLARE @result int;
+		EXEC @result = sys.sp_getapplock
+			@Resource = @p1,
+			@LockMode = 'Exclusive',
+			@LockOwner = 'Transaction',
+			@LockTimeout = 30000;
+		SELECT @result;`, mssqlRestoreLockResource(originalName)).Scan(&lockResult); err != nil {
+		return fmt.Errorf("MSSQL: acquire restore lock for %s failed: %w", originalName, err)
+	}
+	if lockResult < 0 {
+		return fmt.Errorf("MSSQL: acquire restore lock for %s was rejected (sp_getapplock result %d)", originalName, lockResult)
+	}
+
+	backupSchema = strings.TrimSpace(backupSchema)
+	var backupCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = COALESCE(NULLIF(@p1, ''), 'dbo') AND TABLE_NAME = @p2`, backupSchema, backupBare).Scan(&backupCount); err != nil {
+		return fmt.Errorf("MSSQL: check backup table %s failed: %w", backupName, err)
+	}
+	if backupCount == 0 {
+		return fmt.Errorf("MSSQL: backup table %s does not exist; restore target %s was not changed", backupName, originalName)
+	}
+	targetSchema = strings.TrimSpace(targetSchema)
+	var targetCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = COALESCE(NULLIF(@p1, ''), 'dbo') AND TABLE_NAME = @p2`, targetSchema, targetBare).Scan(&targetCount); err != nil {
+		return fmt.Errorf("MSSQL: check restore target %s failed: %w", originalName, err)
+	}
+	if targetCount > 0 {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s", qualifyTable(originalName))); err != nil {
+			return fmt.Errorf("MSSQL: drop restore target %s failed; transaction will roll back: %w", originalName, err)
 		}
 	}
-	// @newname 必须裸名（不能带方括号/schema），重命名后留在原 schema
-	_, err := a.db.ExecContext(ctx,
-		fmt.Sprintf("EXEC sp_rename '%s', '%s'",
-			bracketQualified(backupName), strings.ReplaceAll(qualifyBare(originalName), "'", "''")))
-	if err != nil {
-		return fmt.Errorf("MSSQL: 恢复备份失败 (%s→%s): %w", backupName, originalName, err)
+	// sp_rename participates in the surrounding SQL Server transaction.
+	if _, err := tx.ExecContext(ctx, "EXEC sp_rename @objname=@p1, @newname=@p2, @objtype='OBJECT'", bracketQualified(backupName), qualifyBare(originalName)); err != nil {
+		return fmt.Errorf("MSSQL: rename backup %s to %s failed; transaction will roll back: %w", backupName, originalName, err)
+	}
+	if err := tx.Commit(); err != nil {
+		// Commit errors can be reported after SQL Server has already committed
+		// (for example, if the connection drops while the acknowledgement is
+		// in flight). Verify the externally visible table state on a fresh
+		// connection before telling callers whether retrying is safe.
+		verifyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		backupNow, backupCheckErr := a.TableExists(verifyCtx, backupName)
+		targetNow, targetCheckErr := a.TableExists(verifyCtx, originalName)
+		if backupCheckErr == nil && targetCheckErr == nil {
+			switch classifyRestoreCommitState(backupNow, targetNow, targetCount > 0) {
+			case "committed":
+				return nil // The backup was promoted; the commit took effect.
+			case "not_committed":
+				return fmt.Errorf("MSSQL: commit restore transaction failed and the original pre-commit state is still visible (backup %s exists, target %s exists=%t); restore was not committed and may be retried: %w", backupName, originalName, targetNow, err)
+			}
+		}
+		return fmt.Errorf("MSSQL: commit restore transaction outcome is indeterminate; verification found backup exists=%t (check error: %v), target exists=%t (check error: %v); do not retry until inspecting %s and %s: %w", backupNow, backupCheckErr, targetNow, targetCheckErr, originalName, backupName, err)
 	}
 	return nil
 }
-
 // DropBackup 删除备份表（qualifyTable 逐段限定，兼容带 Schema 的备份表名）
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	_, err := a.db.ExecContext(ctx,
@@ -745,6 +827,12 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 
 // ReadData 按偏移量分页读取数据
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
+		return nil, fmt.Errorf("MSSQL: 分页参数无效: %w", err)
+	}
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("MSSQL: 获取表结构失败: %w", err)
@@ -758,6 +846,9 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 
 // ReadDataKeyset 基于单列主键的游标分页读取
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("MSSQL: 获取表结构失败: %w", err)
@@ -1174,6 +1265,9 @@ const mssqlPhysLoc = "%%physloc%%"
 // 返回 varbinary(8)，转为 bigint 做比较。即使无主键也可做 O(1) 游标分页。
 // 返回的每行包含 _physrowid 列，编排器用它推进游标并在写入前移除。
 func (a *Adapter) ReadDataByPhysicalRowID(ctx context.Context, tableName string, lastRowID any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("MSSQL: 获取表结构失败: %w", err)
@@ -1217,6 +1311,33 @@ func quoteIdentifiers(cols []string) string {
 // 且程序误报迁移完成。两个表达式排序语义一致后游标才能正确推进。
 // bracketQualified 生成 "[schema].[table]" 字符串字面量（供 DBCC 等字符串参数使用；
 // 未配置 Schema 时默认 dbo，与既往行为一致）
+func classifyRestoreCommitState(backupExists, targetExists, targetPreviouslyExisted bool) string {
+	if !backupExists && targetExists {
+		return "committed"
+	}
+	if backupExists && targetExists == targetPreviouslyExisted {
+		return "not_committed"
+	}
+	return "indeterminate"
+}
+
+func mssqlRestoreLockResource(target string) string {
+	sum := sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(target))))
+	return fmt.Sprintf("DBBridge:restore:%x", sum[:])
+}
+
+func sameMSSQLSchema(left, right string) bool {
+	left = strings.TrimSpace(left)
+	right = strings.TrimSpace(right)
+	if left == "" {
+		left = "dbo"
+	}
+	if right == "" {
+		right = "dbo"
+	}
+	return strings.EqualFold(left, right)
+}
+
 func bracketQualified(name string) string {
 	schema, table := types.SplitQualified(name)
 	if schema == "" {

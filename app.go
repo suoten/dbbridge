@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	// 导入适配器包，触发 init() 自动注册
@@ -408,6 +411,7 @@ type RestoreTableResult struct {
 	BackupName string `json:"backupName"`
 	Original   string `json:"original,omitempty"`
 	Error      string `json:"error,omitempty"`
+	Warning    string `json:"warning,omitempty"`
 }
 
 // RestoreRequest 回滚/删除备份请求（前端统一传单个对象）
@@ -417,34 +421,105 @@ type RestoreRequest struct {
 	BackupNames []string          `json:"backupNames,omitempty"`
 }
 
+// saveBackupAudit records backup operations while deliberately excluding credentials.
+func (a *App) saveBackupAudit(config types.ConnectionConfig, action, backupName, status, details string) {
+	if a.store == nil {
+		return
+	}
+	host := config.Host
+	if config.Type == "sqlite" || config.Type == "access" {
+		host = "(file)"
+	}
+	record := history.BackupAuditRecord{
+		Action: action, DatabaseType: string(config.Type), Host: host,
+		Database: config.Database, BackupName: backupName, Status: status, Details: details,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if err := a.store.SaveBackupAudit(record); err != nil && a.ctx != nil {
+		wailsRuntime.LogErrorf(a.ctx, "保存备份操作审计失败: %v", err)
+	}
+}
+
+// GetBackupAudit returns recent backup operation history.
+func (a *App) GetBackupAudit() []history.BackupAuditRecord {
+	return a.GetBackupAuditFiltered("", "")
+}
+
+// GetBackupAuditFiltered returns backup audit records filtered by operation and result.
+func (a *App) GetBackupAuditFiltered(action, status string) []history.BackupAuditRecord {
+	if a.store == nil {
+		return []history.BackupAuditRecord{}
+	}
+	records, err := a.store.QueryBackupAudit(action, status, 100)
+	if err != nil {
+		if a.ctx != nil {
+			wailsRuntime.LogErrorf(a.ctx, "读取备份操作审计失败: %v", err)
+		}
+		return []history.BackupAuditRecord{}
+	}
+	return records
+}
+
+// ClearBackupAudit deletes audit history after the UI's explicit confirmation.
+func (a *App) ClearBackupAudit() SimpleResult {
+	if a.store == nil {
+		return SimpleResult{Success: false, Error: "备份审计存储不可用"}
+	}
+	if err := a.store.DeleteAllBackupAudit(); err != nil {
+		return SimpleResult{Success: false, Error: err.Error()}
+	}
+	return SimpleResult{Success: true}
+}
+
 // RestoreTable 从备份恢复单张表
 // 注意：会删除当前同名表并将备份表重命名回原表名（丢弃迁移写入的新数据）
 func (a *App) RestoreTable(req RestoreRequest) RestoreTableResult {
 	ctx, cancel := context.WithTimeout(a.ctx, 120*time.Second)
 	defer cancel()
-	originalName, err := a.backupService.RestoreTable(ctx, toConfig(req.Connection), req.BackupName)
+	config := toConfig(req.Connection)
+	originalName, err := a.backupService.RestoreTable(ctx, config, req.BackupName)
 	if err != nil {
+		var committedErr *types.RestoreCommittedError
+		if errors.As(err, &committedErr) {
+			a.saveBackupAudit(config, "restore", req.BackupName, "warning", err.Error())
+			return RestoreTableResult{Success: true, BackupName: req.BackupName, Original: originalName, Warning: err.Error()}
+		}
+		a.saveBackupAudit(config, "restore", req.BackupName, "failed", err.Error())
 		return RestoreTableResult{Success: false, BackupName: req.BackupName, Error: err.Error()}
 	}
+	a.saveBackupAudit(config, "restore", req.BackupName, "success", "恢复完成")
 	return RestoreTableResult{Success: true, BackupName: req.BackupName, Original: originalName}
 }
 
 // RestoreAllResult 批量回滚结果
 type RestoreAllResult struct {
-	SuccessCount int      `json:"successCount"`
-	FailedCount  int      `json:"failedCount"`
-	FailedItems  []string `json:"failedItems,omitempty"`
+	SuccessCount   int      `json:"successCount"`
+	FailedCount    int      `json:"failedCount"`
+	CancelledCount int      `json:"cancelledCount"`
+	RestoredItems  []string `json:"restoredItems,omitempty"`
+	FailedItems    []string `json:"failedItems,omitempty"`
+	CancelledItems []string `json:"cancelledItems,omitempty"`
+	Warnings       []string `json:"warnings,omitempty"`
 }
 
 // RestoreAllTables 批量从备份恢复多张表
 func (a *App) RestoreAllTables(req RestoreRequest) RestoreAllResult {
 	ctx, cancel := context.WithTimeout(a.ctx, 300*time.Second)
 	defer cancel()
-	r := a.backupService.RestoreAllTables(ctx, toConfig(req.Connection), req.BackupNames)
+	config := toConfig(req.Connection)
+	r := a.backupService.RestoreAllTables(ctx, config, req.BackupNames)
+	status := "success"
+	if r.FailedCount > 0 || r.CancelledCount > 0 { status = "partial" }
+	if r.SuccessCount == 0 && r.FailedCount > 0 { status = "failed" }
+	if len(r.Warnings) > 0 && r.FailedCount == 0 && r.CancelledCount == 0 { status = "warning" }
+	details := fmt.Sprintf("成功 %d，失败 %d，取消 %d", r.SuccessCount, r.FailedCount, r.CancelledCount)
+	if len(r.Warnings) > 0 { details += "；警告: " + strings.Join(r.Warnings, "；") }
+	if len(r.FailedItems) > 0 { details += "；失败明细: " + strings.Join(r.FailedItems, "；") }
+	a.saveBackupAudit(config, "restore_batch", strings.Join(req.BackupNames, ", "), status, details)
 	return RestoreAllResult{
-		SuccessCount: r.SuccessCount,
-		FailedCount:  r.FailedCount,
-		FailedItems:  r.FailedItems,
+		SuccessCount: r.SuccessCount, FailedCount: r.FailedCount,
+		CancelledCount: r.CancelledCount, RestoredItems: r.RestoredItems,
+		FailedItems: r.FailedItems, CancelledItems: r.CancelledItems, Warnings: r.Warnings,
 	}
 }
 
@@ -452,9 +527,12 @@ func (a *App) RestoreAllTables(req RestoreRequest) RestoreAllResult {
 func (a *App) DeleteBackup(req RestoreRequest) SimpleResult {
 	ctx, cancel := context.WithTimeout(a.ctx, 120*time.Second)
 	defer cancel()
-	if err := a.backupService.DeleteBackup(ctx, toConfig(req.Connection), req.BackupName); err != nil {
+	config := toConfig(req.Connection)
+	if err := a.backupService.DeleteBackup(ctx, config, req.BackupName); err != nil {
+		a.saveBackupAudit(config, "delete_backup", req.BackupName, "failed", err.Error())
 		return SimpleResult{Success: false, Error: err.Error()}
 	}
+	a.saveBackupAudit(config, "delete_backup", req.BackupName, "success", "备份已删除")
 	return SimpleResult{Success: true}
 }
 

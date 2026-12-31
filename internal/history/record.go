@@ -61,6 +61,7 @@ func BuildRecord(source, target types.ConnectionConfig, report *types.MigrationR
 		TablesTotal:   report.TablesTotal,
 		TablesSuccess: report.TablesSuccess,
 		TablesFailed:  report.TablesFailed,
+		TablesCancelled: report.TablesCancelled,
 		TotalRows:     report.TotalRows,
 		Status:        status,
 		TableDetails:  tableDetailsJSON,

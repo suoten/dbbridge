@@ -204,3 +204,131 @@ func TestNormalizeTimestampValue(t *testing.T) {
 		t.Errorf("int 原样返回失败: %v", got)
 	}
 }
+
+func TestOracleRollbackTableNameIsStableAndOracleSafe(t *testing.T) {
+	first := oracleRollbackTableName("sales.orders")
+	if first != oracleRollbackTableName("SALES.ORDERS") {
+		t.Fatalf("rollback name must be stable across identifier case: %q vs %q", first, oracleRollbackTableName("SALES.ORDERS"))
+	}
+	if len(first) > 30 {
+		t.Fatalf("rollback name exceeds Oracle's 30-byte identifier limit: %q (%d)", first, len(first))
+	}
+	if !strings.HasPrefix(first, "DBB_RC_") {
+		t.Fatalf("unexpected rollback name prefix: %q", first)
+	}
+	if first == oracleRollbackTableName("sales.customers") {
+		t.Fatal("different targets must have different rollback names")
+	}
+}
+func TestValidateOracleRecoveryTableAvailable(t *testing.T) {
+	if err := validateOracleRecoveryTableAvailable(false, "DBB_RC_CUSTOMERS", "CUSTOMERS"); err != nil {
+		t.Fatalf("missing recovery table should be available: %v", err)
+	}
+	if err := validateOracleRecoveryTableAvailable(true, "DBB_RC_CUSTOMERS", "CUSTOMERS"); err == nil {
+		t.Fatal("existing recovery table must prevent restore")
+	} else if !strings.Contains(err.Error(), "inspect the recovery table") {
+		t.Fatalf("unexpected recovery table error: %v", err)
+	}
+}
+
+func TestNewOracleBackupTableNameIsUniqueAndOracleSafe(t *testing.T) {
+	first, err := newOracleBackupTableName("sales.orders")
+	if err != nil {
+		t.Fatalf("generate backup name: %v", err)
+	}
+	second, err := newOracleBackupTableName("sales.orders")
+	if err != nil {
+		t.Fatalf("generate second backup name: %v", err)
+	}
+	if first == second {
+		t.Fatalf("backup names unexpectedly collided: %q", first)
+	}
+	if len(first) > 30 || len(second) > 30 {
+		t.Fatalf("backup name exceeds Oracle's 30-byte limit: %q, %q", first, second)
+	}
+	if !strings.HasPrefix(first, "DBB_") || !strings.HasPrefix(second, "DBB_") {
+		t.Fatalf("unexpected backup name format: %q, %q", first, second)
+	}
+}
+
+func TestClassifyOraclePromotionOutcome(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		target, backup, rollback bool
+		want string
+	}{
+		{name: "promotion committed after previous target was moved", target: true, backup: false, rollback: true, want: "promoted"},
+		{name: "target exists but no evidence of previous-target move", target: true, backup: false, want: "unknown"},
+		{name: "promotion failed and old target can be restored", backup: true, rollback: true, want: "restore_previous"},
+		{name: "target absent and backup retained", backup: true, want: "unknown"},
+		{name: "conflicting objects", target: true, backup: true, rollback: true, want: "unknown"},
+		{name: "no objects", want: "unknown"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classifyOraclePromotionOutcome(tt.target, tt.backup, tt.rollback); got != tt.want {
+				t.Fatalf("classifyOraclePromotionOutcome() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestClassifyOracleCleanupOutcome(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		exists bool
+		want string
+	}{
+		{name: "rollback remains", exists: true, want: "remains"},
+		{name: "rollback removed", exists: false, want: "removed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classifyOracleCleanupOutcome(tt.exists); got != tt.want {
+				t.Fatalf("classifyOracleCleanupOutcome(%t) = %q, want %q", tt.exists, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestClassifyOraclePreserveOutcome(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		target, rollback bool
+		want string
+	}{
+		{name: "original target unchanged", target: true, want: "preserved"},
+		{name: "rename committed", rollback: true, want: "moved"},
+		{name: "both names exist", target: true, rollback: true, want: "unknown"},
+		{name: "neither name exists", want: "unknown"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classifyOraclePreserveOutcome(tt.target, tt.rollback); got != tt.want {
+				t.Fatalf("classifyOraclePreserveOutcome() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+
+
+func TestClassifyOraclePromotionOutcomeWithIdentity(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		target, backup, rollback, targetExistedBefore bool
+		targetObjectID, backupObjectID int64
+		want string
+	}{
+		{name: "originally absent target is confirmed by preserved backup identity", target: true, targetObjectID: 42, backupObjectID: 42, want: "promoted"},
+		{name: "unrelated target with different identity remains ambiguous", target: true, targetObjectID: 99, backupObjectID: 42, want: "unknown"},
+		{name: "missing identity remains ambiguous", target: true, backupObjectID: 42, want: "unknown"},
+		{name: "original target existed but rollback disappeared", target: true, targetExistedBefore: true, targetObjectID: 42, backupObjectID: 42, want: "unknown"},
+		{name: "backup still exists", target: true, backup: true, targetObjectID: 42, backupObjectID: 42, want: "unknown"},
+		{name: "existing-target promotion retains rollback evidence", target: true, rollback: true, targetExistedBefore: true, want: "promoted"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := classifyOraclePromotionOutcomeWithIdentity(tt.target, tt.backup, tt.rollback, tt.targetExistedBefore, tt.targetObjectID, tt.backupObjectID)
+			if got != tt.want {
+				t.Fatalf("classifyOraclePromotionOutcomeWithIdentity() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
