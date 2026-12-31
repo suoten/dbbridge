@@ -117,7 +117,6 @@ func TestWriterConcurrentWriteAndClose(t *testing.T) {
 	}
 }
 
-
 func TestWriterCloseReturnsPreviouslyObservedWriteFailure(t *testing.T) {
 	w, err := NewWriter()
 	if err != nil {
