@@ -46,6 +46,16 @@ if [ "$EUID" -ne 0 ]; then
   echo -e "${RED}请使用 root 用户运行此脚本${NC}"
   echo -e "  sudo bash install.sh"
   exit 1
+
+# Serialize installs so two upgrades cannot overwrite each other.
+if ! command -v flock >/dev/null 2>&1; then
+  echo -e "${RED}缺少 flock 命令，无法安全执行安装。请安装 util-linux。 ${NC}" >&2
+  exit 1
+fi
+exec 9>/run/lock/dbbridge-install.lock
+if ! flock -n 9; then
+  echo -e "${RED}另一个 DBBridge 安装/升级任务正在执行，请稍后重试。 ${NC}" >&2
+  exit 1
 fi
 
 # ── 宝塔面板环境检测 ──────────────────────────────────────────
@@ -126,6 +136,7 @@ UNIT_FILE="/etc/systemd/system/dbbridge.service"
 HAD_OLD_BIN=false
 HAD_OLD_UNIT=false
 OLD_SERVICE_ACTIVE=false
+OLD_SERVICE_ENABLED=false
 ROLLBACK_ENABLED=true
 
 if [ -f "${INSTALL_DIR}/dbbridge" ]; then
@@ -138,6 +149,9 @@ if [ -f "$UNIT_FILE" ]; then
 fi
 if systemctl is-active --quiet dbbridge 2>/dev/null; then
   OLD_SERVICE_ACTIVE=true
+fi
+if systemctl is-enabled --quiet dbbridge 2>/dev/null; then
+  OLD_SERVICE_ENABLED=true
 fi
 
 rollback_install() {
@@ -157,6 +171,11 @@ rollback_install() {
       rm -f "$UNIT_FILE"
     fi
     systemctl daemon-reload
+    if [ "$OLD_SERVICE_ENABLED" = true ]; then
+      systemctl enable dbbridge
+    else
+      systemctl disable dbbridge
+    fi
     if [ "$OLD_SERVICE_ACTIVE" = true ]; then
       systemctl restart dbbridge
     else
