@@ -19,8 +19,16 @@ func (s *pluginReportSource) ListPlugins(context.Context) ([]types.PluginMeta, e
 	return s.plugins, s.listErr
 }
 
+func (*pluginReportSource) CreatePluginDDL(plugin types.PluginMeta) (string, error) {
+	return "CREATE EXTENSION " + plugin.Name, nil
+}
+
 type pluginReportTarget struct {
 	types.DatabaseAdapter
+}
+
+func (*pluginReportTarget) ListPlugins(context.Context) ([]types.PluginMeta, error) {
+	return nil, nil
 }
 
 func (*pluginReportTarget) CreatePluginDDL(plugin types.PluginMeta) (string, error) {
@@ -37,9 +45,17 @@ func (s *enumReportSource) EnumTypes(context.Context, []string) ([]types.EnumTyp
 	return s.enums, s.err
 }
 
+func (*enumReportSource) EnsureEnumType(context.Context, types.EnumTypeMeta) (bool, int, error) {
+	return false, 0, nil
+}
+
 type enumReportTarget struct {
 	types.DatabaseAdapter
 	err error
+}
+
+func (*enumReportTarget) EnumTypes(context.Context, []string) ([]types.EnumTypeMeta, error) {
+	return nil, nil
 }
 
 func (t *enumReportTarget) EnsureEnumType(context.Context, types.EnumTypeMeta) (bool, int, error) {
