@@ -306,7 +306,7 @@ func TestPostProcessingReportsAllObjectsSkippedAfterCancellation(t *testing.T) {
 
 func TestPostProcessingErrorReportsPartialMigrationFailures(t *testing.T) {
 	report := &types.MigrationReport{
-		FKErrors:     []string{"orders.orders_customer_fk: 因迁移取消未执行"},
+		FKErrors:      []string{"orders.orders_customer_fk: 因迁移取消未执行"},
 		TriggerErrors: []string{"orders_audit: 执行失败"},
 		RoutineErrors: []string{"refresh_orders: 转换失败"},
 	}
