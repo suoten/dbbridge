@@ -25,6 +25,32 @@ func tablesResult(names ...string) fakeResult {
 	return fakeResult{columns: []string{"TableName"}, rows: rows}
 }
 
+func countResult(count int64) fakeResult {
+	return fakeResult{columns: []string{"count"}, rows: [][]any{{count}}}
+}
+
+func restorePreflightResults(backupName string, rows int64) []fakeResult {
+	return []fakeResult{
+		tablesResult(backupName),
+		eventsDescResult(),
+		countResult(rows),
+	}
+}
+
+func restoreStageValidationResults(backupName string, rows int64) []fakeResult {
+	results := restorePreflightResults(backupName, rows)
+	return append(results, eventsDescResult(), countResult(rows))
+}
+
+func stagingTableNameFromCreateSQL(t *testing.T, sql string) string {
+	t.Helper()
+	match := regexp.MustCompile(`^CREATE TABLE "([^"]+)" \(`).FindStringSubmatch(sql)
+	if match == nil {
+		t.Fatalf("无法从暂存表建表 SQL 中解析表名: %q", sql)
+	}
+	return match[1]
+}
+
 func TestGenerateCreateTableDDLFromRelationalSchema(t *testing.T) {
 	schema := types.TableSchema{
 		Name: "events",
@@ -215,23 +241,45 @@ func TestBackupRestoreAndDropBackupSQL(t *testing.T) {
 		t.Fatalf("备份后删除原表 SQL = %q", provider.execs[2])
 	}
 
-	restoreProvider := (&fakeProvider{}).script(eventsDescResult())
+	restoreProvider := (&fakeProvider{}).script(append(
+		restoreStageValidationResults(backupName, 1),
+		eventsDescResult(), countResult(1),
+	)...)
 	restoreAdapter := newTestAdapter(restoreProvider)
 	if err := restoreAdapter.RestoreFromBackup(context.Background(), backupName, "events"); err != nil {
 		t.Fatalf("RestoreFromBackup 失败: %v", err)
 	}
-	if len(restoreProvider.execs) != 3 {
-		t.Fatalf("恢复执行 SQL 数量 = %d, want 3", len(restoreProvider.execs))
+	if len(restoreProvider.results) != 0 {
+		t.Fatalf("仍有未使用的结果: %d", len(restoreProvider.results))
 	}
-	if restoreProvider.execs[0] != `DROP TABLE IF EXISTS "events"` {
-		t.Fatalf("恢复前删除 SQL = %q", restoreProvider.execs[0])
+	if len(restoreProvider.execs) != 6 {
+		t.Fatalf("恢复执行 SQL 数量 = %d, want 6: %v", len(restoreProvider.execs), restoreProvider.execs)
 	}
-	if !strings.HasPrefix(restoreProvider.execs[1], `CREATE TABLE "events" (`) {
-		t.Fatalf("恢复建表 SQL 异常: %s", restoreProvider.execs[1])
+	stagingName := stagingTableNameFromCreateSQL(t, restoreProvider.execs[0])
+	if !regexp.MustCompile(`^_rst_events_\d{8}_\d{6}_\d{9}$`).MatchString(stagingName) {
+		t.Fatalf("恢复暂存表名格式异常: %s", stagingName)
+	}
+	wantStageCopy := "INSERT INTO " + quoteIdent(stagingName) + " (" + columns + ") SELECT " + columns + " FROM " + quoteIdent(backupName)
+	if restoreProvider.execs[1] != wantStageCopy {
+		t.Fatalf("暂存表复制 SQL = %q, want %q", restoreProvider.execs[1], wantStageCopy)
+	}
+	if restoreProvider.execs[2] != "DROP TABLE IF EXISTS "+quoteIdent(stagingName) {
+		t.Fatalf("暂存表清理 SQL = %q", restoreProvider.execs[2])
+	}
+	if restoreProvider.execs[3] != `DROP TABLE IF EXISTS "events"` {
+		t.Fatalf("恢复前删除 SQL = %q", restoreProvider.execs[3])
+	}
+	if !strings.HasPrefix(restoreProvider.execs[4], `CREATE TABLE "events" (`) {
+		t.Fatalf("恢复建表 SQL 异常: %s", restoreProvider.execs[4])
 	}
 	wantRestoreCopy := "INSERT INTO " + quoteIdent("events") + " (" + columns + ") SELECT " + columns + " FROM " + quoteIdent(backupName)
-	if restoreProvider.execs[2] != wantRestoreCopy {
-		t.Fatalf("恢复复制 SQL = %q, want %q", restoreProvider.execs[2], wantRestoreCopy)
+	if restoreProvider.execs[5] != wantRestoreCopy {
+		t.Fatalf("恢复复制 SQL = %q, want %q", restoreProvider.execs[5], wantRestoreCopy)
+	}
+	for _, sql := range restoreProvider.execs {
+		if sql == "DROP TABLE IF EXISTS "+quoteIdent(backupName) {
+			t.Fatalf("恢复过程不应删除备份表: %s", sql)
+		}
 	}
 
 	dropProvider := &fakeProvider{}
@@ -241,6 +289,211 @@ func TestBackupRestoreAndDropBackupSQL(t *testing.T) {
 	}
 	if len(dropProvider.execs) != 1 || dropProvider.execs[0] != "DROP TABLE IF EXISTS "+quoteIdent(backupName) {
 		t.Fatalf("删除备份 SQL 异常: %v", dropProvider.execs)
+	}
+}
+
+const restoreTestBackupName = "_bak_events_20261231_120000_123456789"
+
+func assertNoTargetRestoreSQL(t *testing.T, execs []string) {
+	t.Helper()
+	for _, sql := range execs {
+		if strings.HasPrefix(sql, `DROP TABLE IF EXISTS "events"`) ||
+			strings.HasPrefix(sql, `CREATE TABLE "events" (`) ||
+			strings.HasPrefix(sql, `INSERT INTO "events" `) {
+			t.Fatalf("恢复暂存表阶段不应修改目标表: %s", sql)
+		}
+	}
+}
+
+func TestRestoreFromBackupMissingBackupLeavesTargetUnchanged(t *testing.T) {
+	provider := (&fakeProvider{}).script(tablesResult())
+	err := newTestAdapter(provider).RestoreFromBackup(context.Background(), restoreTestBackupName, "events")
+	if err == nil || !strings.Contains(err.Error(), "不存在，未修改目标表") {
+		t.Fatalf("备份缺失应明确拒绝且不修改目标表，got: %v", err)
+	}
+	if len(provider.execs) != 0 {
+		t.Fatalf("备份缺失时不应执行任何写入: %v", provider.execs)
+	}
+}
+
+func TestRestoreFromBackupRejectsSameTable(t *testing.T) {
+	err := newTestAdapter(&fakeProvider{}).RestoreFromBackup(context.Background(), restoreTestBackupName, restoreTestBackupName)
+	if err == nil || !strings.Contains(err.Error(), "同名") {
+		t.Fatalf("备份表与目标同名应被拒绝，got: %v", err)
+	}
+}
+
+func TestRestoreFromBackupStageCreateFailureLeavesTargetUnchanged(t *testing.T) {
+	provider := (&fakeProvider{}).script(restorePreflightResults(restoreTestBackupName, 3)...)
+	provider.execHook = func(sql string) error {
+		if strings.HasPrefix(sql, `CREATE TABLE "_rst_`) {
+			return errors.New("simulated staging create failure")
+		}
+		return nil
+	}
+
+	err := newTestAdapter(provider).RestoreFromBackup(context.Background(), restoreTestBackupName, "events")
+	if err == nil {
+		t.Fatal("暂存表创建失败应返回错误")
+	}
+	for _, want := range []string{"原目标表 events 未修改", restoreTestBackupName, "无法确认暂存表"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("错误应包含 %q，got: %v", want, err)
+		}
+	}
+	assertNoTargetRestoreSQL(t, provider.execs)
+	if len(provider.execs) != 1 || !strings.HasPrefix(provider.execs[0], `CREATE TABLE "_rst_`) {
+		t.Fatalf("暂存表创建失败时不应尝试清理未知表: %v", provider.execs)
+	}
+}
+
+func TestRestoreFromBackupStageCopyFailureCleansStageOnly(t *testing.T) {
+	provider := (&fakeProvider{}).script(restorePreflightResults(restoreTestBackupName, 3)...)
+	provider.execHook = func(sql string) error {
+		if strings.HasPrefix(sql, `INSERT INTO "_rst_`) {
+			return errors.New("simulated staging copy failure")
+		}
+		return nil
+	}
+
+	err := newTestAdapter(provider).RestoreFromBackup(context.Background(), restoreTestBackupName, "events")
+	if err == nil {
+		t.Fatal("暂存表复制失败应返回错误")
+	}
+	for _, want := range []string{"原目标表 events 未修改", restoreTestBackupName, "暂存表已清理"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("错误应包含 %q，got: %v", want, err)
+		}
+	}
+	assertNoTargetRestoreSQL(t, provider.execs)
+	if len(provider.execs) != 3 ||
+		!strings.HasPrefix(provider.execs[0], `CREATE TABLE "_rst_`) ||
+		!strings.HasPrefix(provider.execs[1], `INSERT INTO "_rst_`) ||
+		!strings.HasPrefix(provider.execs[2], `DROP TABLE IF EXISTS "_rst_`) {
+		t.Fatalf("暂存表复制失败后应清理暂存表: %v", provider.execs)
+	}
+}
+
+func TestRestoreFromBackupStageValidationFailureCleansStage(t *testing.T) {
+	provider := (&fakeProvider{}).script(append(
+		restorePreflightResults(restoreTestBackupName, 3),
+		eventsDescResult(),
+		countResult(2),
+	)...)
+
+	err := newTestAdapter(provider).RestoreFromBackup(context.Background(), restoreTestBackupName, "events")
+	if err == nil {
+		t.Fatal("暂存表行数不一致应返回错误")
+	}
+	for _, want := range []string{"行数不一致", "暂存表已清理", "原目标表 events 未修改"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("错误应包含 %q，got: %v", want, err)
+		}
+	}
+	assertNoTargetRestoreSQL(t, provider.execs)
+	if len(provider.execs) != 3 {
+		t.Fatalf("暂存表校验失败后应只执行暂存表相关 SQL: %v", provider.execs)
+	}
+}
+
+func TestRestoreFromBackupStageCleanupFailureLeavesTargetUnchanged(t *testing.T) {
+	provider := (&fakeProvider{}).script(restoreStageValidationResults(restoreTestBackupName, 3)...)
+	provider.execHook = func(sql string) error {
+		if strings.HasPrefix(sql, `DROP TABLE IF EXISTS "_rst_`) {
+			return errors.New("simulated staging cleanup failure")
+		}
+		return nil
+	}
+
+	err := newTestAdapter(provider).RestoreFromBackup(context.Background(), restoreTestBackupName, "events")
+	if err == nil {
+		t.Fatal("暂存表清理失败应返回错误")
+	}
+	for _, want := range []string{"校验通过，但清理失败", "原目标表 events 未修改", restoreTestBackupName} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("错误应包含 %q，got: %v", want, err)
+		}
+	}
+	assertNoTargetRestoreSQL(t, provider.execs)
+	if len(provider.execs) != 3 {
+		t.Fatalf("暂存表清理失败后不应继续修改目标表: %v", provider.execs)
+	}
+}
+
+func TestRestoreFromBackupTargetCreateFailureReportsState(t *testing.T) {
+	provider := (&fakeProvider{}).script(append(
+		restoreStageValidationResults(restoreTestBackupName, 3),
+		tablesResult(),
+	)...)
+	provider.execHook = func(sql string) error {
+		if strings.HasPrefix(sql, `CREATE TABLE "events" (`) {
+			return errors.New("simulated target create failure")
+		}
+		return nil
+	}
+
+	err := newTestAdapter(provider).RestoreFromBackup(context.Background(), restoreTestBackupName, "events")
+	if err == nil {
+		t.Fatal("目标表创建失败应返回错误")
+	}
+	for _, want := range []string{"阶段: 创建目标表", "目标表不存在", restoreTestBackupName} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("错误应包含 %q，got: %v", want, err)
+		}
+	}
+	for _, sql := range provider.execs {
+		if sql == "DROP TABLE IF EXISTS "+quoteIdent(restoreTestBackupName) {
+			t.Fatalf("恢复失败时不应删除备份表: %s", sql)
+		}
+	}
+}
+
+func TestRestoreFromBackupTargetCopyFailureReportsPartialState(t *testing.T) {
+	provider := (&fakeProvider{}).script(append(
+		restoreStageValidationResults(restoreTestBackupName, 3),
+		tablesResult("events"),
+		countResult(2),
+	)...)
+	provider.execHook = func(sql string) error {
+		if strings.HasPrefix(sql, `INSERT INTO "events" (`) {
+			return errors.New("simulated target copy failure")
+		}
+		return nil
+	}
+
+	err := newTestAdapter(provider).RestoreFromBackup(context.Background(), restoreTestBackupName, "events")
+	if err == nil {
+		t.Fatal("目标表复制失败应返回错误")
+	}
+	for _, want := range []string{"阶段: 复制目标表数据", "目标表存在，当前 2 行", restoreTestBackupName} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("错误应包含 %q，got: %v", want, err)
+		}
+	}
+	for _, sql := range provider.execs {
+		if sql == "DROP TABLE IF EXISTS "+quoteIdent(restoreTestBackupName) {
+			t.Fatalf("恢复失败时不应删除备份表: %s", sql)
+		}
+	}
+}
+
+func TestRestoreFromBackupTargetVerificationFailureReportsState(t *testing.T) {
+	provider := (&fakeProvider{}).script(append(
+		restoreStageValidationResults(restoreTestBackupName, 3),
+		eventsDescResult(),
+		countResult(2),
+		tablesResult("events"),
+		countResult(2),
+	)...)
+
+	err := newTestAdapter(provider).RestoreFromBackup(context.Background(), restoreTestBackupName, "events")
+	if err == nil {
+		t.Fatal("目标表行数不一致应返回错误")
+	}
+	for _, want := range []string{"阶段: 校验目标表", "行数不一致", "目标表存在，当前 2 行"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("错误应包含 %q，got: %v", want, err)
+		}
 	}
 }
 
@@ -326,7 +579,7 @@ func TestBackupTableNameValidation(t *testing.T) {
 	}{
 		{"invalid UTF-8", string([]byte{0xff}), "UTF-8"},
 		{"control character", "events\n", "控制字符"},
-		{"too long", strings.Repeat("x", maxBackupTableNameBytes), "过长"},
+		{"too long", strings.Repeat("x", maxGeneratedTableNameBytes), "过长"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

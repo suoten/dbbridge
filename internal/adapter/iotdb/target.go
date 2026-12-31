@@ -28,10 +28,11 @@ var iotdbColumnTypes = map[string]bool{
 }
 
 const (
-	backupTablePrefix = "_bak_"
-	// maxBackupTableNameBytes 是生成名的防御性上限（IoTDB 2.0 文档未声明固定表名长度）。
+	backupTablePrefix         = "_bak_"
+	restoreStagingTablePrefix = "_rst_"
+	// maxGeneratedTableNameBytes 是生成名的防御性上限（IoTDB 2.0 文档未声明固定表名长度）。
 	// 超限直接报错而不截断原表名，避免破坏从备份名反解析原表名的能力。
-	maxBackupTableNameBytes = 64 * 1024
+	maxGeneratedTableNameBytes = 64 * 1024
 )
 
 // GenerateCreateTableDDL 将源表结构映射为 IoTDB 表模型建表语句。
@@ -311,34 +312,42 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	return backupName, nil
 }
 
-// lastBackupTimestampNs 是进程内单调递增的纳秒时间，避免同一进程内并发或快速重试时
-// 生成相同备份表名；跨进程唯一性依赖纳秒时间戳本身。
-var lastBackupTimestampNs atomic.Int64
+// lastGeneratedTableTimestampNs 是进程内单调递增的纳秒时间，避免同一进程内并发或
+// 快速重试时生成相同备份/暂存表名；跨进程唯一性依赖纳秒时间戳本身。
+var lastGeneratedTableTimestampNs atomic.Int64
 
 // newBackupTableName 生成带纳秒时间戳后缀的备份表名，格式为
 // _bak_<原表名>_YYYYMMDD_HHMMSS_NNNNNNNNN，与备份管理服务的时间戳后缀校验兼容。
 func newBackupTableName(tableName string) (string, error) {
-	return buildBackupTableName(tableName, nextBackupTimestamp())
+	return buildGeneratedTableName(backupTablePrefix, tableName, "备份表名", nextGeneratedTableTimestamp())
 }
 
-func nextBackupTimestamp() time.Time {
+func newRestoreStagingTableName(originalName string) (string, error) {
+	return buildGeneratedTableName(restoreStagingTablePrefix, originalName, "恢复暂存表名", nextGeneratedTableTimestamp())
+}
+
+func nextGeneratedTableTimestamp() time.Time {
 	for {
 		now := time.Now().UnixNano()
-		last := lastBackupTimestampNs.Load()
+		last := lastGeneratedTableTimestampNs.Load()
 		if now <= last {
 			now = last + 1
 		}
-		if lastBackupTimestampNs.CompareAndSwap(last, now) {
+		if lastGeneratedTableTimestampNs.CompareAndSwap(last, now) {
 			return time.Unix(0, now).UTC()
 		}
 	}
 }
 
 func buildBackupTableName(tableName string, now time.Time) (string, error) {
+	return buildGeneratedTableName(backupTablePrefix, tableName, "备份表名", now)
+}
+
+func buildGeneratedTableName(prefix, base, label string, now time.Time) (string, error) {
 	now = now.UTC()
-	name := fmt.Sprintf("%s%s_%s_%09d", backupTablePrefix, tableName,
+	name := fmt.Sprintf("%s%s_%s_%09d", prefix, base,
 		now.Format("20060102_150405"), now.Nanosecond())
-	if err := validateBackupTableName(name); err != nil {
+	if err := validateGeneratedTableName(name, label); err != nil {
 		return "", err
 	}
 	return name, nil
@@ -348,17 +357,21 @@ func buildBackupTableName(tableName string, now time.Time) (string, error) {
 // IoTDB 的标识符在双引号内允许特殊字符（双引号本身由 quoteIdent 转义）；
 // 这里拒绝空名、非法 UTF-8、控制字符和过长的名称，不静默截断原表名。
 func validateBackupTableName(name string) error {
+	return validateGeneratedTableName(name, "备份表名")
+}
+
+func validateGeneratedTableName(name, label string) error {
 	if name == "" {
-		return errors.New("IoTDB 备份表名不能为空")
+		return fmt.Errorf("IoTDB %s不能为空", label)
 	}
 	if !utf8.ValidString(name) {
-		return errors.New("IoTDB 备份表名不是有效的 UTF-8")
+		return fmt.Errorf("IoTDB %s不是有效的 UTF-8", label)
 	}
 	if strings.IndexFunc(name, unicode.IsControl) >= 0 {
-		return errors.New("IoTDB 备份表名不能包含控制字符")
+		return fmt.Errorf("IoTDB %s不能包含控制字符", label)
 	}
-	if len(name) > maxBackupTableNameBytes {
-		return fmt.Errorf("IoTDB 备份表名过长: %d 字节，最大 %d 字节", len(name), maxBackupTableNameBytes)
+	if len(name) > maxGeneratedTableNameBytes {
+		return fmt.Errorf("IoTDB %s过长: %d 字节，最大 %d 字节", label, len(name), maxGeneratedTableNameBytes)
 	}
 	return nil
 }
@@ -384,37 +397,198 @@ func (a *Adapter) handleBackupDropFailure(ctx context.Context, tableName, backup
 }
 
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+	if err := validateRestoreTableNames(backupName, originalName); err != nil {
+		return fmt.Errorf("IoTDB: 恢复表 %s 失败: %w", originalName, err)
+	}
+	backupExists, err := a.TableExists(ctx, backupName)
+	if err != nil {
+		return fmt.Errorf("IoTDB: 恢复表 %s 失败: 检查备份表 %s 是否存在失败: %w", originalName, backupName, err)
+	}
+	if !backupExists {
+		return fmt.Errorf("IoTDB: 恢复表 %s 失败: 备份表 %s 不存在，未修改目标表", originalName, backupName)
+	}
 	columns, err := a.readTableColumns(ctx, backupName)
 	if err != nil {
-		return fmt.Errorf("IoTDB: 恢复表 %s 失败: %w", originalName, err)
+		return fmt.Errorf("IoTDB: 恢复表 %s 失败: 读取备份表 %s 结构失败，未修改目标表: %w", originalName, backupName, err)
 	}
 	normalized, _, err := normalizeTableColumns(columns)
 	if err != nil {
-		return fmt.Errorf("IoTDB: 恢复表 %s 失败: %w", originalName, err)
+		return fmt.Errorf("IoTDB: 恢复表 %s 失败: 备份表 %s 结构无效，未修改目标表: %w", originalName, backupName, err)
 	}
 	createDDL, err := buildCreateTableDDL(originalName, normalized)
 	if err != nil {
+		return fmt.Errorf("IoTDB: 恢复表 %s 失败: 构建目标表结构失败，未修改目标表: %w", originalName, err)
+	}
+	backupRows, err := a.GetRowCount(ctx, backupName)
+	if err != nil {
+		return fmt.Errorf("IoTDB: 恢复表 %s 失败: 读取备份表 %s 行数失败，未修改目标表: %w", originalName, backupName, err)
+	}
+	if err := a.validateRestoreWithStagingTable(ctx, backupName, originalName, normalized, backupRows); err != nil {
 		return fmt.Errorf("IoTDB: 恢复表 %s 失败: %w", originalName, err)
 	}
+	return a.replaceTableFromBackup(ctx, backupName, originalName, normalized, backupRows, createDDL)
+}
+
+func validateRestoreTableNames(backupName, originalName string) error {
+	if backupName == "" || originalName == "" {
+		return errors.New("备份表名和目标表名不能为空")
+	}
+	if strings.EqualFold(backupName, originalName) {
+		return fmt.Errorf("备份表 %s 与恢复目标同名，拒绝恢复", backupName)
+	}
+	return nil
+}
+
+// validateRestoreWithStagingTable 在修改目标表之前，先将备份恢复到唯一命名
+// 的暂存表，并校验结构与行数。校验通过后删除暂存表，再由调用方执行真正的
+// 目标替换。IoTDB 不支持表重命名或跨语句事务，因此暂存表不能用于原子切换；
+// 它的作用是确认备份内容可以完整恢复，避免在验证之前就删除目标表。
+func (a *Adapter) validateRestoreWithStagingTable(ctx context.Context, backupName, originalName string, normalized []tableColumn, expectedRows int64) error {
+	stagingName, err := newRestoreStagingTableName(originalName)
+	if err != nil {
+		return fmt.Errorf("生成恢复暂存表名失败（原目标表未修改；备份表 %s 仍保留）: %w", backupName, err)
+	}
+	stagingDDL, err := buildCreateTableDDL(stagingName, normalized)
+	if err != nil {
+		return fmt.Errorf("构建恢复暂存表 %s 结构失败（原目标表未修改；备份表 %s 仍保留）: %w", stagingName, backupName, err)
+	}
+	copySQL := copyTableSQL(backupName, stagingName, normalized)
+
+	stageCreated := false
+	err = a.withSession(ctx, func(session clientSession) error {
+		if err := session.Exec(stagingDDL); err != nil {
+			return fmt.Errorf("创建恢复暂存表 %s 失败: %w", stagingName, err)
+		}
+		stageCreated = true
+		if err := session.Exec(copySQL); err != nil {
+			return fmt.Errorf("复制备份数据到恢复暂存表 %s 失败: %w", stagingName, err)
+		}
+		return nil
+	})
+	if err != nil {
+		if !stageCreated {
+			return fmt.Errorf("准备恢复暂存表失败（原目标表 %s 未修改；备份表 %s 仍保留；无法确认暂存表 %s 是否已创建，请检查后处理）: %w",
+				originalName, backupName, stagingName, err)
+		}
+		return a.cleanupFailedRestoreStaging(ctx, backupName, originalName, stagingName, err)
+	}
+
+	if err := a.verifyRestoreTable(ctx, stagingName, "恢复暂存表", normalized, expectedRows); err != nil {
+		return a.cleanupFailedRestoreStaging(ctx, backupName, originalName, stagingName, err)
+	}
+	if err := a.dropRestoreStagingTable(ctx, stagingName); err != nil {
+		return fmt.Errorf("恢复暂存表 %s 校验通过，但清理失败（原目标表 %s 未修改；备份表 %s 仍保留）: %w",
+			stagingName, originalName, backupName, err)
+	}
+	return nil
+}
+
+func (a *Adapter) cleanupFailedRestoreStaging(ctx context.Context, backupName, originalName, stagingName string, cause error) error {
+	if cleanupErr := a.dropRestoreStagingTable(ctx, stagingName); cleanupErr != nil {
+		return fmt.Errorf("恢复暂存表 %s 准备或校验失败（原目标表 %s 未修改；备份表 %s 仍保留；暂存表清理失败，可能仍存在）: %v；清理错误: %v",
+			stagingName, originalName, backupName, cause, cleanupErr)
+	}
+	return fmt.Errorf("恢复暂存表 %s 准备或校验失败（原目标表 %s 未修改；备份表 %s 仍保留；暂存表已清理）: %w",
+		stagingName, originalName, backupName, cause)
+}
+
+func (a *Adapter) dropRestoreStagingTable(ctx context.Context, stagingName string) error {
+	err := a.withSession(ctx, func(session clientSession) error {
+		return session.Exec("DROP TABLE IF EXISTS " + quoteIdent(stagingName))
+	})
+	if err != nil {
+		return fmt.Errorf("删除恢复暂存表 %s 失败: %w", stagingName, err)
+	}
+	return nil
+}
+
+func (a *Adapter) verifyRestoreTable(ctx context.Context, tableName, label string, expected []tableColumn, expectedRows int64) error {
+	columns, err := a.readTableColumns(ctx, tableName)
+	if err != nil {
+		return fmt.Errorf("读取%s结构失败: %w", label, err)
+	}
+	normalized, _, err := normalizeTableColumns(columns)
+	if err != nil {
+		return fmt.Errorf("校验%s结构失败: %w", label, err)
+	}
+	if err := compareRestoreColumns(expected, normalized); err != nil {
+		return fmt.Errorf("校验%s结构失败: %w", label, err)
+	}
+	rows, err := a.GetRowCount(ctx, tableName)
+	if err != nil {
+		return fmt.Errorf("读取%s行数失败: %w", label, err)
+	}
+	if rows != expectedRows {
+		return fmt.Errorf("%s行数不一致: got %d, want %d", label, rows, expectedRows)
+	}
+	return nil
+}
+
+func compareRestoreColumns(expected, actual []tableColumn) error {
+	if len(expected) != len(actual) {
+		return fmt.Errorf("列数量不一致: got %d, want %d", len(actual), len(expected))
+	}
+	for i := range expected {
+		want, got := expected[i], actual[i]
+		if !strings.EqualFold(want.Name, got.Name) ||
+			!strings.EqualFold(want.DataType, got.DataType) ||
+			!strings.EqualFold(want.Category, got.Category) {
+			return fmt.Errorf("第 %d 列不一致: got %s(%s,%s), want %s(%s,%s)",
+				i+1, got.Name, got.DataType, got.Category, want.Name, want.DataType, want.Category)
+		}
+	}
+	return nil
+}
+
+func (a *Adapter) replaceTableFromBackup(ctx context.Context, backupName, originalName string, normalized []tableColumn, expectedRows int64, createDDL string) error {
+	// IoTDB 没有表重命名或跨语句事务，以下 DROP/COPY 仍是不可原子化的替换。
+	// 一旦失败，备份表不会删除；restoreFailureError 会查询并报告目标表当前状态，
+	// 避免调用方只能看到“恢复失败”而无法判断目标表是否还可重试。
 	dropOriginal := "DROP TABLE IF EXISTS " + quoteIdent(originalName)
 	copySQL := copyTableSQL(backupName, originalName, normalized)
-
-	err = a.withSession(ctx, func(session clientSession) error {
+	phase := ""
+	err := a.withSession(ctx, func(session clientSession) error {
+		phase = "删除目标表"
 		if err := session.Exec(dropOriginal); err != nil {
 			return fmt.Errorf("删除当前目标表失败: %w", err)
 		}
+		phase = "创建目标表"
 		if err := session.Exec(createDDL); err != nil {
 			return fmt.Errorf("重建目标表失败: %w", err)
 		}
+		phase = "复制目标表数据"
 		if err := session.Exec(copySQL); err != nil {
 			return fmt.Errorf("恢复备份数据失败: %w", err)
 		}
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("IoTDB: 恢复表 %s 失败: %w", originalName, err)
+		return a.restoreFailureError(ctx, backupName, originalName, phase, err)
+	}
+	if err := a.verifyRestoreTable(ctx, originalName, "恢复目标表", normalized, expectedRows); err != nil {
+		return a.restoreFailureError(ctx, backupName, originalName, "校验目标表", err)
 	}
 	return nil
+}
+
+func (a *Adapter) restoreFailureError(ctx context.Context, backupName, originalName, phase string, cause error) error {
+	return fmt.Errorf("IoTDB: 恢复表 %s 未完成（阶段: %s）: %w；目标状态: %s；备份表 %s 仍保留，可在处理目标表状态后重试恢复",
+		originalName, phase, cause, a.describeRestoreTargetState(ctx, originalName), backupName)
+}
+
+func (a *Adapter) describeRestoreTargetState(ctx context.Context, tableName string) string {
+	exists, err := a.TableExists(ctx, tableName)
+	if err != nil {
+		return fmt.Sprintf("无法确认（检查目标表是否存在失败: %v）", err)
+	}
+	if !exists {
+		return "目标表不存在"
+	}
+	rows, err := a.GetRowCount(ctx, tableName)
+	if err != nil {
+		return "目标表存在，但无法确认当前行数"
+	}
+	return fmt.Sprintf("目标表存在，当前 %d 行（恢复可能未完成）", rows)
 }
 
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
