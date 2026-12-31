@@ -276,9 +276,9 @@ func TestRestoreAllTablesStopsStartingWorkAfterInFlightCancellation(t *testing.T
 
 type committedCleanupRestoreAdapter struct {
 	types.DatabaseAdapter
-	calls      atomic.Int32
-	closeErr   error
-	restoreOK  bool
+	calls     atomic.Int32
+	closeErr  error
+	restoreOK bool
 }
 
 func (a *committedCleanupRestoreAdapter) Connect(context.Context, types.ConnectionConfig) error {
