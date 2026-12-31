@@ -61,3 +61,16 @@ func TestSameMSSQLSchema(t *testing.T) {
 		}
 	}
 }
+
+func TestMSSQLRestoreLockResource(t *testing.T) {
+	first := mssqlRestoreLockResource("sales.orders")
+	if first != mssqlRestoreLockResource("SALES.ORDERS") {
+		t.Fatalf("lock resource must be stable across identifier case: %q vs %q", first, mssqlRestoreLockResource("SALES.ORDERS"))
+	}
+	if first == mssqlRestoreLockResource("sales.customers") {
+		t.Fatal("different restore targets must use different lock resources")
+	}
+	if len(first) > 255 {
+		t.Fatalf("application lock resource exceeds SQL Server limit: %d", len(first))
+	}
+}
