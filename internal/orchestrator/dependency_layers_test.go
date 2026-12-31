@@ -99,7 +99,6 @@ func TestDependencyLayersReturnsMetadataErrorInsteadOfAssumingNoDependencies(t *
 	}
 }
 
-
 func TestDependencyLayersRejectsCircularForeignKeyGraph(t *testing.T) {
 	dir := t.TempDir()
 	src := types.NewAdapter(types.SQLite)
