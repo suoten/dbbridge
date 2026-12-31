@@ -179,17 +179,23 @@ type inFlightSegmentTarget struct {
 	started chan struct{}
 }
 
-func (t *inFlightSegmentTarget) WriteData(ctx context.Context, _ string, _ []string, _ []types.Row) error {
-	call := t.writes.Add(1)
-	t.started <- struct{}{}
-	if call == 1 {
+func (t *inFlightSegmentTarget) WriteData(ctx context.Context, _ string, _ []string, rows []types.Row) error {
+	t.writes.Add(1)
+	if len(rows) != 1 {
+		return fmt.Errorf("unexpected write batch size: %d", len(rows))
+	}
+	switch rows[0]["id"] {
+	case int64(10):
 		<-t.started // wait until the sibling write is already in flight
 		return errors.New("first segment failed")
+	case int64(20):
+		close(t.started)
+		<-ctx.Done()
+		// Simulate a driver confirming a commit after cancellation was requested.
+		return nil
+	default:
+		return fmt.Errorf("unexpected segment row: %#v", rows[0]["id"])
 	}
-	<-ctx.Done()
-	// Simulate a database driver that confirms a commit after cancellation
-	// was requested because the in-flight operation had already committed.
-	return nil
 }
 
 func TestMigrateTableParallelCountsSiblingWriteConfirmedAfterCancellation(t *testing.T) {
