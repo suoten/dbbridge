@@ -321,6 +321,9 @@ func copyCollectionIndexes(ctx context.Context, source, destination *mongo.Colle
 		if name == "_id_" {
 			continue // 每个 MongoDB 集合都会自动创建 _id 索引。
 		}
+		if err := validateMongoIndexOptions(index); err != nil {
+			return fmt.Errorf("索引 %q 包含当前适配器无法无损复制的选项: %w", name, err)
+		}
 		keysValue, ok := mongoIndexDocumentValue(index, "key")
 		if !ok {
 			return fmt.Errorf("索引 %q 缺少 key 定义", name)
@@ -366,6 +369,23 @@ func copyCollectionIndexes(ctx context.Context, source, destination *mongo.Colle
 	}
 	_, err = destination.Indexes().CreateMany(ctx, models)
 	return err
+}
+
+
+// validateMongoIndexOptions prevents a backup/restore from silently changing
+// index semantics when the server reports options this adapter does not copy.
+func validateMongoIndexOptions(index bson.D) error {
+	preserved := map[string]struct{}{
+		"name": {}, "key": {}, "unique": {}, "sparse": {}, "hidden": {},
+		"expireAfterSeconds": {}, "partialFilterExpression": {}, "collation": {},
+		"v": {}, "ns": {}, "background": {},
+	}
+	for _, element := range index {
+		if _, ok := preserved[element.Key]; !ok {
+			return fmt.Errorf("unsupported index option %q", element.Key)
+		}
+	}
+	return nil
 }
 
 // mongoIndexDocumentValue reads a field from an ordered BSON document.
