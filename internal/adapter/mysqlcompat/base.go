@@ -7,6 +7,7 @@ package mysqlcompat
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -419,53 +420,74 @@ func newBackupTableName() (string, error) {
 }
 
 // RestoreFromBackup 从备份表恢复（删除当前同名表，将备份表重命名回去）
-func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName string) (retErr error) {
 	if backupName == originalName {
 		return fmt.Errorf("MySQL-compatible: backup table and restore target must be different: %q", originalName)
 	}
-	backupExists, err := a.TableExists(ctx, backupName)
+	lockName := restoreLockName(originalName)
+	conn, err := a.db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("MySQL-compatible: 检查备份表是否存在失败: %w", err)
+		return fmt.Errorf("%s: 获取恢复专用连接失败: %w", a.brand(), err)
 	}
-	if !backupExists {
-		return fmt.Errorf("MySQL-compatible: 备份表 %s 不存在，拒绝恢复目标 %s", backupName, originalName)
+	defer func() { retErr = errors.Join(retErr, conn.Close()) }()
+	var lockResult sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 30)", lockName).Scan(&lockResult); err != nil {
+		return fmt.Errorf("%s: 获取恢复锁失败: %w", a.brand(), err)
 	}
-	targetExists, err := a.TableExists(ctx, originalName)
-	if err != nil {
-		return fmt.Errorf("%s: 检查恢复目标是否存在失败: %w", a.brand(), err)
+	if !lockResult.Valid || lockResult.Int64 != 1 {
+		return fmt.Errorf("%s: 无法获取目标 %s 的恢复锁（GET_LOCK 返回 %v）", a.brand(), originalName, lockResult)
 	}
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var releaseResult sql.NullInt64
+		releaseErr := conn.QueryRowContext(releaseCtx, "SELECT RELEASE_LOCK(?)", lockName).Scan(&releaseResult)
+		if releaseErr == nil && (!releaseResult.Valid || releaseResult.Int64 != 1) {
+			releaseErr = fmt.Errorf("RELEASE_LOCK returned %v", releaseResult)
+		}
+		if releaseErr != nil { retErr = errors.Join(retErr, fmt.Errorf("%s: 释放恢复锁失败: %w", a.brand(), releaseErr)) }
+	}()
+	backupExists, err := tableExistsOnConn(ctx, conn, backupName)
+	if err != nil { return fmt.Errorf("MySQL-compatible: 检查备份表是否存在失败: %w", err) }
+	if !backupExists { return fmt.Errorf("MySQL-compatible: 备份表 %s 不存在，拒绝恢复目标 %s", backupName, originalName) }
+	targetExists, err := tableExistsOnConn(ctx, conn, originalName)
+	if err != nil { return fmt.Errorf("%s: 检查恢复目标是否存在失败: %w", a.brand(), err) }
 	if !targetExists {
-		if _, err := a.db.ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s", qualifyTable(backupName), qualifyTable(originalName))); err != nil {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s", qualifyTable(backupName), qualifyTable(originalName))); err != nil {
 			return fmt.Errorf("%s: 恢复备份失败 (%s→%s): %w", a.brand(), backupName, originalName, err)
 		}
 		return nil
 	}
 	var suffix [8]byte
-	if _, err := rand.Read(suffix[:]); err != nil {
-		return fmt.Errorf("%s: 生成恢复回滚表名失败: %w", a.brand(), err)
-	}
+	if _, err := rand.Read(suffix[:]); err != nil { return fmt.Errorf("%s: 生成恢复回滚表名失败: %w", a.brand(), err) }
 	schema, _ := types.SplitQualified(originalName)
 	rollbackBare := fmt.Sprintf("_dbbridge_restore_old_%x", suffix[:])
 	rollbackName := rollbackBare
 	if schema != "" { rollbackName = schema + "." + rollbackBare }
-	rollbackExists, err := a.TableExists(ctx, rollbackName)
-	if err != nil {
-		return fmt.Errorf("%s: 检查恢复临时表名失败: %w", a.brand(), err)
-	}
-	if rollbackExists {
-		return fmt.Errorf("%s: 恢复临时表 %s 已存在，拒绝覆盖", a.brand(), rollbackName)
-	}
-	// MySQL-compatible servers execute multi-table RENAME TABLE atomically:
-	// either both names change, or neither does. The old target remains intact
-	// under rollbackName until the new target has been promoted successfully.
+	rollbackExists, err := tableExistsOnConn(ctx, conn, rollbackName)
+	if err != nil { return fmt.Errorf("%s: 检查恢复临时表名失败: %w", a.brand(), err) }
+	if rollbackExists { return fmt.Errorf("%s: 恢复临时表 %s 已存在，拒绝覆盖", a.brand(), rollbackName) }
 	statement := fmt.Sprintf("RENAME TABLE %s TO %s, %s TO %s", qualifyTable(originalName), qualifyTable(rollbackName), qualifyTable(backupName), qualifyTable(originalName))
-	if _, err := a.db.ExecContext(ctx, statement); err != nil {
+	if _, err := conn.ExecContext(ctx, statement); err != nil {
 		return fmt.Errorf("%s: 原子切换恢复目标失败；原目标和备份表均应保持原状: %w", a.brand(), err)
 	}
-	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s", qualifyTable(rollbackName))); err != nil {
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s", qualifyTable(rollbackName))); err != nil {
 		return fmt.Errorf("%s: 恢复已成功，但旧目标表清理失败；旧目标保留在 %s: %w", a.brand(), rollbackName, err)
 	}
 	return nil
+}
+
+func restoreLockName(target string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(target))))
+	return fmt.Sprintf("dbbridge:restore:%x", sum[:])
+}
+
+func tableExistsOnConn(ctx context.Context, conn *sql.Conn, tableName string) (bool, error) {
+	schema, table := types.SplitQualified(tableName)
+	query := "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = COALESCE(NULLIF(?, ''), DATABASE()) AND TABLE_NAME = ?"
+	var count int
+	if err := conn.QueryRowContext(ctx, query, schema, table).Scan(&count); err != nil { return false, err }
+	return count > 0, nil
 }
 // DropBackup 删除备份表
 func (a *Base) DropBackup(ctx context.Context, backupName string) error {
