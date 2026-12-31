@@ -38,6 +38,37 @@ jobs:
         env:
           DBBRIDGE_TEST_REDIS_ADDR: 127.0.0.1:6379
         run: go test ./internal/adapter/redis -run "^TestRedis" -v -timeout 2m
+  mysqlcompat-integration:
+    name: MySQL-compatible Backup/Restore Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: dbbridge
+          MYSQL_DATABASE: dbbridge
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pdbbridge --silent"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+      - name: Test MySQL-compatible restore serialization against a real server
+        env:
+          DBBRIDGE_TEST_MYSQL_ADDR: 127.0.0.1:3306
+          DBBRIDGE_TEST_MYSQL_USER: root
+          DBBRIDGE_TEST_MYSQL_PASSWORD: dbbridge
+          DBBRIDGE_TEST_MYSQL_DATABASE: dbbridge
+        run: go test ./internal/adapter/mysqlcompat -run "^TestMySQLRestoreSerializesConcurrentTargetAccess$" -v -timeout 2m
+
   test:
     name: Build & Test (${{ matrix.os }})
     strategy:
@@ -119,7 +150,7 @@ jobs:
         shell: bash
         run: |
           # Windows checkout may use CRLF; normalize line endings before comparing gofmt output.
-          for file in "internal/migrationlog/writer.go" "internal/migrationlog/writer_test.go" "internal/history/store.go" "internal/history/store_security_test.go" "internal/adapter/pgcompat/base.go" "internal/adapter/pgcompat/backup_name_test.go" "internal/adapter/redis/adapter.go" "internal/adapter/redis/backup_name_test.go" "internal/adapter/redis/backup_restore_integration_test.go" "internal/adapter/tdengine/adapter.go" "internal/adapter/tdengine/backup_name_test.go" "internal/adapter/tdengine/backup_restore_guard_test.go" "internal/adapter/sqlite/backup_restore_guard_test.go" "internal/adapter/cockroachdb/adapter.go" "internal/service/backup.go" "internal/service/backup_test.go" "pkg/adapter.go" "pkg/adapter_test.go"; do
+          for file in "internal/migrationlog/writer.go" "internal/migrationlog/writer_test.go" "internal/history/store.go" "internal/history/store_security_test.go" "internal/adapter/pgcompat/base.go" "internal/adapter/pgcompat/backup_name_test.go" "internal/adapter/mysqlcompat/base.go" "internal/adapter/mysqlcompat/base_test.go" "internal/adapter/mysqlcompat/backup_restore_integration_test.go" "internal/adapter/redis/adapter.go" "internal/adapter/redis/backup_name_test.go" "internal/adapter/redis/backup_restore_integration_test.go" "internal/adapter/tdengine/adapter.go" "internal/adapter/tdengine/backup_name_test.go" "internal/adapter/tdengine/backup_restore_guard_test.go" "internal/adapter/sqlite/backup_restore_guard_test.go" "internal/adapter/cockroachdb/adapter.go" "internal/service/backup.go" "internal/service/backup_test.go" "pkg/adapter.go" "pkg/adapter_test.go"; do
             normalized="$(mktemp)"
             tr -d '\r' < "$file" > "$normalized"
             diff="$(gofmt -d "$normalized")"
