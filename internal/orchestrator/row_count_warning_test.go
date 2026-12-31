@@ -136,7 +136,6 @@ func TestShouldStopOffsetPagination(t *testing.T) {
 	}
 }
 
-
 func TestWarnSourceSnapshotNotPinnedRecordsStructuredWarning(t *testing.T) {
 	report := &types.MigrationReport{}
 	o := &Orchestrator{activeReport: report}
