@@ -92,7 +92,6 @@ func TestDropTargetTablePropagatesDDLGenerationError(t *testing.T) {
 	}
 }
 
-
 type stalePartitionSource struct {
 	types.DatabaseAdapter
 	children []types.PartitionMeta
