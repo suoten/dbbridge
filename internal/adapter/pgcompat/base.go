@@ -1063,12 +1063,58 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 		return fmt.Errorf("%s: 恢复备份失败 (%s→%s)，事务已回滚: %w", a.brand(), backupName, originalName, err)
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("%s: 提交备份恢复事务失败: %w", a.brand(), err)
+		// A connection can be lost after PostgreSQL commits but before the
+		// acknowledgement reaches the client. Inspect relation OIDs through a
+		// fresh connection so callers are not told to retry a committed restore.
+		verifyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		lookupRelation := func(name string) (int64, bool, error) {
+			schema, bare := types.SplitQualified(name)
+			var oid int64
+			err := a.db.QueryRowContext(verifyCtx, `
+				SELECT c.oid
+				FROM pg_class c
+				JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE c.relname = $1
+				  AND n.nspname = COALESCE(NULLIF($2, ''), 'public')
+				  AND c.relkind IN ('r', 'p')
+			`, bare, schema).Scan(&oid)
+			if err == sql.ErrNoRows {
+				return 0, false, nil
+			}
+			if err != nil {
+				return 0, false, err
+			}
+			return oid, true, nil
+		}
+		backupOIDNow, backupExistsNow, backupVerifyErr := lookupRelation(backupName)
+		targetOIDNow, targetExistsNow, targetVerifyErr := lookupRelation(originalName)
+		if backupVerifyErr == nil && targetVerifyErr == nil {
+			switch classifyPGRestoreCommitState(backupExistsNow, backupOIDNow, targetExistsNow, targetOIDNow, targetExists, targetOID, backupOID) {
+			case "committed":
+				return nil
+			case "not_committed":
+				return fmt.Errorf("%s: 恢复事务提交失败，已确认数据库保留提交前状态（备份 %s 仍存在，目标 %s 未改变），可以安全重试: %w", a.brand(), backupName, originalName, err)
+			}
+		}
+		return fmt.Errorf("%s: 恢复事务提交结果不确定；核验结果 backup exists=%t oid=%d (error: %v), target exists=%t oid=%d (error: %v)。请先检查 %s 和 %s，不要直接重试: %w", a.brand(), backupExistsNow, backupOIDNow, backupVerifyErr, targetExistsNow, targetOIDNow, targetVerifyErr, originalName, backupName, err)
 	}
 	return nil
 }
 
 // DropBackup deletes only DBBridge-generated backup relations and serializes cleanup.
+func classifyPGRestoreCommitState(backupExists bool, currentBackupOID int64, targetExists bool, currentTargetOID int64, targetPreviouslyExisted bool, previousTargetOID int64, backupOriginalOID int64) string {
+	if !backupExists && targetExists && currentTargetOID == backupOriginalOID {
+		return "committed"
+	}
+	if backupExists && currentBackupOID == backupOriginalOID && targetExists == targetPreviouslyExisted {
+		if !targetExists || currentTargetOID == previousTargetOID {
+			return "not_committed"
+		}
+	}
+	return "indeterminate"
+}
+
 func (a *Base) DropBackup(ctx context.Context, backupName string) error {
 	schemaName, bareName := types.SplitQualified(backupName)
 	if _, _, err := parsePGBackupName(bareName); err != nil {
