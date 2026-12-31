@@ -1081,6 +1081,22 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 
 const redisWritePipelineBatchSize = 500
 
+func redisStoppedWriteError(err error, processed, total int) error {
+	if err == nil || processed <= 0 {
+		return err
+	}
+	var partial *types.PartialWriteError
+	if errors.As(err, &partial) {
+		return err
+	}
+	return &types.PartialWriteError{
+		CommittedRows:    int64(processed),
+		NotAttemptedRows: int64(total - processed),
+		TotalRows:        int64(total),
+		Err:              err,
+	}
+}
+
 func redisPipelinePartialWriteError(commands []redis.Cmder, commandRows []int, execErr error, processed, total int) *types.PartialWriteError {
 	committed := int64(0)
 	uncertain := int64(0)
@@ -1125,19 +1141,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 	commandRows := make([]int, 0, redisWritePipelineBatchSize)
 	processed := 0
 	defer func() {
-		if writeErr == nil || processed == 0 {
-			return
-		}
-		var partial *types.PartialWriteError
-		if errors.As(writeErr, &partial) {
-			return
-		}
-		writeErr = &types.PartialWriteError{
-			CommittedRows:    int64(processed),
-			NotAttemptedRows: int64(len(rows) - processed),
-			TotalRows:        int64(len(rows)),
-			Err:              writeErr,
-		}
+		writeErr = redisStoppedWriteError(writeErr, processed, len(rows))
 	}()
 
 	flush := func() error {
