@@ -7,6 +7,7 @@ package mssql
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -595,6 +596,23 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return fmt.Errorf("MSSQL: begin restore transaction failed: %w", err)
 	}
 	defer tx.Rollback()
+
+	// Serialize restores targeting the same table. The transaction-owned
+	// application lock is released automatically on commit or rollback.
+	var lockResult int
+	if err := tx.QueryRowContext(ctx, `DECLARE @result int;
+		EXEC @result = sys.sp_getapplock
+			@Resource = @p1,
+			@LockMode = 'Exclusive',
+			@LockOwner = 'Transaction',
+			@LockTimeout = 30000;
+		SELECT @result;`, mssqlRestoreLockResource(originalName)).Scan(&lockResult); err != nil {
+		return fmt.Errorf("MSSQL: acquire restore lock for %s failed: %w", originalName, err)
+	}
+	if lockResult < 0 {
+		return fmt.Errorf("MSSQL: acquire restore lock for %s was rejected (sp_getapplock result %d)", originalName, lockResult)
+	}
+
 	backupSchema = strings.TrimSpace(backupSchema)
 	var backupCount int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = COALESCE(NULLIF(@p1, ''), 'dbo') AND TABLE_NAME = @p2`, backupSchema, backupBare).Scan(&backupCount); err != nil {
@@ -1277,6 +1295,11 @@ func quoteIdentifiers(cols []string) string {
 // 且程序误报迁移完成。两个表达式排序语义一致后游标才能正确推进。
 // bracketQualified 生成 "[schema].[table]" 字符串字面量（供 DBCC 等字符串参数使用；
 // 未配置 Schema 时默认 dbo，与既往行为一致）
+func mssqlRestoreLockResource(target string) string {
+	sum := sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(target))))
+	return fmt.Sprintf("DBBridge:restore:%x", sum[:])
+}
+
 func sameMSSQLSchema(left, right string) bool {
 	left = strings.TrimSpace(left)
 	right = strings.TrimSpace(right)
