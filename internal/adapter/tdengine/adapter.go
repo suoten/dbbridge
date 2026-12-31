@@ -555,14 +555,14 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		// miss writes that arrive while the copy is running.
 		targetSchemaAfterSnapshot, schemaErr := a.GetTableSchema(ctx, originalName)
 		if schemaErr != nil {
-			return fmt.Errorf("TDengine: re-inspect target schema %q after rollback snapshot failed; target was not changed; snapshot retained: %w", originalName, rollbackName, schemaErr)
+			return fmt.Errorf("TDengine: re-inspect target schema %q after rollback snapshot failed; target was not changed; snapshot %q retained: %w", originalName, rollbackName, schemaErr)
 		}
 		if schemaErr := validateTDengineRestoreSchema(targetSchema, targetSchemaAfterSnapshot); schemaErr != nil {
 			return fmt.Errorf("%w; target %q was not changed; rollback snapshot retained in %q", schemaErr, originalName, rollbackName)
 		}
 		targetRowsAfterSnapshot, countErr := a.GetRowCount(ctx, originalName)
 		if countErr != nil {
-			return fmt.Errorf("TDengine: recount target %q after rollback snapshot failed; target was not changed; snapshot retained: %w", originalName, rollbackName, countErr)
+			return fmt.Errorf("TDengine: recount target %q after rollback snapshot failed; target was not changed; snapshot %q retained: %w", originalName, rollbackName, countErr)
 		}
 		if err := validateTDengineBackupCounts(targetRows, targetRowsAfterSnapshot, rollbackRows); err != nil {
 			return fmt.Errorf("%w; target %q was not changed; rollback snapshot retained in %q", err, originalName, rollbackName)
