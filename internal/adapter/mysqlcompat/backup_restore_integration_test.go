@@ -2,6 +2,7 @@ package mysqlcompat
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"fmt"
 	"net"
