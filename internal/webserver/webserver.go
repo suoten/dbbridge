@@ -706,6 +706,11 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	backups, err := s.backup.GetBackupTables(ctx, req.Config)
 	if err != nil {
+		var listWarning *types.BackupListWarning
+		if errors.As(err, &listWarning) {
+			writeJSON(w, http.StatusOK, map[string]any{"backups": backups, "warning": err.Error()})
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
