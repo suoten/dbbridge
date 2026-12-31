@@ -446,6 +446,22 @@ SELECT COUNT(*) FROM ALL_TABLES WHERE OWNER = NVL(:1, USER) AND TABLE_NAME = UPP
 	return count > 0, nil
 }
 
+// tableObjectID returns Oracle's stable object identity for a table. Unlike
+// name existence, this can prove that a backup table itself was renamed into
+// the target name after an ambiguous DDL response.
+func (a *Adapter) tableObjectID(ctx context.Context, tableName string) (int64, error) {
+	schemaName, table := types.SplitQualified(tableName)
+	var objectID int64
+	err := a.db.QueryRowContext(ctx, `
+SELECT OBJECT_ID FROM ALL_OBJECTS
+WHERE OWNER = NVL(:1, USER) AND OBJECT_NAME = UPPER(:2) AND OBJECT_TYPE = 'TABLE'
+`, schemaName, table).Scan(&objectID)
+	if err != nil {
+		return 0, fmt.Errorf("Oracle: inspect table object identity for %s failed: %w", tableName, err)
+	}
+	return objectID, nil
+}
+
 // BackupTable 将表重命名为备份表名（支持 "schema.table" 限定名）。
 // Oracle 的 RENAME 只能在当前 Schema 下操作，跨 Schema 统一用
 // ALTER TABLE ... RENAME TO（重命名后留在原 Schema），返回限定名
@@ -506,6 +522,14 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if err != nil {
 		return fmt.Errorf("Oracle: check restore target %s failed: %w", originalName, err)
 	}
+	targetExistedBefore := targetExists
+	// Capture the backup object's identity before any rename. If the target
+	// was originally absent, this is the only safe way to distinguish a
+	// committed backup promotion from an unrelated table created concurrently.
+	backupObjectID, err := a.tableObjectID(ctx, backupName)
+	if err != nil {
+		return err
+	}
 	if err := validateOracleRecoveryTableAvailable(rollbackExists, rollbackName, originalName); err != nil {
 		return err
 	}
@@ -556,7 +580,16 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 			)
 		}
 
-		switch classifyOraclePromotionOutcome(targetNow, backupNow, rollbackNow) {
+		var targetObjectID int64
+		if !targetExistedBefore && targetNow && !backupNow && !rollbackNow {
+			identityCtx, identityCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			targetObjectID, err = a.tableObjectID(identityCtx, originalName)
+			identityCancel()
+			if err != nil {
+				return fmt.Errorf("Oracle: backup promotion response was ambiguous and target identity could not be verified; retain target %s for manual inspection: %w", originalName, err)
+			}
+		}
+		switch classifyOraclePromotionOutcomeWithIdentity(targetNow, backupNow, rollbackNow, targetExistedBefore, targetObjectID, backupObjectID) {
 		case "promoted":
 			if rollbackNow {
 				return &types.RestoreCommittedError{Err: fmt.Errorf("Oracle: backup promotion appears committed despite the DDL response error; previous target remains at %s for inspection: %w", rollbackName, err)}
@@ -632,6 +665,21 @@ func classifyOraclePromotionOutcome(targetExists, backupExists, rollbackExists b
 	}
 	if !targetExists && backupExists && rollbackExists {
 		return "restore_previous"
+	}
+	return "unknown"
+}
+
+func classifyOraclePromotionOutcomeWithIdentity(targetExists, backupExists, rollbackExists, targetExistedBefore bool, targetObjectID, backupObjectID int64) string {
+	if outcome := classifyOraclePromotionOutcome(targetExists, backupExists, rollbackExists); outcome != "unknown" {
+		return outcome
+	}
+	// When no target existed before restore there is no rollback table to
+	// prove promotion. Oracle preserves OBJECT_ID across ALTER TABLE RENAME,
+	// so matching the pre-rename backup identity proves this exact object
+	// became the target without accepting an unrelated same-name table.
+	if !targetExistedBefore && targetExists && !backupExists && !rollbackExists &&
+		targetObjectID > 0 && targetObjectID == backupObjectID {
+		return "promoted"
 	}
 	return "unknown"
 }

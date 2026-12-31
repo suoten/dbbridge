@@ -308,3 +308,27 @@ func TestClassifyOraclePreserveOutcome(t *testing.T) {
 	}
 }
 
+
+
+func TestClassifyOraclePromotionOutcomeWithIdentity(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		target, backup, rollback, targetExistedBefore bool
+		targetObjectID, backupObjectID int64
+		want string
+	}{
+		{name: "originally absent target is confirmed by preserved backup identity", target: true, targetObjectID: 42, backupObjectID: 42, want: "promoted"},
+		{name: "unrelated target with different identity remains ambiguous", target: true, targetObjectID: 99, backupObjectID: 42, want: "unknown"},
+		{name: "missing identity remains ambiguous", target: true, backupObjectID: 42, want: "unknown"},
+		{name: "original target existed but rollback disappeared", target: true, targetExistedBefore: true, targetObjectID: 42, backupObjectID: 42, want: "unknown"},
+		{name: "backup still exists", target: true, backup: true, targetObjectID: 42, backupObjectID: 42, want: "unknown"},
+		{name: "existing-target promotion retains rollback evidence", target: true, rollback: true, targetExistedBefore: true, want: "promoted"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := classifyOraclePromotionOutcomeWithIdentity(tt.target, tt.backup, tt.rollback, tt.targetExistedBefore, tt.targetObjectID, tt.backupObjectID)
+			if got != tt.want {
+				t.Fatalf("classifyOraclePromotionOutcomeWithIdentity() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
