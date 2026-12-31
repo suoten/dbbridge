@@ -61,3 +61,16 @@ func TestRestoreAllTablesClassifiesInvalidAndDuplicateInputsWhenConnectFails(t *
 		t.Fatalf("adapter Close calls = %d, want exactly 1 after connection failure", got)
 	}
 }
+
+func TestRestoreAllTablesEmptyInputDoesNotCreateAdapter(t *testing.T) {
+	result := NewBackupService().RestoreAllTables(
+		context.Background(),
+		types.ConnectionConfig{Type: "unsupported-empty-batch-test"},
+		nil,
+	)
+	if result.SuccessCount != 0 || result.FailedCount != 0 || result.CancelledCount != 0 ||
+		len(result.RestoredItems) != 0 || len(result.FailedItems) != 0 ||
+		len(result.CancelledItems) != 0 || len(result.Warnings) != 0 {
+		t.Fatalf("empty batch should be a no-op, got %+v", result)
+	}
+}
