@@ -25,9 +25,13 @@ func TestEmbeddedPGBackupRestoreAtomic(t *testing.T) {
 	_ = os.RemoveAll(runtimePath)
 
 	ep := embeddedpostgres.NewDatabase(embeddedpostgres.DefaultConfig().
-		// Pin PostgreSQL 17: the upstream v1.34.0 default (18.3.0) is
-		// currently missing from the binary catalog used by CI.
-		Version(embeddedpostgres.V17).
+		// Pin the current PostgreSQL 17 binary distribution explicitly.
+		// embedded-postgres v1.34.0's V17 constant points to 17.5.0, which
+		// is no longer reliably served by the default repo1 Maven endpoint.
+		// 17.12.0 is published in Maven Central and keeps this E2E test on
+		// the maintained PostgreSQL 17 minor release line.
+		Version(embeddedpostgres.PostgresVersion("17.12.0")).
+		BinaryRepositoryURL("https://repo.maven.apache.org/maven2").
 		Username("postgres").
 		Password("pgpass").
 		Database("dbbridge_restore").
