@@ -507,6 +507,7 @@ func tableExistsOnConn(ctx context.Context, conn *sql.Conn, tableName string) (b
 	}
 	return count > 0, nil
 }
+
 // DropBackup 删除备份表
 func (a *Base) DropBackup(ctx context.Context, backupName string) error {
 	_, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", qualifyTable(backupName)))
