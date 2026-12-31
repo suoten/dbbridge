@@ -228,10 +228,14 @@ rollback_install() {
       echo -e "${RED}[ROLLBACK] systemd daemon-reload 失败。 ${NC}" >&2
       rollback_failed=true
     fi
-    if [ "$OLD_SERVICE_ENABLED" = true ]; then
-      systemctl enable dbbridge || rollback_failed=true
-    else
-      systemctl disable dbbridge || rollback_failed=true
+    if [ "$HAD_OLD_UNIT" = true ]; then
+      if [ "$OLD_SERVICE_ENABLED" = true ]; then
+        systemctl enable dbbridge || rollback_failed=true
+        systemctl is-enabled --quiet dbbridge || rollback_failed=true
+      else
+        systemctl disable dbbridge || rollback_failed=true
+        if systemctl is-enabled --quiet dbbridge; then rollback_failed=true; fi
+      fi
     fi
     if [ "$OLD_SERVICE_ACTIVE" = true ]; then
       systemctl restart dbbridge || rollback_failed=true
