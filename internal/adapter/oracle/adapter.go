@@ -501,12 +501,8 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if err != nil {
 		return fmt.Errorf("Oracle: check restore target %s failed: %w", originalName, err)
 	}
-	if rollbackExists {
-		// The deterministic recovery name may belong to an earlier interrupted
-		// restore. Never treat it as disposable: even when the live target is
-		// absent, promoting this backup and dropping rollbackName could destroy
-		// the only surviving copy of the previous target.
-		return fmt.Errorf("Oracle: recovery table %s already exists; refusing to reuse or delete it during restore of %s; inspect the recovery table before retrying", rollbackName, originalName)
+	if err := validateOracleRecoveryTableAvailable(rollbackExists, rollbackName, originalName); err != nil {
+		return err
 	}
 
 	if targetExists {
@@ -540,6 +536,17 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		}
 	}
 	return nil
+}
+
+func validateOracleRecoveryTableAvailable(exists bool, rollbackName, originalName string) error {
+	if !exists {
+		return nil
+	}
+	// The deterministic recovery name may belong to an earlier interrupted
+	// restore. Never treat it as disposable: even when the live target is
+	// absent, promoting this backup and dropping rollbackName could destroy
+	// the only surviving copy of the previous target.
+	return fmt.Errorf("Oracle: recovery table %s already exists; refusing to reuse or delete it during restore of %s; inspect the recovery table before retrying", rollbackName, originalName)
 }
 
 func oracleRollbackTableName(originalName string) string {
