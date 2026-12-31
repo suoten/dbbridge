@@ -582,10 +582,34 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 
 	if rollbackExists {
 		if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s PURGE", qualifyTable(rollbackName))); err != nil {
-			return &types.RestoreCommittedError{Err: fmt.Errorf("Oracle: restore succeeded, but previous target cleanup failed; previous target remains at %s: %w", rollbackName, err)}
+			// DROP may have committed even if the response was lost. Verify the
+			// recovery table with an independent context before describing its
+			// state; never retry the destructive DDL blindly.
+			inspectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			rollbackNow, inspectErr := a.TableExists(inspectCtx, rollbackName)
+			cancel()
+			if inspectErr != nil {
+				return &types.RestoreCommittedError{Err: errors.Join(
+					fmt.Errorf("Oracle: restore succeeded, but previous-target cleanup returned an ambiguous error: %w", err),
+					fmt.Errorf("Oracle: inspect recovery table %s after cleanup failed: %w; target %s is restored", rollbackName, inspectErr, originalName),
+				)}
+			}
+			switch classifyOracleCleanupOutcome(rollbackNow) {
+			case "remains":
+				return &types.RestoreCommittedError{Err: fmt.Errorf("Oracle: restore succeeded, but previous target remains at %s because cleanup failed: %w", rollbackName, err)}
+			case "removed":
+				return &types.RestoreCommittedError{Err: fmt.Errorf("Oracle: restore succeeded and recovery table %s is absent; cleanup returned an ambiguous response: %w", rollbackName, err)}
+			}
 		}
 	}
 	return nil
+}
+
+func classifyOracleCleanupOutcome(rollbackExists bool) string {
+	if rollbackExists {
+		return "remains"
+	}
+	return "removed"
 }
 
 func classifyOraclePreserveOutcome(targetExists, rollbackExists bool) string {
