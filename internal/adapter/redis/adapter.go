@@ -1081,6 +1081,42 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 
 const redisWritePipelineBatchSize = 500
 
+func redisPipelinePartialWriteError(commands []redis.Cmder, commandRows []int, execErr error, processed, total int) *types.PartialWriteError {
+	committed := int64(0)
+	uncertain := int64(0)
+	var commandErrors []error
+	for i, command := range commands {
+		if command.Err() == nil {
+			committed++
+			continue
+		}
+		// A pipeline transport/EXEC error does not prove whether an individual
+		// command reached Redis. Treat errored commands conservatively as uncertain.
+		uncertain++
+		rowNumber := i + 1
+		if i < len(commandRows) {
+			rowNumber = commandRows[i]
+		}
+		commandErrors = append(commandErrors, fmt.Errorf("输入第 %d 行: %w", rowNumber, command.Err()))
+	}
+	if execErr == nil && uncertain == 0 {
+		return nil
+	}
+	cause := errors.Join(append([]error{execErr}, commandErrors...)...)
+	firstRow, lastRow := 0, 0
+	if len(commandRows) > 0 {
+		firstRow, lastRow = commandRows[0], commandRows[len(commandRows)-1]
+	}
+	return &types.PartialWriteError{
+		CommittedRows:    int64(processed) + committed,
+		UncertainRows:    uncertain,
+		NotAttemptedRows: int64(total) - int64(processed) - int64(len(commands)),
+		TotalRows:        int64(total),
+		Err:              fmt.Errorf("Redis: pipeline 批次输入行范围 %d-%d 执行失败: %w", firstRow, lastRow, cause),
+	}
+}
+
+
 func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []string, rows []types.Row) error {
 	if len(rows) == 0 {
 		return nil
@@ -1095,29 +1131,8 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 			return nil
 		}
 		_, execErr := pipe.Exec(ctx)
-		committedInBatch := int64(0)
-		uncertainInBatch := int64(0)
-		var commandErrors []error
-		for i, command := range commands {
-			if command.Err() == nil {
-				committedInBatch++
-				continue
-			}
-			// A pipeline transport/EXEC error does not prove whether an individual
-			// command reached Redis. Treat errored commands conservatively as uncertain.
-			uncertainInBatch++
-			commandErrors = append(commandErrors, fmt.Errorf("输入第 %d 行: %w", commandRows[i], command.Err()))
-		}
-		if execErr != nil || uncertainInBatch > 0 {
-			cause := errors.Join(append([]error{execErr}, commandErrors...)...)
-			return &types.PartialWriteError{
-				CommittedRows:    int64(processed) + committedInBatch,
-				UncertainRows:    uncertainInBatch,
-				NotAttemptedRows: int64(len(rows)) - int64(processed) - int64(len(commands)),
-				TotalRows:        int64(len(rows)),
-				Err:              fmt.Errorf("Redis: pipeline 批次输入行范围 %d-%d 执行失败: %w",
-					commandRows[0], commandRows[len(commandRows)-1], cause),
-			}
+		if partialErr := redisPipelinePartialWriteError(commands, commandRows, execErr, processed, len(rows)); partialErr != nil {
+			return partialErr
 		}
 		processed += len(commands)
 		commands = commands[:0]
