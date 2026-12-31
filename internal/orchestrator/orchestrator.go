@@ -1289,7 +1289,11 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 					return
 				}
 				if len(rows) == 0 {
-					return // keyset/physRowID 模式靠空批结束
+					return // keyset/physRowID/offset 模式均靠空批结束
+				}
+				if !useKeyset && !useCompositeKeyset && !usePhysRowID {
+					// OFFSET 游标必须在 producer 中推进；否则每次都会重复读取第一页。
+					offset += len(rows)
 				}
 
 				// 规范化时间值：SQLite 等库可能把 time.Time 以 Go 字符串形式存入 TEXT 列，
