@@ -1153,7 +1153,6 @@ func (a *Base) ReadDataByPhysicalRowID(ctx context.Context, tableName string, la
 			strings.Contains(typeStr, "VARBINARY")
 	}
 
-	var result []types.Row
 	for rows.Next() {
 		values := make([]any, len(colNames))
 		ptrs := make([]any, len(colNames))
