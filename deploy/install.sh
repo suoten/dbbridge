@@ -41,6 +41,21 @@ fi
 LOG_DIR="/var/log/dbbridge"
 DATA_DIR="/var/lib/dbbridge"
 
+# Refuse symlinked managed paths before mkdir, chown, cp, or rm can follow them.
+# These locations contain executable code, persistent data, logs, and the
+# systemd unit; silently following a pre-existing link could modify unrelated
+# files outside DBBridge's installation boundaries.
+for managed_path in "$INSTALL_DIR" "$DATA_DIR" "$LOG_DIR" "/etc/systemd/system/dbbridge.service"; do
+  if [ -L "$managed_path" ]; then
+    echo -e "${RED}拒绝安装：受管理路径是符号链接: $managed_path${NC}" >&2
+    exit 1
+  fi
+done
+if [ -e "${INSTALL_DIR}/dbbridge" ] && [ ! -f "${INSTALL_DIR}/dbbridge" ]; then
+  echo -e "${RED}拒绝安装：现有程序路径不是普通文件: ${INSTALL_DIR}/dbbridge${NC}" >&2
+  exit 1
+fi
+
 # 检查 root 权限
 if [ "$EUID" -ne 0 ]; then
   echo -e "${RED}请使用 root 用户运行此脚本${NC}"
