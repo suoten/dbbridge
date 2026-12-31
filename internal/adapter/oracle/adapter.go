@@ -512,9 +512,32 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 
 	if targetExists {
 		if _, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(originalName), oraIdent(rollbackBare))); err != nil {
-			return fmt.Errorf("Oracle: preserve existing target %s before restore failed: %w", originalName, err)
+			// As with promotion, an Oracle DDL error does not prove that the
+			// rename was rolled back. Verify both names before deciding whether
+			// the target is still in place or has moved to the recovery name.
+			inspectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			targetNow, targetErr := a.TableExists(inspectCtx, originalName)
+			rollbackNow, rollbackErr := a.TableExists(inspectCtx, rollbackName)
+			cancel()
+			if inspectErr := errors.Join(targetErr, rollbackErr); inspectErr != nil {
+				return errors.Join(
+					fmt.Errorf("Oracle: preserve existing target %s returned an ambiguous error: %w", originalName, err),
+					fmt.Errorf("Oracle: inspect target and recovery table failed: %w; retain both names for manual inspection", inspectErr),
+				)
+			}
+			switch classifyOraclePreserveOutcome(targetNow, rollbackNow) {
+			case "preserved":
+				return fmt.Errorf("Oracle: preserve existing target %s failed; original target remains unchanged: %w", originalName, err)
+			case "moved":
+				rollbackExists = true
+				targetExists = false
+			default:
+				return fmt.Errorf("Oracle: preserve existing target %s returned an ambiguous error (target=%t recovery=%t); retain both names for manual inspection: %w", originalName, targetNow, rollbackNow, err)
+			}
+		} else {
+			rollbackExists = true
+			targetExists = false
 		}
-		rollbackExists = true
 	}
 
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(backupName), oraIdent(qualifyBare(originalName)))); err != nil {
@@ -563,6 +586,16 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		}
 	}
 	return nil
+}
+
+func classifyOraclePreserveOutcome(targetExists, rollbackExists bool) string {
+	if targetExists && !rollbackExists {
+		return "preserved"
+	}
+	if !targetExists && rollbackExists {
+		return "moved"
+	}
+	return "unknown"
 }
 
 func classifyOraclePromotionOutcome(targetExists, backupExists, rollbackExists bool) string {
