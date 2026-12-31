@@ -305,3 +305,30 @@ func TestPostProcessingReportsAllObjectsSkippedAfterCancellation(t *testing.T) {
 		}
 	}
 }
+
+
+func TestPostProcessingErrorReportsPartialMigrationFailures(t *testing.T) {
+	report := &types.MigrationReport{
+		FKErrors:     []string{"orders.orders_customer_fk: 因迁移取消未执行"},
+		TriggerErrors: []string{"orders_audit: 执行失败"},
+		RoutineErrors: []string{"refresh_orders: 转换失败"},
+	}
+	err := postProcessingError(report)
+	if err == nil {
+		t.Fatal("postProcessingError() = nil, want partial migration error")
+	}
+	for _, want := range []string{"外键约束失败 1 项", "触发器失败 1 项", "存储过程/函数失败 1 项"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+}
+
+func TestPostProcessingErrorReturnsNilWhenAllObjectsSucceeded(t *testing.T) {
+	if err := postProcessingError(&types.MigrationReport{}); err != nil {
+		t.Fatalf("postProcessingError() = %v, want nil", err)
+	}
+	if err := postProcessingError(nil); err != nil {
+		t.Fatalf("postProcessingError(nil) = %v, want nil", err)
+	}
+}

@@ -60,6 +60,8 @@ interface MigrationReport {
   pluginErrors?: string[]
   logFile?: string
   cleanupWarnings?: string[]
+  fkErrors?: string[]
+  error?: string
 }
 
 defineProps<{
@@ -110,6 +112,18 @@ function getStatus(s: string) {
 
 <template>
   <div v-if="report" class="report-panel">
+    <div class="details-section" v-if="report.error">
+      <div class="details-header">
+        <AlertCircle :size="16" />
+        <span>迁移未完全完成</span>
+      </div>
+      <div class="error-list">
+        <div class="error-item">
+          <AlertCircle :size="12" />
+          <span>{{ report.error }}</span>
+        </div>
+      </div>
+    </div>
     <!-- ====== Summary Cards ====== -->
     <div class="summary-grid">
       <div class="summary-card success-card">
@@ -282,6 +296,20 @@ function getStatus(s: string) {
       </div>
       <div class="error-list" v-if="report.routineErrors && report.routineErrors.length > 0">
         <div class="error-item" v-for="(err, i) in report.routineErrors" :key="'rout-' + i">
+          <AlertCircle :size="12" />
+          <span>{{ err }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- ====== Foreign Key Migration Results ====== -->
+    <div class="details-section" v-if="report.fkErrors && report.fkErrors.length > 0">
+      <div class="details-header">
+        <ShieldCheck :size="16" />
+        <span>外键约束补建结果</span>
+      </div>
+      <div class="error-list">
+        <div class="error-item" v-for="(err, i) in report.fkErrors" :key="'fk-' + i">
           <AlertCircle :size="12" />
           <span>{{ err }}</span>
         </div>

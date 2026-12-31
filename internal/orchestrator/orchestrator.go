@@ -881,6 +881,14 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		return report, fmt.Errorf("迁移已取消: %w", err)
 	}
 
+	// 表数据迁移成功不代表完整迁移成功：后处理对象失败必须进入最终错误，
+	// 让桌面端、历史记录和调用方都能识别“部分成功”，而不是误报完全成功。
+	if postErr := postProcessingError(report); postErr != nil {
+		report.Error = postErr.Error()
+		o.log("ERROR", "", "迁移后处理存在未完成项目: "+postErr.Error())
+		return report, postErr
+	}
+
 	// done 事件必须携带真实累计行数（report.TotalRows 已在上方汇总），否则前端进度条归零
 	o.reportProgress(ctx, "done", "", report.TotalRows, report.TotalRows)
 	o.log("INFO", "", fmt.Sprintf("迁移完成！成功: %d, 失败: %d, 耗时: %s",
@@ -891,6 +899,24 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	}
 
 	return report, nil
+}
+
+
+func postProcessingError(report *types.MigrationReport) error {
+	if report == nil {
+		return nil
+	}
+	var failures []error
+	appendFailures := func(label string, items []string) {
+		if len(items) > 0 {
+			failures = append(failures, fmt.Errorf("%s失败 %d 项: %s", label, len(items), strings.Join(items, "；")))
+		}
+	}
+	appendFailures("外键约束", report.FKErrors)
+	appendFailures("触发器", report.TriggerErrors)
+	appendFailures("存储过程/函数", report.RoutineErrors)
+	appendFailures("插件/扩展", report.PluginErrors)
+	return errors.Join(failures...)
 }
 
 // indexedTable 带原始序号的表任务（保证报告顺序稳定）
