@@ -151,6 +151,9 @@ type RestoreResult struct {
 
 // RestoreAllTables 批量从备份恢复多张表
 func (s *BackupService) RestoreAllTables(ctx context.Context, config types.ConnectionConfig, backupNames []string) (result RestoreResult) {
+	if len(backupNames) == 0 {
+		return result
+	}
 
 	// Classify malformed and duplicate input before considering cancellation,
 	// so invalid requests are never reported as work that was merely skipped.
