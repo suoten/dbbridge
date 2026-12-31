@@ -393,7 +393,13 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	// 创建失败仅告警降级，不阻塞迁移。
 	logWriter, logErr := migrationlog.NewWriter()
 	if logErr == nil {
-		defer logWriter.Close()
+		defer func() {
+			if err := logWriter.Close(); err != nil {
+				warning := "关闭迁移日志文件失败或存在日志写入错误: " + err.Error()
+				report.CleanupWarnings = append(report.CleanupWarnings, warning)
+				o.log("WARN", "", warning)
+			}
+		}()
 		o.logFile = logWriter
 		report.LogFile = logWriter.Path()
 	} else {
