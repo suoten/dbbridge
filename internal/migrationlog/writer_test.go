@@ -1,6 +1,7 @@
 package migrationlog
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -113,5 +114,24 @@ func TestWriterConcurrentWriteAndClose(t *testing.T) {
 	wg.Wait()
 	if err := w.Close(); err != nil {
 		t.Fatalf("重复 Close 失败: %v", err)
+	}
+}
+
+
+func TestWriterCloseReturnsPreviouslyObservedWriteFailure(t *testing.T) {
+	w, err := NewWriter()
+	if err != nil {
+		t.Fatalf("NewWriter 失败: %v", err)
+	}
+	writeErr := errors.New("simulated disk write failure")
+	w.mu.Lock()
+	w.writeErr = fmt.Errorf("写入迁移日志失败: %w", writeErr)
+	w.mu.Unlock()
+
+	if err := w.Close(); !errors.Is(err, writeErr) {
+		t.Fatalf("Close() error = %v, want wrapped write failure", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("重复 Close() 应幂等，got %v", err)
 	}
 }
