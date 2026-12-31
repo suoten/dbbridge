@@ -9,6 +9,26 @@ import (
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
+func TestClassifyMongoRenameOutcome(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		sourceExists bool
+		backupExists bool
+		want string
+	}{
+		{name: "rename committed", sourceExists: false, backupExists: true, want: "renamed"},
+		{name: "source unchanged", sourceExists: true, backupExists: false, want: "unchanged"},
+		{name: "both namespaces exist", sourceExists: true, backupExists: true, want: "unknown"},
+		{name: "both namespaces missing", sourceExists: false, backupExists: false, want: "unknown"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classifyMongoRenameOutcome(tt.sourceExists, tt.backupExists); got != tt.want {
+				t.Fatalf("classifyMongoRenameOutcome(%t, %t) = %q, want %q", tt.sourceExists, tt.backupExists, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestMongoIndexDocumentValuePreservesCompoundKeyOrder(t *testing.T) {
 	wantKeys := bson.D{
 		{Key: "tenant_id", Value: int32(1)},
