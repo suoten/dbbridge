@@ -197,17 +197,8 @@ func (o *Orchestrator) dependencyLayers(ctx context.Context, tables []string) ([
 			}
 		}
 		if len(cur) == 0 {
-			// 理论上外键图无环（自引用已忽略）；防御性兜底：剩余表一次性并行
-			o.log("WARN", "", "表间依赖存在环，剩余表按并行处理")
-			for i := 0; i < n; i++ {
-				if !done[i] {
-					cur = append(cur, indexedTable{index: i, name: tables[i], target: o.resolveTargetName(tables[i])})
-					done[i] = true
-					placed++
-				}
-			}
-			layers = append(layers, cur)
-			break
+			// 存在循环外键时无法构造安全的父先子后顺序；不能退化为并行写入。
+			return nil, fmt.Errorf("表间存在循环外键依赖，无法安全分层迁移")
 		}
 		layers = append(layers, cur)
 		for _, t := range cur {

@@ -41,7 +41,10 @@ func TestDependencyLayers(t *testing.T) {
 	o.sourceAdapter = src
 
 	tables := []string{"orders", "roles", "users"}
-	layers := o.dependencyLayers(ctx, tables)
+	layers, err := o.dependencyLayers(ctx, tables)
+	if err != nil {
+		t.Fatalf("dependencyLayers() error: %v", err)
+	}
 	if len(layers) == 0 {
 		t.Fatal("存在外键依赖，必须返回分层结果")
 	}
@@ -63,16 +66,15 @@ func TestDependencyLayers(t *testing.T) {
 	}
 
 	// 无依赖表集：返回 nil（单层全并行，行为与旧版一致）
-	if got := o.dependencyLayers(ctx, []string{"users", "roles"}); got != nil {
-		t.Errorf("无依赖表集应返回 nil，实际 %+v", got)
+	if got, err := o.dependencyLayers(ctx, []string{"users", "roles"}); err != nil || got != nil {
+		t.Errorf("无依赖表集应返回 nil, nil，实际 %+v, %v", got, err)
 	}
 
 	// 单表：无需分层
-	if got := o.dependencyLayers(ctx, []string{"orders"}); got != nil {
-		t.Errorf("单表应返回 nil，实际 %+v", got)
+	if got, err := o.dependencyLayers(ctx, []string{"orders"}); err != nil || got != nil {
+		t.Errorf("单表应返回 nil, nil，实际 %+v, %v", got, err)
 	}
 }
-
 
 type dependencyLookupErrorAdapter struct {
 	types.DatabaseAdapter
@@ -94,5 +96,29 @@ func TestDependencyLayersReturnsMetadataErrorInsteadOfAssumingNoDependencies(t *
 	}
 	if layers != nil {
 		t.Fatalf("dependencyLayers() returned layers on metadata error: %+v", layers)
+	}
+}
+
+
+func TestDependencyLayersRejectsCircularForeignKeyGraph(t *testing.T) {
+	dir := t.TempDir()
+	src := types.NewAdapter(types.SQLite)
+	ctx := context.Background()
+	if err := src.Connect(ctx, types.ConnectionConfig{Type: types.SQLite, Database: filepath.Join(dir, "cycle.db")}); err != nil {
+		t.Fatalf("连接 SQLite 失败: %v", err)
+	}
+	defer src.Close()
+	for _, ddl := range []string{
+		`CREATE TABLE alpha (id INTEGER PRIMARY KEY, beta_id INTEGER REFERENCES beta(id))`,
+		`CREATE TABLE beta (id INTEGER PRIMARY KEY, alpha_id INTEGER REFERENCES alpha(id))`,
+	} {
+		if err := src.ExecContext(ctx, ddl); err != nil {
+			t.Fatalf("建表失败: %v", err)
+		}
+	}
+	o := NewOrchestrator(types.MigrationConfig{}, nil, nil)
+	o.sourceAdapter = src
+	if layers, err := o.dependencyLayers(ctx, []string{"alpha", "beta"}); err == nil || layers != nil {
+		t.Fatalf("dependencyLayers() = (%+v, %v), want cycle error and nil layers", layers, err)
 	}
 }
