@@ -60,3 +60,57 @@ func TestSourceRowCountDoesNotReportCancellationAsStatisticsWarning(t *testing.T
 		t.Fatalf("Warnings = %#v, want none for cancellation", report.Warnings)
 	}
 }
+
+
+type databaseVersionWarningAdapter struct {
+	types.DatabaseAdapter
+	version string
+	err     error
+}
+
+func (a *databaseVersionWarningAdapter) GetVersion(context.Context) (string, error) {
+	return a.version, a.err
+}
+
+func TestDatabaseVersionReportsNonFatalFailure(t *testing.T) {
+	wantErr := errors.New("version query permission denied")
+	adapter := &databaseVersionWarningAdapter{err: wantErr}
+	report := &types.MigrationReport{}
+	o := &Orchestrator{activeReport: report}
+
+	got := o.databaseVersion(context.Background(), adapter, "源数据库")
+	if got != "未知（获取失败）" {
+		t.Fatalf("databaseVersion() = %q, want unknown marker", got)
+	}
+	if len(report.Warnings) != 1 || !strings.Contains(report.Warnings[0], wantErr.Error()) {
+		t.Fatalf("Warnings = %#v, want version error", report.Warnings)
+	}
+}
+
+func TestDatabaseVersionReturnsVersionWithoutWarning(t *testing.T) {
+	adapter := &databaseVersionWarningAdapter{version: "PostgreSQL 17.2"}
+	report := &types.MigrationReport{}
+	o := &Orchestrator{activeReport: report}
+
+	if got := o.databaseVersion(context.Background(), adapter, "目标数据库"); got != adapter.version {
+		t.Fatalf("databaseVersion() = %q, want %q", got, adapter.version)
+	}
+	if len(report.Warnings) != 0 {
+		t.Fatalf("Warnings = %#v, want none", report.Warnings)
+	}
+}
+
+func TestDatabaseVersionDoesNotReportCancellationAsWarning(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	adapter := &databaseVersionWarningAdapter{err: context.Canceled}
+	report := &types.MigrationReport{}
+	o := &Orchestrator{activeReport: report}
+
+	if got := o.databaseVersion(ctx, adapter, "源数据库"); got != "未知（迁移已取消）" {
+		t.Fatalf("databaseVersion() = %q, want cancellation marker", got)
+	}
+	if len(report.Warnings) != 0 {
+		t.Fatalf("Warnings = %#v, want none for cancellation", report.Warnings)
+	}
+}

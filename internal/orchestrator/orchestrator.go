@@ -471,7 +471,7 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 			}
 		}
 
-		version, _ := o.sourceAdapter.GetVersion(runCtx)
+		version := o.databaseVersion(runCtx, o.sourceAdapter, "源数据库")
 		o.log("INFO", "", fmt.Sprintf("源数据库: %s", version))
 	}
 
@@ -498,7 +498,7 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		return report, fmt.Errorf("连接目标数据库失败: %w", err)
 	}
 
-	version, _ := o.targetAdapter.GetVersion(runCtx)
+	version := o.databaseVersion(runCtx, o.targetAdapter, "目标数据库")
 	o.log("INFO", "", fmt.Sprintf("目标数据库: %s", version))
 
 	// 取消兜底：ctx 取消后流水线靠批间检查退出，若卡在不可中断的长查询/
@@ -932,6 +932,22 @@ type indexedTable struct {
 	index  int
 	name   string // 源表名
 	target string // 目标限定表名（未配置映射时与源表名相同）
+}
+
+// databaseVersion 读取数据库版本用于迁移日志。版本信息不影响迁移执行，
+// 但读取失败必须进入报告，避免日志中的空版本被误认为已成功识别。
+func (o *Orchestrator) databaseVersion(ctx context.Context, adapter types.DatabaseAdapter, label string) string {
+	version, err := adapter.GetVersion(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "未知（迁移已取消）"
+		}
+		message := fmt.Sprintf("获取%s版本失败，迁移仍将继续: %v", label, err)
+		o.recordMigrationWarning("", message)
+		o.log("WARN", "", message)
+		return "未知（获取失败）"
+	}
+	return version
 }
 
 // sourceRowCount 获取源表行数用于进度估算。统计失败不阻断数据迁移，
