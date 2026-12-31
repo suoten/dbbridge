@@ -140,6 +140,7 @@ func TestRestoreAllTablesClassifiesCancelledAndInvalidItems(t *testing.T) {
 		"_bak_users_20261229_101112",
 		"not_a_backup",
 		"_bak_orders_20261229_101113_123456789",
+		"_bak_orders_20261229_101113_123456789",
 	}
 	result := NewBackupService().RestoreAllTables(ctx, types.ConnectionConfig{Type: types.SQLite, Database: ":memory:"}, names)
 
@@ -149,8 +150,10 @@ func TestRestoreAllTablesClassifiesCancelledAndInvalidItems(t *testing.T) {
 	if result.CancelledCount != 2 || len(result.CancelledItems) != 2 {
 		t.Fatalf("cancelled items = %d (%v), want 2", result.CancelledCount, result.CancelledItems)
 	}
-	if result.FailedCount != 1 || len(result.FailedItems) != 1 || !strings.Contains(result.FailedItems[0], "非法的备份表名") {
-		t.Fatalf("invalid item should remain a failure, got count=%d items=%v", result.FailedCount, result.FailedItems)
+	if result.FailedCount != 2 || len(result.FailedItems) != 2 ||
+		!strings.Contains(result.FailedItems[0], "非法的备份表名") ||
+		!strings.Contains(result.FailedItems[1], "重复的备份表名") {
+		t.Fatalf("invalid and duplicate items should remain failures, got count=%d items=%v", result.FailedCount, result.FailedItems)
 	}
 	if result.RestoredItems != nil {
 		t.Fatalf("RestoredItems = %v, want nil", result.RestoredItems)
@@ -300,6 +303,35 @@ func (a *committedCleanupRestoreAdapter) RestoreFromBackup(context.Context, stri
 		return nil
 	}
 	return &types.RestoreCommittedError{Err: errors.New("foreign key pragma cleanup failed")}
+}
+
+
+func TestRestoreAllTablesRejectsDuplicateBackupNames(t *testing.T) {
+	const testType types.DatabaseType = "backup-duplicate-name-test"
+	adapter := &committedCleanupRestoreAdapter{restoreOK: true}
+	types.RegisterAdapter(testType, func() types.DatabaseAdapter { return adapter })
+
+	result := NewBackupService().RestoreAllTables(
+		context.Background(),
+		types.ConnectionConfig{Type: testType},
+		[]string{
+			"_bak_users_20261229_101112",
+			"_bak_users_20261229_101112",
+			"_bak_orders_20261229_101113",
+		},
+	)
+	if result.SuccessCount != 2 || result.FailedCount != 1 {
+		t.Fatalf("result counts = success %d, failed %d; want success 2, failed 1", result.SuccessCount, result.FailedCount)
+	}
+	if len(result.RestoredItems) != 2 || result.RestoredItems[0] != "users" || result.RestoredItems[1] != "orders" {
+		t.Fatalf("restored items = %v, want [users orders]", result.RestoredItems)
+	}
+	if len(result.FailedItems) != 1 || !strings.Contains(result.FailedItems[0], "重复的备份表名") {
+		t.Fatalf("duplicate input should be reported explicitly, got %v", result.FailedItems)
+	}
+	if got := adapter.calls.Load(); got != 2 {
+		t.Fatalf("RestoreFromBackup calls = %d, want 2 (one per unique backup)", got)
+	}
 }
 
 func TestRestoreAllTablesReportsCommittedCleanupAsSuccessWithWarning(t *testing.T) {
