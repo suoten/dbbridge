@@ -140,12 +140,12 @@ func (o *Orchestrator) resolveTargetName(sourceTable string) string {
 // 背景：目标表已存在且携带外键时（DataOnly 语义），并行写数据没有表间
 // 顺序保证，子表数据先于父表落库会触发目标库外键违反。按源表外键依赖
 // 分层：同层并行、层间串行（父层全部写完才派发子层）。
-// 仅统计引用目标在本次迁移集内的依赖；自引用忽略；FK 查询失败或无依赖
-// 时返回 nil（退化为单层全并行，行为与旧版一致）。
-func (o *Orchestrator) dependencyLayers(ctx context.Context, tables []string) [][]indexedTable {
+// 仅统计引用目标在本次迁移集内的依赖；自引用忽略。无依赖时返回 nil；
+// 元数据读取失败必须返回错误，不能把未知依赖误判为无依赖并退化为全并行。
+func (o *Orchestrator) dependencyLayers(ctx context.Context, tables []string) ([][]indexedTable, error) {
 	n := len(tables)
 	if n == 0 {
-		return nil
+		return nil, nil
 	}
 	index := make(map[string]int, n)
 	for i, name := range tables {
@@ -161,8 +161,7 @@ func (o *Orchestrator) dependencyLayers(ctx context.Context, tables []string) []
 	for i, name := range tables {
 		schema, err := o.sourceAdapter.GetTableSchema(ctx, name)
 		if err != nil {
-			o.log("WARN", name, fmt.Sprintf("DataOnly 依赖分层读取外键失败，该表按无依赖并行: %v", err))
-			return nil
+			return nil, fmt.Errorf("读取表 %s 的外键依赖失败: %w", name, err)
 		}
 		for _, fk := range schema.ForeignKeys {
 			parentTarget := o.resolveTargetName(fk.RefTable)
@@ -174,7 +173,7 @@ func (o *Orchestrator) dependencyLayers(ctx context.Context, tables []string) []
 		}
 	}
 	if edges == 0 {
-		return nil
+		return nil, nil
 	}
 
 	done := make([]bool, n)
@@ -216,7 +215,7 @@ func (o *Orchestrator) dependencyLayers(ctx context.Context, tables []string) []
 			placed++
 		}
 	}
-	return layers
+	return layers, nil
 }
 
 // pendingFK 待补建的外键
@@ -611,6 +610,20 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	o.mu.Unlock()
 	o.log("INFO", "", fmt.Sprintf("待迁移表数: %d, 并发数: %d", len(tables), o.workerCount()))
 
+	// 依赖元数据必须在任何目标表预删除/数据写入前完整读取。
+	// 读取失败时中止本次迁移，避免把未知外键关系误当作无依赖而并行执行。
+	var tableLayers [][]indexedTable
+	needDependencyLayers := len(tables) > 1 && (o.config.DataOnly ||
+		(o.config.DropIfExists && !o.config.BackupBefore && !o.config.DataOnly) ||
+		(!o.config.DataOnly && o.config.Target.Type == types.SQLite))
+	if needDependencyLayers {
+		var err error
+		tableLayers, err = o.dependencyLayers(runCtx, tables)
+		if err != nil {
+			return report, fmt.Errorf("迁移前依赖检查失败，未开始目标表删除或数据写入: %w", err)
+		}
+	}
+
 	// 1.6 迁移枚举类型：表列引用的枚举必须先于建表存在（PG 系）。
 	// 仅迁数据模式不建表，无需处理。
 	if !o.config.DataOnly {
@@ -626,10 +639,10 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	// 使备份选项静默失效。仅纯先删后建模式预删。
 	if o.config.DropIfExists && !o.config.BackupBefore && !o.config.DataOnly && len(tables) > 1 {
 		order := tables
-		if layers := o.dependencyLayers(runCtx, tables); len(layers) > 0 {
+		if len(tableLayers) > 0 {
 			order = nil
-			for i := len(layers) - 1; i >= 0; i-- {
-				for _, t := range layers[i] {
+			for i := len(tableLayers) - 1; i >= 0; i-- {
+				for _, t := range tableLayers[i] {
 					order = append(order, t.name)
 				}
 			}
@@ -747,11 +760,11 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		// 顺序保证，子表数据先于父表落库会触发目标库外键违反（MySQL 1452 /
 		// PG 23503，真实库集成测试实测）。按外键依赖分层：同层并行、层间串行。
 		if o.config.DataOnly {
-			if layers := o.dependencyLayers(runCtx, tables); len(layers) > 0 {
-				if len(layers) > 1 {
-					o.log("INFO", "", fmt.Sprintf("DataOnly 外键依赖分层: %d 层（父层写完再写子层，避免目标外键违反）", len(layers)))
+			if len(tableLayers) > 0 {
+				if len(tableLayers) > 1 {
+					o.log("INFO", "", fmt.Sprintf("DataOnly 外键依赖分层: %d 层（父层写完再写子层，避免目标外键违反）", len(tableLayers)))
 				}
-				for _, layer := range layers {
+				for _, layer := range tableLayers {
 					for _, t := range layer {
 						select {
 						case tableCh <- t:
@@ -773,11 +786,11 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 		// SQLite 目标库：SQLite 无法 ALTER ADD CONSTRAINT，外键内联在 CREATE TABLE 中，
 		// 必须按依赖顺序建表（父表先于子表），否则会报 "no such table" 错误。
 		if !o.config.DataOnly && o.config.Target.Type == types.SQLite && len(tables) > 1 {
-			if layers := o.dependencyLayers(runCtx, tables); len(layers) > 0 {
-				if len(layers) > 1 {
-					o.log("INFO", "", fmt.Sprintf("SQLite 建表外键依赖分层: %d 层（父表先建，子表后建）", len(layers)))
+			if len(tableLayers) > 0 {
+				if len(tableLayers) > 1 {
+					o.log("INFO", "", fmt.Sprintf("SQLite 建表外键依赖分层: %d 层（父表先建，子表后建）", len(tableLayers)))
 				}
-				for _, layer := range layers {
+				for _, layer := range tableLayers {
 					for _, t := range layer {
 						select {
 						case tableCh <- t:

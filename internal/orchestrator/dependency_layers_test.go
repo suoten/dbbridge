@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -69,5 +70,29 @@ func TestDependencyLayers(t *testing.T) {
 	// 单表：无需分层
 	if got := o.dependencyLayers(ctx, []string{"orders"}); got != nil {
 		t.Errorf("单表应返回 nil，实际 %+v", got)
+	}
+}
+
+
+type dependencyLookupErrorAdapter struct {
+	types.DatabaseAdapter
+	err error
+}
+
+func (a *dependencyLookupErrorAdapter) GetTableSchema(context.Context, string) (types.TableSchema, error) {
+	return types.TableSchema{}, a.err
+}
+
+func TestDependencyLayersReturnsMetadataErrorInsteadOfAssumingNoDependencies(t *testing.T) {
+	wantErr := errors.New("source catalog unavailable")
+	o := NewOrchestrator(types.MigrationConfig{}, nil, nil)
+	o.sourceAdapter = &dependencyLookupErrorAdapter{err: wantErr}
+
+	layers, err := o.dependencyLayers(context.Background(), []string{"orders", "users"})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("dependencyLayers() error = %v, want wrapped %v", err, wantErr)
+	}
+	if layers != nil {
+		t.Fatalf("dependencyLayers() returned layers on metadata error: %+v", layers)
 	}
 }
