@@ -425,7 +425,11 @@ func TestDeleteBackupReportsConnectionCloseFailure(t *testing.T) {
 		types.ConnectionConfig{Type: testType},
 		"_bak_users_20261229_101112",
 	)
-	if err == nil || !strings.Contains(err.Error(), "database connection close failed") {
+	var deletedErr *types.BackupDeletedError
+	if !errors.As(err, &deletedErr) {
+		t.Fatalf("expected committed deletion warning, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "database connection close failed") {
 		t.Fatalf("connection close failure missing from error: %v", err)
 	}
 }
