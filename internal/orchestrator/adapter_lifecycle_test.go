@@ -84,3 +84,26 @@ func TestRunClosesPartiallyConnectedTargetAndReportsCleanupFailure(t *testing.T)
 		t.Fatalf("cleanup warnings = %+v, want partial target cleanup failure", report)
 	}
 }
+
+func TestRunReportsSourceAdapterCloseFailure(t *testing.T) {
+	sourceCloseErr := errors.New("source pool close failed")
+	source := &lifecycleAdapter{closeErr: sourceCloseErr}
+	target := &lifecycleAdapter{}
+	registerLifecycleAdapters(source, target)
+
+	o := NewOrchestrator(types.MigrationConfig{
+		Source: types.ConnectionConfig{Type: lifecycleSourceType},
+		Target: types.ConnectionConfig{Type: lifecycleTargetType},
+	}, nil, nil)
+	report, err := o.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run() error = %v, want successful migration with cleanup warning", err)
+	}
+	if source.closeCalls != 1 || target.closeCalls != 1 {
+		t.Fatalf("Close() calls source=%d target=%d, want exactly once each", source.closeCalls, target.closeCalls)
+	}
+	if report == nil || len(report.CleanupWarnings) != 1 ||
+		!strings.Contains(report.CleanupWarnings[0], sourceCloseErr.Error()) {
+		t.Fatalf("cleanup warnings = %+v, want source close failure", report)
+	}
+}
