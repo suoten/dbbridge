@@ -645,10 +645,10 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		backupNow, backupCheckErr := a.TableExists(verifyCtx, backupName)
 		targetNow, targetCheckErr := a.TableExists(verifyCtx, originalName)
 		if backupCheckErr == nil && targetCheckErr == nil {
-			switch {
-			case !backupNow && targetNow:
+			switch classifyRestoreCommitState(backupNow, targetNow, targetCount > 0) {
+			case "committed":
 				return nil // The backup was promoted; the commit took effect.
-			case backupNow && targetNow == (targetCount > 0):
+			case "not_committed":
 				return fmt.Errorf("MSSQL: commit restore transaction failed and the original pre-commit state is still visible (backup %s exists, target %s exists=%t); restore was not committed and may be retried: %w", backupName, originalName, targetNow, err)
 			}
 		}
@@ -1311,6 +1311,16 @@ func quoteIdentifiers(cols []string) string {
 // 且程序误报迁移完成。两个表达式排序语义一致后游标才能正确推进。
 // bracketQualified 生成 "[schema].[table]" 字符串字面量（供 DBCC 等字符串参数使用；
 // 未配置 Schema 时默认 dbo，与既往行为一致）
+func classifyRestoreCommitState(backupExists, targetExists, targetPreviouslyExisted bool) string {
+	if !backupExists && targetExists {
+		return "committed"
+	}
+	if backupExists && targetExists == targetPreviouslyExisted {
+		return "not_committed"
+	}
+	return "indeterminate"
+}
+
 func mssqlRestoreLockResource(target string) string {
 	sum := sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(target))))
 	return fmt.Sprintf("DBBridge:restore:%x", sum[:])
