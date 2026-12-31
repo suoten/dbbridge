@@ -108,7 +108,7 @@ func TestMigrateEnumTypesReportsFailuresAsWarnings(t *testing.T) {
 	o := &Orchestrator{
 		sourceAdapter: &enumReportSource{enums: []types.EnumTypeMeta{{Name: "order_state", Labels: []string{"new", "done"}}}},
 		targetAdapter: &enumReportTarget{err: enumErr},
-		activeReport: report,
+		activeReport:  report,
 	}
 	o.migrateEnumTypes(context.Background(), []string{"orders"})
 

@@ -45,7 +45,7 @@ type Orchestrator struct {
 	tableReports map[int]types.TableReport // 按表序号保存，保证报告顺序稳定
 	pendingFKs   []pendingFK               // 延后添加的外键（数据迁完后统一补建）
 	logFile      *migrationlog.Writer      // 本地日志文件（可能为 nil：创建失败时降级）
-	activeReport *types.MigrationReport      // 当前运行报告；由 mu 保护，供并发 worker 记录结构化警告
+	activeReport *types.MigrationReport    // 当前运行报告；由 mu 保护，供并发 worker 记录结构化警告
 
 	// Schema 映射：compiledRules 在 Run 启动阶段预编译，之后只读（并发 worker 安全）
 	compiledRules []compiledSchemaRule
