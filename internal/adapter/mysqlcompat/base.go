@@ -479,7 +479,7 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 
 func restoreLockName(target string) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(target))))
-	return fmt.Sprintf("dbbridge:restore:%x", sum[:])
+	return fmt.Sprintf("dbbridge:restore:%x", sum[:16])
 }
 
 func tableExistsOnConn(ctx context.Context, conn *sql.Conn, tableName string) (bool, error) {
