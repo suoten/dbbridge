@@ -154,7 +154,8 @@ async function restoreSelected() {
       message.value = { type: 'success', text: `全部回滚成功: ${result.successCount} 张表已恢复` }
     } else {
       message.value = {
-        type: result.failedCount === 0 && cancelledCount === 0 ? 'info' : 'error',
+        // 仅取消或清理警告不代表数据恢复失败；只有实际失败项才使用错误态。
+        type: result.failedCount > 0 ? 'error' : 'info',
         text: `回滚完成 ${result.successCount}/${total} 张，失败 ${result.failedCount} 张，取消 ${cancelledCount} 张。 ${details}`,
       }
     }
