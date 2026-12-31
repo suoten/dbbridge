@@ -57,7 +57,7 @@ func TestDb2RollbackTableNameIsStable(t *testing.T) {
 	if first != db2RollbackTableName("SALES.ORDERS") {
 		t.Fatalf("rollback name must be stable across identifier case: %q vs %q", first, db2RollbackTableName("SALES.ORDERS"))
 	}
-	if !strings.HasPrefix(first, "DBB_RB_") {
+	if !strings.HasPrefix(first, "DBB_RC_") {
 		t.Fatalf("unexpected rollback name prefix: %q", first)
 	}
 	if first == db2RollbackTableName("sales.customers") {
