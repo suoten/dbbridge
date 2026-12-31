@@ -272,6 +272,23 @@ func TestClassifyOraclePromotionOutcome(t *testing.T) {
 	}
 }
 
+func TestClassifyOracleCleanupOutcome(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		exists bool
+		want string
+	}{
+		{name: "rollback remains", exists: true, want: "remains"},
+		{name: "rollback removed", exists: false, want: "removed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classifyOracleCleanupOutcome(tt.exists); got != tt.want {
+				t.Fatalf("classifyOracleCleanupOutcome(%t) = %q, want %q", tt.exists, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestClassifyOraclePreserveOutcome(t *testing.T) {
 	for _, tt := range []struct {
 		name string
