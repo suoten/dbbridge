@@ -69,7 +69,12 @@ func (s *BackupService) GetBackupTables(ctx context.Context, config types.Connec
 	}
 	defer func() {
 		if closeErr := adapter.Close(); closeErr != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("关闭备份列表数据库连接失败: %w", closeErr))
+			closeErr = fmt.Errorf("关闭备份列表数据库连接失败: %w", closeErr)
+			if retErr == nil {
+				retErr = &types.BackupListWarning{Err: closeErr}
+			} else {
+				retErr = errors.Join(retErr, closeErr)
+			}
 		}
 	}()
 
