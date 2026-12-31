@@ -636,7 +636,23 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return fmt.Errorf("MSSQL: rename backup %s to %s failed; transaction will roll back: %w", backupName, originalName, err)
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("MSSQL: commit restore transaction failed; inspect target %s and backup %s before retrying: %w", originalName, backupName, err)
+		// Commit errors can be reported after SQL Server has already committed
+		// (for example, if the connection drops while the acknowledgement is
+		// in flight). Verify the externally visible table state on a fresh
+		// connection before telling callers whether retrying is safe.
+		verifyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		backupNow, backupCheckErr := a.TableExists(verifyCtx, backupName)
+		targetNow, targetCheckErr := a.TableExists(verifyCtx, originalName)
+		if backupCheckErr == nil && targetCheckErr == nil {
+			switch {
+			case !backupNow && targetNow:
+				return nil // The backup was promoted; the commit took effect.
+			case backupNow == true && targetNow == targetCount > 0:
+				return fmt.Errorf("MSSQL: commit restore transaction failed and the original pre-commit state is still visible (backup %s exists, target %s exists=%t); restore was not committed and may be retried: %w", backupName, originalName, targetNow, err)
+			}
+		}
+		return fmt.Errorf("MSSQL: commit restore transaction outcome is indeterminate; verification found backup exists=%t (check error: %v), target exists=%t (check error: %v); do not retry until inspecting %s and %s: %w", backupNow, backupCheckErr, targetNow, targetCheckErr, originalName, backupName, err)
 	}
 	return nil
 }
