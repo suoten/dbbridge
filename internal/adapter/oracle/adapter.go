@@ -460,7 +460,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	if schemaName != "" {
 		qualifiedBackup = schemaName + "." + backupName
 	}
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO %s`,
+	_, err = a.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO %s`,
 		qualifyTable(tableName), oraIdent(backupName)))
 	if err != nil {
 		return "", fmt.Errorf("Oracle: 备份表失败 (%s→%s): %w", tableName, qualifiedBackup, err)
