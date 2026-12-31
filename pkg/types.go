@@ -399,3 +399,25 @@ func (e *RestoreCommittedError) Unwrap() error {
 	}
 	return e.Err
 }
+
+ 
+// BackupDeletedError indicates that the backup was deleted, but a subsequent
+// cleanup step (such as closing the database connection) failed. Callers must
+// report deletion as completed while surfacing the cleanup problem as a warning.
+type BackupDeletedError struct {
+	Err error
+}
+
+func (e *BackupDeletedError) Error() string {
+	if e == nil || e.Err == nil {
+		return "backup deleted, but post-delete cleanup failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *BackupDeletedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
