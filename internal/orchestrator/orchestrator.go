@@ -901,7 +901,6 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	return report, nil
 }
 
-
 func postProcessingError(report *types.MigrationReport) error {
 	if report == nil {
 		return nil
