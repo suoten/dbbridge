@@ -279,6 +279,15 @@ type committedCleanupRestoreAdapter struct {
 	calls     atomic.Int32
 	closeErr  error
 	restoreOK bool
+	dropErr   error
+}
+
+func (a *committedCleanupRestoreAdapter) GetTables(context.Context) ([]types.TableMeta, error) {
+	return []types.TableMeta{{Name: "_bak_users_20261229_101112"}}, nil
+}
+
+func (a *committedCleanupRestoreAdapter) DropBackup(context.Context, string) error {
+	return a.dropErr
 }
 
 func (a *committedCleanupRestoreAdapter) Connect(context.Context, types.ConnectionConfig) error {
@@ -382,5 +391,41 @@ func TestRestoreAllTablesReportsConnectionCloseFailureAsWarning(t *testing.T) {
 	}
 	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "database connection close failed") {
 		t.Fatalf("connection close warning missing: %v", result.Warnings)
+	}
+}
+
+func TestGetBackupTablesReportsConnectionCloseFailure(t *testing.T) {
+	const testType types.DatabaseType = "backup-list-close-warning-test"
+	adapter := &committedCleanupRestoreAdapter{
+		closeErr: errors.New("database connection close failed"),
+	}
+	types.RegisterAdapter(testType, func() types.DatabaseAdapter { return adapter })
+
+	backups, err := NewBackupService().GetBackupTables(
+		context.Background(),
+		types.ConnectionConfig{Type: testType},
+	)
+	if len(backups) != 1 || backups[0].BackupName != "_bak_users_20261229_101112" {
+		t.Fatalf("backups = %v, want the users backup", backups)
+	}
+	if err == nil || !strings.Contains(err.Error(), "database connection close failed") {
+		t.Fatalf("connection close failure missing from error: %v", err)
+	}
+}
+
+func TestDeleteBackupReportsConnectionCloseFailure(t *testing.T) {
+	const testType types.DatabaseType = "backup-delete-close-warning-test"
+	adapter := &committedCleanupRestoreAdapter{
+		closeErr: errors.New("database connection close failed"),
+	}
+	types.RegisterAdapter(testType, func() types.DatabaseAdapter { return adapter })
+
+	err := NewBackupService().DeleteBackup(
+		context.Background(),
+		types.ConnectionConfig{Type: testType},
+		"_bak_users_20261229_101112",
+	)
+	if err == nil || !strings.Contains(err.Error(), "database connection close failed") {
+		t.Fatalf("connection close failure missing from error: %v", err)
 	}
 }
