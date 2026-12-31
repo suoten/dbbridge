@@ -218,7 +218,6 @@ func TestParallelMigrationErrorLeavesNilUnchanged(t *testing.T) {
 	}
 }
 
-
 type cancelledFKAdapter struct {
 	types.DatabaseAdapter
 	generated int
@@ -258,7 +257,6 @@ func TestApplyFKsReportsConstraintsSkippedAfterCancellation(t *testing.T) {
 		t.Fatalf("pendingFKs = %d, want drained after report", len(o.pendingFKs))
 	}
 }
-
 
 type cancelledPostProcessingSource struct {
 	types.DatabaseAdapter
@@ -305,7 +303,6 @@ func TestPostProcessingReportsAllObjectsSkippedAfterCancellation(t *testing.T) {
 		}
 	}
 }
-
 
 func TestPostProcessingErrorReportsPartialMigrationFailures(t *testing.T) {
 	report := &types.MigrationReport{
