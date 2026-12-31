@@ -203,11 +203,10 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 		return "", fmt.Errorf("MongoDB: 备份集合 %q 已存在，拒绝覆盖", backupName)
 	}
 	if err := a.copyCollection(ctx, tableName, backupName); err != nil {
-		// 备份不完整时保留源集合，并清理本次创建的部分备份。
-		if dropErr := dropMongoCollectionForCleanup(a.db.Collection(backupName)); dropErr != nil {
-			return backupName, fmt.Errorf("MongoDB: 备份失败: %w（清理部分备份也失败: %v）", err, dropErr)
-		}
-		return "", fmt.Errorf("MongoDB: 备份集合失败: %w", err)
+		// 备份集合可能在前置检查后由其他客户端创建；复制失败不代表
+		// 该集合一定由本次操作独占创建，因此不自动 Drop，避免误删外部数据。
+		// 源集合尚未删除，返回备份名便于检查并清理可能的部分输出。
+		return backupName, fmt.Errorf("MongoDB: 备份集合失败: %w；备份目标 %q 可能包含部分数据，请检查后再处理；源集合 %q 保持不变", err, backupName, tableName)
 	}
 	if err := a.db.Collection(tableName).Drop(ctx); err != nil {
 		return backupName, fmt.Errorf("MongoDB: 备份已完成但删除原集合失败: %w", err)
