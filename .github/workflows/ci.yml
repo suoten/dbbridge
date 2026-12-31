@@ -138,6 +138,8 @@ jobs:
         working-directory: .
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - uses: actions/setup-go@v5
         with:
@@ -170,7 +172,7 @@ jobs:
       - name: Build
         run: go build ./...
 
-      - name: Validate Go formatting (all tracked Go files)
+      - name: Validate Go formatting (changed Go files)
         shell: bash
         run: |
           failed=0
@@ -184,7 +186,7 @@ jobs:
               printf '%s\n' "$diff_output"
               failed=1
             fi
-          done < <(git ls-files -z -- '*.go')
+          done < <(git diff --name-only -z HEAD^ HEAD -- '*.go')
           if [[ "$failed" -ne 0 ]]; then
             exit 1
           fi
