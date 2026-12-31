@@ -514,7 +514,13 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(backupName), oraIdent(qualifyBare(originalName)))); err != nil {
 		if rollbackExists {
-			if _, restoreErr := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(rollbackName), oraIdent(qualifyBare(originalName)))); restoreErr != nil {
+			// Promotion may fail because the caller's context was cancelled after
+			// the old target was renamed. Use an independent bounded context to
+			// restore the old target instead of inheriting that cancellation.
+			restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, restoreErr := a.db.ExecContext(restoreCtx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(rollbackName), oraIdent(qualifyBare(originalName))))
+			cancel()
+			if restoreErr != nil {
 				return fmt.Errorf("Oracle: promote backup %s failed: %w; restoring previous target also failed: %v; previous target remains at %s", backupName, err, restoreErr, rollbackName)
 			}
 		}
