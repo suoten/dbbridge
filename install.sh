@@ -338,7 +338,8 @@ start_service() {
     done
 
     journalctl -u dbbridge -n 30 --no-pager 2>/dev/null || true
-    fatal "DBBridge 未能通过 HTTP 健康检查。服务未被降级为 root 进程，请检查日志: $LOG_FILE"
+    systemctl stop dbbridge 2>/dev/null || true
+    fatal "DBBridge 未能通过 HTTP 健康检查。已停止不健康服务，且未降级为 root 进程。请检查日志: $LOG_FILE"
 }
 
 
