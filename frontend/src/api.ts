@@ -51,6 +51,7 @@ export interface GetBackupTablesResult {
   success: boolean
   tables?: BackupItem[]
   error?: string
+  warning?: string
 }
 
 export interface BackupAuditRecord {
@@ -338,8 +339,8 @@ export async function ClearBackupAudit(): Promise<SimpleResult> {
 export async function GetBackupTables(config: ConnectionConfig): Promise<GetBackupTablesResult> {
   const app = wailsApp()
   if (app) return app.GetBackupTables(config)
-  const data = await postJSON<{ backups?: BackupItem[] }>('/api/backups', { config })
-  return { success: true, tables: data.backups || [] }
+  const data = await postJSON<{ backups?: BackupItem[]; warning?: string }>('/api/backups', { config })
+  return { success: true, tables: data.backups || [], warning: data.warning }
 }
 
 export async function RestoreTable(req: RestoreRequest): Promise<RestoreTableResult> {
