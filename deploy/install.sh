@@ -115,10 +115,66 @@ echo -e "  ${GREEN}找到二进制: ${FOUND_BIN}${NC}"
 echo -e "${GREEN}[2/7]${NC} 安装目录: ${INSTALL_DIR}"
 mkdir -p "${INSTALL_DIR}"
 
-# ── 复制二进制文件 ────────────────────────────────────────────
-echo -e "${GREEN}[3/7]${NC} 安装二进制文件"
-cp "$FOUND_BIN" "${INSTALL_DIR}/dbbridge"
-chmod +x "${INSTALL_DIR}/dbbridge"
+# ── 原子替换二进制文件 ────────────────────────────────────────
+echo -e "${GREEN}[3/7]${NC} 预检并安装二进制文件"
+
+# Stage on the same filesystem as the live executable so mv is atomic.
+STAGED_BIN="$(mktemp "${INSTALL_DIR}/.dbbridge.new.XXXXXX")"
+BACKUP_BIN="$(mktemp "${INSTALL_DIR}/.dbbridge.old.XXXXXX")"
+BACKUP_UNIT="$(mktemp /etc/systemd/system/.dbbridge.service.old.XXXXXX)"
+UNIT_FILE="/etc/systemd/system/dbbridge.service"
+HAD_OLD_BIN=false
+HAD_OLD_UNIT=false
+OLD_SERVICE_ACTIVE=false
+ROLLBACK_ENABLED=true
+
+if [ -f "${INSTALL_DIR}/dbbridge" ]; then
+  cp -p "${INSTALL_DIR}/dbbridge" "$BACKUP_BIN"
+  HAD_OLD_BIN=true
+fi
+if [ -f "$UNIT_FILE" ]; then
+  cp -p "$UNIT_FILE" "$BACKUP_UNIT"
+  HAD_OLD_UNIT=true
+fi
+if systemctl is-active --quiet dbbridge 2>/dev/null; then
+  OLD_SERVICE_ACTIVE=true
+fi
+
+rollback_install() {
+  local status="$1"
+  trap - ERR
+  set +e
+  if [ "$ROLLBACK_ENABLED" = true ]; then
+    echo -e "${RED}[ROLLBACK] 安装失败，正在恢复之前的 DBBridge 版本... ${NC}" >&2
+    if [ "$HAD_OLD_BIN" = true ]; then
+      mv -f "$BACKUP_BIN" "${INSTALL_DIR}/dbbridge"
+    else
+      rm -f "${INSTALL_DIR}/dbbridge"
+    fi
+    if [ "$HAD_OLD_UNIT" = true ]; then
+      cp -p "$BACKUP_UNIT" "$UNIT_FILE"
+    else
+      rm -f "$UNIT_FILE"
+    fi
+    systemctl daemon-reload
+    if [ "$OLD_SERVICE_ACTIVE" = true ]; then
+      systemctl restart dbbridge
+    else
+      systemctl stop dbbridge
+    fi
+    echo -e "${YELLOW}[ROLLBACK] 已尝试恢复原二进制和服务配置；请检查 systemctl status dbbridge。 ${NC}" >&2
+  fi
+  rm -f "$STAGED_BIN" "$BACKUP_BIN" "$BACKUP_UNIT"
+  exit "$status"
+}
+trap 'rollback_install $?' ERR
+
+install -m 0755 "$FOUND_BIN" "$STAGED_BIN"
+if ! "$STAGED_BIN" --version >/dev/null 2>&1; then
+  echo -e "${RED}新二进制预检失败，拒绝覆盖现有安装。${NC}" >&2
+  false
+fi
+mv -f "$STAGED_BIN" "${INSTALL_DIR}/dbbridge"
 
 # 复制宝塔反向代理脚本
 if [ -f "${SCRIPT_DIR}/baota-proxy.sh" ]; then
@@ -182,7 +238,7 @@ fi
 
 echo -e "  ${CYAN}系统总内存: ${TOTAL_MEM_MB}MB → MemoryMax=${MEM_MAX}, GOMEMLIMIT=${GO_MEM_LIMIT}${NC}"
 
-cat > /etc/systemd/system/dbbridge.service << EOF
+cat > "$UNIT_FILE" << EOF
 [Unit]
 Description=DBBridge - 数据库迁移与SQL转换工具
 Documentation=https://github.com/suoten/dbbridge
@@ -317,4 +373,10 @@ else
   echo -e "${CYAN}─── 手动测试 ───${NC}"
   echo -e "  ${YELLOW}手动运行查看详细错误:${NC}"
   echo -e "  ${INSTALL_DIR}/dbbridge --web --host 127.0.0.1 --port ${LISTEN_PORT}"
+  false
 fi
+
+# Only discard rollback copies after the new service has passed its startup check.
+ROLLBACK_ENABLED=false
+trap - ERR
+rm -f "$STAGED_BIN" "$BACKUP_BIN" "$BACKUP_UNIT"
