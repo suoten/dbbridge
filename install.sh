@@ -367,7 +367,7 @@ main() {
     local script_dir
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     source "${script_dir}/deploy/safety.sh"
-    if ! dbbridge_acquire_operation_lock /run/lock/dbbridge-install.lock; then
+    if ! dbbridge_acquire_operation_lock /run/dbbridge/install.lock; then
         exit 1
     fi
     if ! dbbridge_validate_managed_paths "$APP_DIR" "$DATA_DIR" "$LOG_DIR" "/etc/systemd/system/dbbridge.service"; then
@@ -411,7 +411,7 @@ case "${1:-}" in
         check_root
         script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
         source "${script_dir}/deploy/safety.sh"
-        if ! dbbridge_acquire_operation_lock /run/lock/dbbridge-install.lock; then
+        if ! dbbridge_acquire_operation_lock /run/dbbridge/install.lock; then
             exit 1
         fi
         if ! dbbridge_validate_managed_paths "$APP_DIR" "$DATA_DIR" "$LOG_DIR" "/etc/systemd/system/dbbridge.service"; then

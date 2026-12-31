@@ -19,7 +19,7 @@ fi
 # Serialize install and uninstall operations with the same system-wide lock.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/safety.sh"
-if ! dbbridge_acquire_operation_lock /run/lock/dbbridge-install.lock; then exit 1; fi
+if ! dbbridge_acquire_operation_lock /run/dbbridge/install.lock; then exit 1; fi
 
 # Refuse to operate through replaced managed paths.
 if ! dbbridge_validate_managed_paths "/opt/dbbridge" "/var/lib/dbbridge" "/var/log/dbbridge" "/etc/systemd/system/dbbridge.service"; then exit 1; fi

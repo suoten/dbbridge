@@ -27,4 +27,15 @@ holder=$!
 sleep 0.2
 if dbbridge_acquire_operation_lock "$lock_file"; then echo "concurrent lock accepted" >&2; kill "$holder" 2>/dev/null || true; exit 1; fi
 wait "$holder"
+# A pre-created lock-file symlink must be rejected without touching its target.
+secure_dir="${tmp}/secure-lock"
+mkdir -m 0700 "$secure_dir"
+outside="${tmp}/outside/important"
+printf 'preserve-me\n' > "$outside"
+ln -s "$outside" "${secure_dir}/install.lock"
+if dbbridge_acquire_operation_lock "${secure_dir}/install.lock"; then echo "lock symlink accepted" >&2; exit 1; fi
+[ "$(cat "$outside")" = "preserve-me" ] || { echo "lock target was modified" >&2; exit 1; }
+# A symlinked lock directory must also be rejected.
+ln -s "${tmp}/outside" "${tmp}/linked-lock"
+if dbbridge_acquire_operation_lock "${tmp}/linked-lock/install.lock"; then echo "lock directory symlink accepted" >&2; exit 1; fi
 echo "installer safety tests passed"

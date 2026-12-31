@@ -51,7 +51,7 @@ fi
 # Serialize installs so two upgrades cannot overwrite each other.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/safety.sh"
-if ! dbbridge_acquire_operation_lock /run/lock/dbbridge-install.lock; then exit 1; fi
+if ! dbbridge_acquire_operation_lock /run/dbbridge/install.lock; then exit 1; fi
 
 # Check managed paths only after acquiring the shared install/uninstall lock,
 # so no cooperating DBBridge operation can replace them between validation
