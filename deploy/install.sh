@@ -245,6 +245,10 @@ rollback_install() {
         systemctl stop dbbridge || rollback_failed=true
         if systemctl is-active --quiet dbbridge; then rollback_failed=true; fi
       fi
+    else
+      # First install: remove any process started by the failed new unit.
+      systemctl stop dbbridge 2>/dev/null || true
+      if systemctl is-active --quiet dbbridge; then rollback_failed=true; fi
     fi
 
     if [ "$rollback_failed" = true ]; then
