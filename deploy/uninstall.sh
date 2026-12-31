@@ -40,12 +40,8 @@ fi
 
 # ── 停止并禁用服务 ────────────────────────────────────────────
 echo -e "${GREEN}[1/4]${NC} 停止服务..."
-if ! systemctl stop dbbridge; then
+if ! dbbridge_stop_service_safely dbbridge; then
   echo -e "${RED}无法确认 DBBridge 服务已停止，拒绝删除程序文件。${NC}" >&2
-  exit 1
-fi
-if systemctl is-active --quiet dbbridge; then
-  echo -e "${RED}DBBridge 服务仍在运行，拒绝删除程序文件。${NC}" >&2
   exit 1
 fi
 if ! systemctl disable dbbridge; then

@@ -37,3 +37,17 @@ dbbridge_acquire_operation_lock() {
   exec 9>>"$lock_file" || return 1
   flock -n 9 || { echo "另一个 DBBridge 安装/卸载任务正在执行" >&2; return 1; }
 }
+# Stop a service and verify that systemd no longer reports it active. Callers
+# must not remove or replace managed executable files unless this succeeds.
+dbbridge_stop_service_safely() {
+  [ "$#" -eq 1 ] || return 2
+  local service="$1"
+  if ! systemctl stop "$service"; then
+    echo "无法停止服务: $service" >&2
+    return 1
+  fi
+  if systemctl is-active --quiet "$service"; then
+    echo "服务停止命令返回成功，但服务仍处于 active: $service" >&2
+    return 1
+  fi
+}

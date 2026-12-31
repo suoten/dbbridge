@@ -30,6 +30,23 @@ dbbridge_validate_managed_paths "$install_dir" "$data_dir" "$log_dir" "$unit_fil
 rm "$unit_file"
 ln -s "${tmp}/outside" "$unit_file"
 if dbbridge_validate_managed_paths "$install_dir" "$data_dir" "$log_dir" "$unit_file"; then echo "unit symlink accepted" >&2; exit 1; fi
+# Exercise the shared stop helper against command failures and stale active state.
+MOCK_STOP_STATUS=1 MOCK_ACTIVE_STATUS=0 MOCK_ACTIVE_CHECKS=0
+systemctl() {
+  case "$1" in
+    stop) return "$MOCK_STOP_STATUS" ;;
+    is-active) MOCK_ACTIVE_CHECKS=$((MOCK_ACTIVE_CHECKS + 1)); return "$MOCK_ACTIVE_STATUS" ;;
+    *) return 0 ;;
+  esac
+}
+if dbbridge_stop_service_safely dbbridge; then echo "stop failure was accepted" >&2; exit 1; fi
+[ "$MOCK_ACTIVE_CHECKS" -eq 0 ] || { echo "active state checked after stop command failed" >&2; exit 1; }
+MOCK_STOP_STATUS=0 MOCK_ACTIVE_STATUS=0 MOCK_ACTIVE_CHECKS=0
+if dbbridge_stop_service_safely dbbridge; then echo "still-active service was accepted" >&2; exit 1; fi
+[ "$MOCK_ACTIVE_CHECKS" -eq 1 ] || { echo "active state was not checked" >&2; exit 1; }
+MOCK_ACTIVE_STATUS=1
+dbbridge_stop_service_safely dbbridge
+unset -f systemctl
 lock_file="${tmp}/operation.lock"
 ( dbbridge_acquire_operation_lock "$lock_file"; sleep 2 ) &
 holder=$!
@@ -53,11 +70,10 @@ if grep -Fq 'ReadWritePaths=${DATA_DIR} ${LOG_DIR} ${APP_DIR}' "${SCRIPT_DIR}/..
 if grep -Fq 'nohup "$APP_BIN" --web' "${SCRIPT_DIR}/../install.sh"; then echo "source installer can run DBBridge as root after systemd failure" >&2; exit 1; fi
 if ! grep -Fq 'HTTP 健康检查' "${SCRIPT_DIR}/../install.sh"; then echo "source installer lacks a health-check failure path" >&2; exit 1; fi
 release_installer="${SCRIPT_DIR}/install.sh"
-if ! grep -Fq 'if ! systemctl stop dbbridge; then' "$release_installer"; then echo "release rollback does not stop service before replacing executable" >&2; exit 1; fi
+if ! grep -Fq 'dbbridge_stop_service_safely dbbridge' "$release_installer"; then echo "release installer does not verify service stop before restarting" >&2; exit 1; fi
 if ! grep -Fq '拒绝覆盖正在使用的程序文件' "$release_installer"; then echo "release rollback does not fail closed while service remains active" >&2; exit 1; fi
 if ! grep -Fq '服务未通过 HTTP 健康检查，安装将回滚' "$release_installer"; then echo "release installer health failure is not wired to rollback" >&2; exit 1; fi
 uninstaller="${SCRIPT_DIR}/uninstall.sh"
-if ! grep -Fq 'if ! systemctl stop dbbridge; then' "$uninstaller"; then echo "uninstaller ignores service stop failure" >&2; exit 1; fi
-if ! grep -Fq 'if systemctl is-active --quiet dbbridge; then' "$uninstaller"; then echo "uninstaller does not verify service stopped" >&2; exit 1; fi
+if ! grep -Fq 'dbbridge_stop_service_safely dbbridge' "$uninstaller"; then echo "uninstaller does not use verified service stop" >&2; exit 1; fi
 if ! grep -Fq 'if ! systemctl disable dbbridge; then' "$uninstaller"; then echo "uninstaller ignores disable failure" >&2; exit 1; fi
 echo "installer safety tests passed"

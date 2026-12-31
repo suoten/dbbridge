@@ -430,8 +430,10 @@ echo -e "${GREEN}[7/7]${NC} 启动服务"
 # 先停止旧服务（如果正在运行），避免端口冲突
 if systemctl is-active --quiet dbbridge 2>/dev/null; then
   echo -e "  ${YELLOW}停止旧服务...${NC}"
-  systemctl stop dbbridge 2>/dev/null || true
-  sleep 1
+  if ! dbbridge_stop_service_safely dbbridge; then
+    echo -e "${RED}无法确认旧版 DBBridge 服务已停止，安装将回滚。 ${NC}" >&2
+    false
+  fi
 fi
 
 systemctl enable dbbridge
