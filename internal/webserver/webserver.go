@@ -779,6 +779,12 @@ func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	if err := s.backup.DeleteBackup(ctx, req.Config, req.BackupName); err != nil {
+		var deletedErr *types.BackupDeletedError
+		if errors.As(err, &deletedErr) {
+			s.saveBackupAudit(req.Config, "delete_backup", req.BackupName, "warning", err.Error())
+			writeJSON(w, http.StatusOK, map[string]any{"success": true, "warning": err.Error()})
+			return
+		}
 		s.saveBackupAudit(req.Config, "delete_backup", req.BackupName, "failed", err.Error())
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
