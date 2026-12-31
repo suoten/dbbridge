@@ -298,13 +298,6 @@ func closeMongoCursor(cursor *mongo.Cursor) error {
 	return cursor.Close(ctx)
 }
 
-// dropMongoCollectionForCleanup removes partial output even if the request context
-// was cancelled while copying.
-func dropMongoCollectionForCleanup(collection *mongo.Collection) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	return collection.Drop(ctx)
-}
 func copyCollectionIndexes(ctx context.Context, source, destination *mongo.Collection) (resultErr error) {
 	cursor, err := source.Indexes().List(ctx)
 	if err != nil {
