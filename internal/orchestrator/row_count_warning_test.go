@@ -61,7 +61,6 @@ func TestSourceRowCountDoesNotReportCancellationAsStatisticsWarning(t *testing.T
 	}
 }
 
-
 type databaseVersionWarningAdapter struct {
 	types.DatabaseAdapter
 	version string
