@@ -195,23 +195,67 @@ const mongoCopyBatchSize = 500
 
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
 	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405.000000000"))
-	exists, err := a.TableExists(ctx, backupName)
+	backupExists, err := a.TableExists(ctx, backupName)
 	if err != nil {
 		return "", fmt.Errorf("MongoDB: 检查备份集合失败: %w", err)
 	}
-	if exists {
+	if backupExists {
 		return "", fmt.Errorf("MongoDB: 备份集合 %q 已存在，拒绝覆盖", backupName)
 	}
-	if err := a.copyCollection(ctx, tableName, backupName); err != nil {
-		// 备份集合可能在前置检查后由其他客户端创建；复制失败不代表
-		// 该集合一定由本次操作独占创建，因此不自动 Drop，避免误删外部数据。
-		// 源集合尚未删除，返回备份名便于检查并清理可能的部分输出。
-		return backupName, fmt.Errorf("MongoDB: 备份集合失败: %w；备份目标 %q 可能包含部分数据，请检查后再处理；源集合 %q 保持不变", err, backupName, tableName)
+	sourceExists, err := a.TableExists(ctx, tableName)
+	if err != nil {
+		return "", fmt.Errorf("MongoDB: 检查源集合失败: %w", err)
 	}
-	if err := a.db.Collection(tableName).Drop(ctx); err != nil {
-		return backupName, fmt.Errorf("MongoDB: 备份已完成但删除原集合失败: %w", err)
+	if !sourceExists {
+		return "", fmt.Errorf("MongoDB: 源集合 %q 不存在", tableName)
 	}
-	return backupName, nil
+
+	// renameCollection is a server-side namespace operation: unlike a
+	// cursor-copy followed by Drop, it does not create a mixed-time snapshot
+	// or lose writes committed while the copy is running. It also preserves
+	// collection indexes and options without reconstructing them client-side.
+	databaseName := a.db.Name()
+	sourceNamespace := databaseName + "." + tableName
+	backupNamespace := databaseName + "." + backupName
+	err = a.client.Database("admin").RunCommand(ctx, bson.D{
+		{Key: "renameCollection", Value: sourceNamespace},
+		{Key: "to", Value: backupNamespace},
+		{Key: "dropTarget", Value: false},
+	}).Err()
+	if err == nil {
+		return backupName, nil
+	}
+
+	// A network error can arrive after MongoDB committed the rename. Inspect
+	// both namespaces before reporting the outcome; never delete either one.
+	inspectCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sourceNow, sourceErr := a.TableExists(inspectCtx, tableName)
+	backupNow, backupErr := a.TableExists(inspectCtx, backupName)
+	if inspectErr := errors.Join(sourceErr, backupErr); inspectErr != nil {
+		return backupName, errors.Join(
+			fmt.Errorf("MongoDB: rename source %q to backup %q returned an ambiguous error: %w", tableName, backupName, err),
+			fmt.Errorf("MongoDB: inspect source and backup namespaces failed: %w; preserve both names for manual inspection", inspectErr),
+		)
+	}
+	switch classifyMongoRenameOutcome(sourceNow, backupNow) {
+	case "renamed":
+		return backupName, nil
+	case "unchanged":
+		return "", fmt.Errorf("MongoDB: rename source %q to backup %q failed; source remains unchanged: %w", tableName, backupName, err)
+	default:
+		return backupName, fmt.Errorf("MongoDB: rename source %q to backup %q has an ambiguous namespace state (source=%t backup=%t); preserve all data for manual inspection: %w", tableName, backupName, sourceNow, backupNow, err)
+	}
+}
+
+func classifyMongoRenameOutcome(sourceExists, backupExists bool) string {
+	if !sourceExists && backupExists {
+		return "renamed"
+	}
+	if sourceExists && !backupExists {
+		return "unchanged"
+	}
+	return "unknown"
 }
 
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
