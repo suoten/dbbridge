@@ -39,6 +39,7 @@ export interface GetTablesResult {
 export interface SimpleResult {
   success: boolean
   error?: string
+  warning?: string
 }
 
 export interface BackupItem {
