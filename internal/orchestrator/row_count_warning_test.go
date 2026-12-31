@@ -114,7 +114,6 @@ func TestDatabaseVersionDoesNotReportCancellationAsWarning(t *testing.T) {
 	}
 }
 
-
 func TestShouldStopOffsetPagination(t *testing.T) {
 	tests := []struct {
 		name      string
