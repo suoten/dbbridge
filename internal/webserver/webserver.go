@@ -750,6 +750,9 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		if len(result.FailedItems) > 0 {
 			details += "；失败明细: " + strings.Join(result.FailedItems, "；")
 		}
+		if len(result.CancelledItems) > 0 {
+			details += "；取消明细: " + strings.Join(result.CancelledItems, "；")
+		}
 		s.saveBackupAudit(req.Config, "restore_batch", strings.Join(req.BackupNames, ", "), status, details)
 		writeJSON(w, http.StatusOK, result)
 		return
