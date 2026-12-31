@@ -37,10 +37,23 @@ systemctl daemon-reload
 echo -e "${GREEN}[3/4]${NC} 删除程序文件..."
 rm -rf /opt/dbbridge
 
-# ── 删除数据文件 ──────────────────────────────────────────────
-echo -e "${GREEN}[4/4]${NC} 删除数据文件..."
-rm -rf /var/lib/dbbridge
-rm -rf /var/log/dbbridge
+# ── 数据与日志保留策略 ────────────────────────────────────────
+echo -e "${GREEN}[4/4]${NC} 处理数据与日志..."
+
+# The data directory also contains the application configuration. Never
+# remove it as a side effect of a routine uninstall.
+if [[ "${PURGE_DATA:-0}" == "1" ]]; then
+  if [[ "${CONFIRM_PURGE:-}" != "YES" ]]; then
+    echo -e "${RED}拒绝删除数据：显式清理需要同时设置 PURGE_DATA=1 和 CONFIRM_PURGE=YES。${NC}" >&2
+    echo -e "${YELLOW}服务和程序已卸载，但数据与日志仍保留。${NC}" >&2
+    exit 1
+  fi
+  rm -rf -- /var/lib/dbbridge /var/log/dbbridge
+  echo -e "${YELLOW}已按显式确认删除 /var/lib/dbbridge 和 /var/log/dbbridge。${NC}"
+else
+  echo -e "${GREEN}已保留应用数据、配置和日志：/var/lib/dbbridge、/var/log/dbbridge${NC}"
+  echo -e "${YELLOW}如确实需要永久删除，请阅读 README 中的显式清理说明。${NC}"
+fi
 
 # ── 完成 ──────────────────────────────────────────────────────
 echo ""

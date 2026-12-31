@@ -242,7 +242,7 @@ sudo bash install.sh
 - 📂 安装目录：`/opt/dbbridge`
 - 📋 日志文件：`/var/log/dbbridge/dbbridge.log`
 - 🔄 服务管理：`systemctl start/stop/restart dbbridge`
-- 🗑️ 卸载：`sudo bash /opt/dbbridge/uninstall.sh` 或 `sudo bash uninstall.sh`
+- 🗑️ 卸载：`sudo bash /opt/dbbridge/uninstall.sh` 或 `sudo bash uninstall.sh`（默认保留数据、配置和日志）
 
 <details>
 <summary>📖 安装脚本支持的参数（点击展开）</summary>
@@ -251,8 +251,11 @@ sudo bash install.sh
 # 指定端口
 DBBRIDGE_PORT=9000 sudo bash install.sh
 
-# 卸载
+# 卸载（默认保留 /var/lib/dbbridge 和 /var/log/dbbridge）
 sudo bash uninstall.sh
+
+# 确认永久删除应用数据、配置和日志（不可恢复）
+sudo env PURGE_DATA=1 CONFIRM_PURGE=YES bash uninstall.sh
 ```
 
 </details>

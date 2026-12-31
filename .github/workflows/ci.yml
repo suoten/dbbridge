@@ -153,6 +153,15 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      - name: Validate deployment shell scripts
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for script in deploy/install.sh deploy/uninstall.sh deploy/baota-proxy.sh; do
+            bash -n "$script"
+          done
+
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci --legacy-peer-deps

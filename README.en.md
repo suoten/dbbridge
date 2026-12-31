@@ -236,7 +236,7 @@ After installation:
 - 📂 Install directory: `/opt/dbbridge`
 - 📋 Log file: `/var/log/dbbridge/dbbridge.log`
 - 🔄 Service management: `systemctl start/stop/restart dbbridge`
-- 🗑️ Uninstall: `sudo bash /opt/dbbridge/uninstall.sh` or `sudo bash uninstall.sh`
+- 🗑️ Uninstall: `sudo bash /opt/dbbridge/uninstall.sh` or `sudo bash uninstall.sh` (application data, config, and logs are kept by default)
 
 <details>
 <summary>📖 Install script parameters (click to expand)</summary>
@@ -245,8 +245,11 @@ After installation:
 # Custom port
 DBBRIDGE_PORT=9000 sudo bash install.sh
 
-# Uninstall
+# Uninstall (keeps /var/lib/dbbridge and /var/log/dbbridge by default)
 sudo bash uninstall.sh
+
+# Explicitly and permanently delete application data, config, and logs
+sudo env PURGE_DATA=1 CONFIRM_PURGE=YES bash uninstall.sh
 ```
 
 </details>
