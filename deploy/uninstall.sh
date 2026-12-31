@@ -16,6 +16,13 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
+# Refuse an unconfirmed destructive request before stopping the service or
+# removing any installed program files.
+if [[ "${PURGE_DATA:-0}" == "1" && "${CONFIRM_PURGE:-}" != "YES" ]]; then
+  echo -e "${RED}拒绝执行：永久删除数据需要同时设置 PURGE_DATA=1 和 CONFIRM_PURGE=YES。${NC}" >&2
+  exit 1
+fi
+
 # ── 宝塔环境检测 ──────────────────────────────────────────────
 IS_BAOTA=false
 if [ -d "/www/server/panel" ]; then
@@ -43,11 +50,6 @@ echo -e "${GREEN}[4/4]${NC} 处理数据与日志..."
 # The data directory also contains the application configuration. Never
 # remove it as a side effect of a routine uninstall.
 if [[ "${PURGE_DATA:-0}" == "1" ]]; then
-  if [[ "${CONFIRM_PURGE:-}" != "YES" ]]; then
-    echo -e "${RED}拒绝删除数据：显式清理需要同时设置 PURGE_DATA=1 和 CONFIRM_PURGE=YES。${NC}" >&2
-    echo -e "${YELLOW}服务和程序已卸载，但数据与日志仍保留。${NC}" >&2
-    exit 1
-  fi
   rm -rf -- /var/lib/dbbridge /var/log/dbbridge
   echo -e "${YELLOW}已按显式确认删除 /var/lib/dbbridge 和 /var/log/dbbridge。${NC}"
 else
