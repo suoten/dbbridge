@@ -6,7 +6,9 @@ package oracle
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -449,8 +451,11 @@ SELECT COUNT(*) FROM ALL_TABLES WHERE OWNER = NVL(:1, USER) AND TABLE_NAME = UPP
 // ALTER TABLE ... RENAME TO（重命名后留在原 Schema），返回限定名
 // 便于后续恢复/删除定位。
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	schemaName, table := types.SplitQualified(tableName)
-	backupName := fmt.Sprintf("_bak_%s_%s", table, time.Now().Format("20060102_150405"))
+	schemaName, _ := types.SplitQualified(tableName)
+	backupName, err := newOracleBackupTableName(tableName)
+	if err != nil {
+		return "", fmt.Errorf("Oracle: generate backup table name for %s failed: %w", tableName, err)
+	}
 	qualifiedBackup := backupName
 	if schemaName != "" {
 		qualifiedBackup = schemaName + "." + backupName
@@ -536,6 +541,18 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		}
 	}
 	return nil
+}
+
+func newOracleBackupTableName(tableName string) (string, error) {
+	// Oracle identifiers are limited to 30 bytes. Keep the generated name
+	// fixed-width and use random entropy so concurrent backups in the same
+	// second cannot collide on the old timestamp-only naming scheme.
+	sum := sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(tableName))))
+	random := make([]byte, 8)
+	if _, err := rand.Read(random); err != nil {
+		return "", fmt.Errorf("generate unique suffix: %w", err)
+	}
+	return "DBB_" + hex.EncodeToString(sum[:4]) + "_" + hex.EncodeToString(random), nil
 }
 
 func validateOracleRecoveryTableAvailable(exists bool, rollbackName, originalName string) error {
