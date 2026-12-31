@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	types "dbbridge/pkg"
@@ -12,13 +13,14 @@ import (
 type failingConnectBackupAdapter struct {
 	types.DatabaseAdapter
 	connectErr error
+	closeCalls atomic.Int32
 }
 
 func (a *failingConnectBackupAdapter) Connect(context.Context, types.ConnectionConfig) error {
 	return a.connectErr
 }
 
-func (a *failingConnectBackupAdapter) Close() error { return nil }
+func (a *failingConnectBackupAdapter) Close() error { a.closeCalls.Add(1); return nil }
 
 func TestRestoreAllTablesClassifiesInvalidAndDuplicateInputsWhenConnectFails(t *testing.T) {
 	const testType types.DatabaseType = "backup-connect-failure-accounting-test"
@@ -54,5 +56,8 @@ func TestRestoreAllTablesClassifiesInvalidAndDuplicateInputsWhenConnectFails(t *
 	}
 	if !strings.Contains(result.FailedItems[3], "重复的备份表名") {
 		t.Fatalf("duplicate name should retain duplicate-input reason, got %q", result.FailedItems[3])
+	}
+	if got := adapter.closeCalls.Load(); got != 1 {
+		t.Fatalf("adapter Close calls = %d, want exactly 1 after connection failure", got)
 	}
 }
