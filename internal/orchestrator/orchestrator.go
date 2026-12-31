@@ -1217,6 +1217,9 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 		if !useKeyset && !useCompositeKeyset && !usePhysRowID {
 			o.log("WARN", tableName, "表无主键/可用唯一索引，回退 OFFSET 分页：源库存在并发写入或执行计划变化时可能漏行/重复行，建议迁完后核对行数")
 		}
+		if usePhysRowID {
+			o.log("WARN", tableName, "表无主键/可用唯一索引，使用物理行ID/行号游标分页；分页稳定性取决于适配器实现，迁移期间请避免修改或重建源表，并在迁移后核对行数")
+		}
 		// 物理行 ID 游标 + 按表过滤不兼容：ctid 是物理顺序，叠加 WHERE 会让
 		// 游标错位跳行——宁可报错也不能静默迁错数据
 		if usePhysRowID && len(o.config.TableFilters) > 0 {

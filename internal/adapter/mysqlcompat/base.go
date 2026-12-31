@@ -1084,7 +1084,7 @@ func escapeIdent(name string) string {
 // 无主键表建议优先建主键/唯一索引走 keyset 路径；编排器在回退
 // OFFSET/行号路径时已有漏行/重复行风险告警。
 // 返回的每行包含 _physrowid 列存储行号，编排器用它推进游标并在写入前移除。
-func (a *Base) ReadDataByPhysicalRowID(ctx context.Context, tableName string, lastRowID any, limit int) ([]types.Row, error) {
+func (a *Base) ReadDataByPhysicalRowID(ctx context.Context, tableName string, lastRowID any, limit int) (result []types.Row, retErr error) {
 	if limit <= 0 {
 		return []types.Row{}, nil
 	}
@@ -1098,8 +1098,9 @@ func (a *Base) ReadDataByPhysicalRowID(ctx context.Context, tableName string, la
 	}
 
 	colList := quoteIdentifiers(cols)
-	// 使用 CTE + ROW_NUMBER() 实现稳定行号分页
-	// 行号从 1 开始，lastRowID 是上一批末行的行号
+	// 使用 CTE + ROW_NUMBER() 生成查询内行号分页（并非数据库持久物理行ID）。
+	// 行号从 1 开始，lastRowID 是上一批末行的行号；依赖源表在分页期间不发生写入、重建，
+	// 且数据库重复执行时保持一致的扫描顺序，因此只能作为无主键表的尽力而为方案。
 	var query string
 	var args []any
 	if lastRowID != nil {
@@ -1125,7 +1126,11 @@ func (a *Base) ReadDataByPhysicalRowID(ctx context.Context, tableName string, la
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询数据失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("%s: 关闭物理行ID查询结果失败: %w", a.brand(), closeErr))
+		}
+	}()
 
 	colNames, err := rows.Columns()
 	if err != nil {
