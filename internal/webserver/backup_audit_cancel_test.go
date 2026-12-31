@@ -53,6 +53,9 @@ func TestHandleBatchRestorePersistsCancelledItemsInAudit(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("audit records = %d, want 1", len(records))
 	}
+	if records[0].Status != "partial" {
+		t.Fatalf("audit status = %q, want partial when cancelled and invalid items coexist", records[0].Status)
+	}
 	details := records[0].Details
 	if !strings.Contains(details, "取消明细:") ||
 		!strings.Contains(details, "_bak_users_20261229_101112") {
