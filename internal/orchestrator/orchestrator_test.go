@@ -258,3 +258,50 @@ func TestApplyFKsReportsConstraintsSkippedAfterCancellation(t *testing.T) {
 		t.Fatalf("pendingFKs = %d, want drained after report", len(o.pendingFKs))
 	}
 }
+
+
+type cancelledPostProcessingSource struct {
+	types.DatabaseAdapter
+}
+
+func (*cancelledPostProcessingSource) GetTriggers(context.Context) ([]types.TriggerMeta, error) {
+	return []types.TriggerMeta{
+		{Name: "orders_audit", Table: "orders"},
+		{Name: "users_audit", Table: "users"},
+	}, nil
+}
+
+func (*cancelledPostProcessingSource) GetRoutines(context.Context) ([]types.RoutineMeta, error) {
+	return []types.RoutineMeta{
+		{Name: "refresh_orders", Type: "procedure"},
+		{Name: "active_users", Type: "function"},
+	}, nil
+}
+
+func TestPostProcessingReportsAllObjectsSkippedAfterCancellation(t *testing.T) {
+	o := NewOrchestrator(types.MigrationConfig{Target: types.ConnectionConfig{Type: types.PostgreSQL}}, nil, nil)
+	o.sourceAdapter = &cancelledPostProcessingSource{}
+	report := &types.MigrationReport{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	o.migrateTriggers(ctx, report)
+	o.migrateRoutines(ctx, report)
+
+	if len(report.TriggerErrors) != 2 {
+		t.Fatalf("TriggerErrors = %v, want both cancelled triggers", report.TriggerErrors)
+	}
+	for i, want := range []string{"orders_audit", "users_audit"} {
+		if !strings.Contains(report.TriggerErrors[i], want) || !strings.Contains(report.TriggerErrors[i], "因迁移取消未执行") {
+			t.Errorf("TriggerErrors[%d] = %q, want skipped trigger %q", i, report.TriggerErrors[i], want)
+		}
+	}
+	if len(report.RoutineErrors) != 2 {
+		t.Fatalf("RoutineErrors = %v, want both cancelled routines", report.RoutineErrors)
+	}
+	for i, want := range []string{"refresh_orders", "active_users"} {
+		if !strings.Contains(report.RoutineErrors[i], want) || !strings.Contains(report.RoutineErrors[i], "因迁移取消未执行") {
+			t.Errorf("RoutineErrors[%d] = %q, want skipped routine %q", i, report.RoutineErrors[i], want)
+		}
+	}
+}

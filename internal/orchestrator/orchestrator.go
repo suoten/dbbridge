@@ -1976,7 +1976,9 @@ func (o *Orchestrator) migrateTriggers(ctx context.Context, report *types.Migrat
 
 	triggers, err := o.sourceAdapter.GetTriggers(ctx)
 	if err != nil {
-		o.log("WARN", "", fmt.Sprintf("读取源库触发器失败: %v", err))
+		msg := fmt.Sprintf("读取源库触发器失败: %v", err)
+		o.log("WARN", "", msg)
+		report.TriggerErrors = append(report.TriggerErrors, msg)
 		return
 	}
 	if len(triggers) == 0 {
@@ -1987,8 +1989,13 @@ func (o *Orchestrator) migrateTriggers(ctx context.Context, report *types.Migrat
 	o.log("INFO", "", fmt.Sprintf("发现 %d 个触发器，开始转换并执行...", len(triggers)))
 
 	targetDialect := o.config.Target.Type
-	for _, trigger := range triggers {
-		if ctx.Err() != nil {
+	for i, trigger := range triggers {
+		if err := ctx.Err(); err != nil {
+			for _, pending := range triggers[i:] {
+				msg := fmt.Sprintf("触发器 %s: 因迁移取消未执行", pending.Name)
+				report.TriggerErrors = append(report.TriggerErrors, msg)
+				o.log("WARN", pending.Table, msg)
+			}
 			return
 		}
 
@@ -2021,7 +2028,9 @@ func (o *Orchestrator) migrateRoutines(ctx context.Context, report *types.Migrat
 
 	routines, err := o.sourceAdapter.GetRoutines(ctx)
 	if err != nil {
-		o.log("WARN", "", fmt.Sprintf("读取源库存储过程失败: %v", err))
+		msg := fmt.Sprintf("读取源库存储过程失败: %v", err)
+		o.log("WARN", "", msg)
+		report.RoutineErrors = append(report.RoutineErrors, msg)
 		return
 	}
 	if len(routines) == 0 {
@@ -2032,8 +2041,13 @@ func (o *Orchestrator) migrateRoutines(ctx context.Context, report *types.Migrat
 	o.log("INFO", "", fmt.Sprintf("发现 %d 个存储过程/函数，开始转换并执行...", len(routines)))
 
 	targetDialect := o.config.Target.Type
-	for _, routine := range routines {
-		if ctx.Err() != nil {
+	for i, routine := range routines {
+		if err := ctx.Err(); err != nil {
+			for _, pending := range routines[i:] {
+				msg := fmt.Sprintf("存储过程 %s: 因迁移取消未执行", pending.Name)
+				report.RoutineErrors = append(report.RoutineErrors, msg)
+				o.log("WARN", "", msg)
+			}
 			return
 		}
 
