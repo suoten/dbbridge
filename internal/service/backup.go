@@ -152,13 +152,33 @@ type RestoreResult struct {
 // RestoreAllTables 批量从备份恢复多张表
 func (s *BackupService) RestoreAllTables(ctx context.Context, config types.ConnectionConfig, backupNames []string) (result RestoreResult) {
 
-	// Validate names even when cancellation has already been requested, so
-	// malformed input remains distinguishable from work that was not started.
-	markCancelled := func(names []string) {
-		for _, name := range names {
-			if !isValidBackupName(name) {
-				result.FailedCount++
-				result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: 非法的备份表名", name))
+	// Classify malformed and duplicate input before considering cancellation,
+	// so invalid requests are never reported as work that was merely skipped.
+	duplicate := make([]bool, len(backupNames))
+	seen := make(map[string]struct{}, len(backupNames))
+	for i, name := range backupNames {
+		if !isValidBackupName(name) {
+			continue
+		}
+		if _, exists := seen[name]; exists {
+			duplicate[i] = true
+			continue
+		}
+		seen[name] = struct{}{}
+	}
+	markInvalid := func(name string, isDuplicate bool) {
+		result.FailedCount++
+		if isDuplicate {
+			result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: 重复的备份表名，本次批量恢复不会重复执行", name))
+			return
+		}
+		result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: 非法的备份表名", name))
+	}
+	markCancelled := func(names []string, start int) {
+		for offset, name := range names {
+			index := start + offset
+			if !isValidBackupName(name) || duplicate[index] {
+				markInvalid(name, duplicate[index])
 				continue
 			}
 			result.CancelledCount++
@@ -166,7 +186,7 @@ func (s *BackupService) RestoreAllTables(ctx context.Context, config types.Conne
 		}
 	}
 	if ctx.Err() != nil {
-		markCancelled(backupNames)
+		markCancelled(backupNames, 0)
 		return result
 	}
 
@@ -197,13 +217,12 @@ func (s *BackupService) RestoreAllTables(ctx context.Context, config types.Conne
 	}
 
 	for i, backupName := range backupNames {
-		if !isValidBackupName(backupName) {
-			result.FailedCount++
-			result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: 非法的备份表名", backupName))
+		if !isValidBackupName(backupName) || duplicate[i] {
+			markInvalid(backupName, duplicate[i])
 			continue
 		}
 		if ctx.Err() != nil {
-			markCancelled(backupNames[i:])
+			markCancelled(backupNames[i:], i)
 			break
 		}
 
@@ -222,7 +241,7 @@ func (s *BackupService) RestoreAllTables(ctx context.Context, config types.Conne
 			// 仅将后续尚未启动的项目标记为取消。
 			result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: %v", backupName, err))
 			if ctx.Err() != nil {
-				markCancelled(backupNames[i+1:])
+				markCancelled(backupNames[i+1:], i+1)
 				break
 			}
 		} else {
