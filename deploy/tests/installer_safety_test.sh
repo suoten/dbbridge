@@ -52,4 +52,8 @@ if ! grep -Fq 'chown -R root:root "$APP_DIR"' "${SCRIPT_DIR}/../install.sh"; the
 if grep -Fq 'ReadWritePaths=${DATA_DIR} ${LOG_DIR} ${APP_DIR}' "${SCRIPT_DIR}/../install.sh"; then echo "source service can write executable directory" >&2; exit 1; fi
 if grep -Fq 'nohup "$APP_BIN" --web' "${SCRIPT_DIR}/../install.sh"; then echo "source installer can run DBBridge as root after systemd failure" >&2; exit 1; fi
 if ! grep -Fq 'HTTP 健康检查' "${SCRIPT_DIR}/../install.sh"; then echo "source installer lacks a health-check failure path" >&2; exit 1; fi
+release_installer="${SCRIPT_DIR}/../install.sh"
+if ! grep -Fq 'if ! systemctl stop dbbridge; then' "$release_installer"; then echo "release rollback does not stop service before replacing executable" >&2; exit 1; fi
+if ! grep -Fq '拒绝覆盖正在使用的程序文件' "$release_installer"; then echo "release rollback does not fail closed while service remains active" >&2; exit 1; fi
+if ! grep -Fq '服务未通过 HTTP 健康检查，安装将回滚' "$release_installer"; then echo "release installer health failure is not wired to rollback" >&2; exit 1; fi
 echo "installer safety tests passed"

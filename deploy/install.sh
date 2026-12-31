@@ -196,7 +196,18 @@ rollback_install() {
   if [ "$ROLLBACK_ENABLED" = true ]; then
     echo -e "${RED}[ROLLBACK] 安装失败，正在恢复之前的 DBBridge 版本... ${NC}" >&2
 
-    if [ "$HAD_OLD_BIN" = true ]; then
+    # Stop the failed/new process before replacing its executable or unit.
+    # The previous active state is restored after the old files are verified.
+    if ! systemctl stop dbbridge; then
+      echo -e "${RED}[ROLLBACK] 无法停止当前 DBBridge 服务，保留现场和回滚备份。 ${NC}" >&2
+      rollback_failed=true
+    fi
+    if systemctl is-active --quiet dbbridge; then
+      echo -e "${RED}[ROLLBACK] 服务仍在运行，拒绝覆盖正在使用的程序文件。 ${NC}" >&2
+      rollback_failed=true
+    fi
+
+    if [ "$rollback_failed" = false ] && [ "$HAD_OLD_BIN" = true ]; then
       restore_tmp="$(mktemp "${INSTALL_DIR}/.dbbridge.restore.XXXXXX")"
       if [ -n "$restore_tmp" ] && cp -p "$BACKUP_BIN" "$restore_tmp" && mv -f "$restore_tmp" "${INSTALL_DIR}/dbbridge"; then
         restore_tmp=""
@@ -208,14 +219,14 @@ rollback_install() {
         echo -e "${RED}[ROLLBACK] 无法恢复旧二进制。 ${NC}" >&2
         rollback_failed=true
       fi
-    else
+    elif [ "$rollback_failed" = false ] && [ "$HAD_OLD_BIN" = false ]; then
       if ! rm -f "${INSTALL_DIR}/dbbridge"; then
         echo -e "${RED}[ROLLBACK] 无法移除本次安装的二进制。 ${NC}" >&2
         rollback_failed=true
       fi
     fi
 
-    if [ "$HAD_OLD_UNIT" = true ]; then
+    if [ "$rollback_failed" = false ] && [ "$HAD_OLD_UNIT" = true ]; then
       restore_tmp="$(mktemp /etc/systemd/system/.dbbridge.service.restore.XXXXXX)"
       if [ -n "$restore_tmp" ] && cp -p "$BACKUP_UNIT" "$restore_tmp" && mv -f "$restore_tmp" "$UNIT_FILE"; then
         restore_tmp=""
@@ -227,7 +238,7 @@ rollback_install() {
         echo -e "${RED}[ROLLBACK] 无法恢复 systemd 服务配置。 ${NC}" >&2
         rollback_failed=true
       fi
-    else
+    elif [ "$rollback_failed" = false ] && [ "$HAD_OLD_UNIT" = false ]; then
       if ! rm -f "$UNIT_FILE"; then
         echo -e "${RED}[ROLLBACK] 无法移除本次生成的 systemd 服务配置。 ${NC}" >&2
         rollback_failed=true
