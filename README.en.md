@@ -243,7 +243,7 @@ After installation:
 
 ```bash
 # Custom port
-DBBRIDGE_PORT=9000 sudo bash install.sh
+sudo env DBBRIDGE_PORT=9000 bash install.sh
 
 # Uninstall (keeps /var/lib/dbbridge and /var/log/dbbridge by default)
 sudo bash uninstall.sh
@@ -266,7 +266,7 @@ curl -fsSL <your-download-url>/install.sh | sudo bash
 Or specify the port via environment variable:
 
 ```bash
-curl -fsSL <your-download-url>/install.sh | DBBRIDGE_PORT=9000 sudo bash
+curl -fsSL <your-download-url>/install.sh | sudo env DBBRIDGE_PORT=9000 bash
 ```
 
 </details>

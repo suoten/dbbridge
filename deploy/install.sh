@@ -78,7 +78,7 @@ if command -v ss &> /dev/null; then
   if ss -tlnp | grep -q ":${LISTEN_PORT} "; then
     echo -e "${YELLOW}[WARN]${NC} 端口 ${LISTEN_PORT} 已被占用"
     echo -e "  如果是旧版 DBBridge，请先卸载: sudo bash uninstall.sh"
-    echo -e "  或修改端口: DBBRIDGE_PORT=8990 sudo bash install.sh"
+    echo -e "  或修改端口: sudo env DBBRIDGE_PORT=8990 bash install.sh"
   fi
 fi
 

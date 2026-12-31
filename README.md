@@ -249,7 +249,7 @@ sudo bash install.sh
 
 ```bash
 # 指定端口
-DBBRIDGE_PORT=9000 sudo bash install.sh
+sudo env DBBRIDGE_PORT=9000 bash install.sh
 
 # 卸载（默认保留 /var/lib/dbbridge 和 /var/log/dbbridge）
 sudo bash uninstall.sh
@@ -272,7 +272,7 @@ curl -fsSL <your-download-url>/install.sh | sudo bash
 或通过环境变量指定端口：
 
 ```bash
-curl -fsSL <your-download-url>/install.sh | DBBRIDGE_PORT=9000 sudo bash
+curl -fsSL <your-download-url>/install.sh | sudo env DBBRIDGE_PORT=9000 bash
 ```
 
 </details>
