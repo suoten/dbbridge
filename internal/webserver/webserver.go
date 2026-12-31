@@ -739,7 +739,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		if result.FailedCount > 0 || result.CancelledCount > 0 {
 			status = "partial"
 		}
-		if result.SuccessCount == 0 && result.FailedCount > 0 {
+		if result.SuccessCount == 0 && result.FailedCount > 0 && result.CancelledCount == 0 {
 			status = "failed"
 		}
 		if len(result.Warnings) > 0 && result.FailedCount == 0 && result.CancelledCount == 0 {
