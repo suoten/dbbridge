@@ -18,7 +18,7 @@ import (
 
 // Writer 并发安全的迁移日志文件写入器
 type Writer struct {
-	mu   sync.Mutex
+	mu       sync.Mutex
 	file     *os.File
 	path     string
 	writeErr error
