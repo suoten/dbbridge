@@ -192,8 +192,12 @@ func (s *BackupService) RestoreAllTables(ctx context.Context, config types.Conne
 
 	adapter, err := newAdapter(config)
 	if err != nil {
-		result.FailedCount = len(backupNames)
-		for _, name := range backupNames {
+		for i, name := range backupNames {
+			if !isValidBackupName(name) || duplicate[i] {
+				markInvalid(name, duplicate[i])
+				continue
+			}
+			result.FailedCount++
 			result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: %v", name, err))
 		}
 		return result
@@ -208,8 +212,12 @@ func (s *BackupService) RestoreAllTables(ctx context.Context, config types.Conne
 		if ctx.Err() != nil {
 			markCancelled(backupNames, 0)
 		} else {
-			result.FailedCount = len(backupNames)
-			for _, name := range backupNames {
+			for i, name := range backupNames {
+				if !isValidBackupName(name) || duplicate[i] {
+					markInvalid(name, duplicate[i])
+					continue
+				}
+				result.FailedCount++
 				result.FailedItems = append(result.FailedItems, fmt.Sprintf("%s: 连接数据库失败: %v", name, err))
 			}
 		}
