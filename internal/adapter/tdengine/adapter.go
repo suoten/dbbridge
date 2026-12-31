@@ -563,7 +563,9 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		// CREATE, another client may already have created/replaced that name.
 		// If the target exists, preserve it and both recovery copies for manual
 		// reconciliation rather than risk deleting another client's data.
-		targetNow, inspectErr := a.TableExists(context.Background(), originalName)
+		inspectCtx, inspectCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		targetNow, inspectErr := a.TableExists(inspectCtx, originalName)
+		inspectCancel()
 		if inspectErr != nil {
 			return fmt.Errorf("%w; could not inspect target %q during compensation: %v; rollback snapshot retained in %q and staged backup retained in %q", cause, originalName, inspectErr, rollbackName, stagingName)
 		}
