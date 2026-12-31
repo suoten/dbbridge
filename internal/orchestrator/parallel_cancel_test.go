@@ -167,7 +167,7 @@ func (s *inFlightSegmentSource) SegmentBoundaries(context.Context, string, []str
 }
 
 func (s *inFlightSegmentSource) ReadDataSegment(_ context.Context, _ string, _ []string, lastKeys, endKeys []any, _ int) ([]types.Row, error) {
-	if len(lastKeys) != 0 {
+	if len(lastKeys) != 0 && lastKeys[0] == endKeys[0] {
 		return nil, nil
 	}
 	return []types.Row{{"id": endKeys[0]}}, nil
