@@ -421,3 +421,24 @@ func (e *BackupDeletedError) Unwrap() error {
 	}
 	return e.Err
 }
+
+ 
+// BackupListWarning indicates that the backup list was read successfully, but
+// a subsequent cleanup step failed. The returned list remains usable.
+type BackupListWarning struct {
+	Err error
+}
+
+func (e *BackupListWarning) Error() string {
+	if e == nil || e.Err == nil {
+		return "backup list retrieved, but post-query cleanup failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *BackupListWarning) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
