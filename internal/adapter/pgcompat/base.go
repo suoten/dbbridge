@@ -1674,6 +1674,10 @@ func (a *Base) WriteData(ctx context.Context, tableName string, columns []string
 		return nil
 	}
 
+	if err := types.ValidateWriteData(columns, rows); err != nil {
+		return fmt.Errorf("%s: 无效的批量写入参数: %w", a.brand(), err)
+	}
+
 	// 预处理 time.Time 值，统一格式化为标准 datetime；同时探测二进制值
 	hasBinary := false
 	processedRows := make([][]any, len(rows))
