@@ -178,34 +178,79 @@ fi
 
 rollback_install() {
   local status="$1"
+  local rollback_failed=false
+  local restore_tmp=""
   trap - ERR
   set +e
+
   if [ "$ROLLBACK_ENABLED" = true ]; then
     echo -e "${RED}[ROLLBACK] 安装失败，正在恢复之前的 DBBridge 版本... ${NC}" >&2
+
     if [ "$HAD_OLD_BIN" = true ]; then
-      mv -f "$BACKUP_BIN" "${INSTALL_DIR}/dbbridge"
+      restore_tmp="$(mktemp "${INSTALL_DIR}/.dbbridge.restore.XXXXXX")"
+      if [ -n "$restore_tmp" ] && cp -p "$BACKUP_BIN" "$restore_tmp" && mv -f "$restore_tmp" "${INSTALL_DIR}/dbbridge"; then
+        restore_tmp=""
+        if ! "${INSTALL_DIR}/dbbridge" --version >/dev/null 2>&1; then
+          echo -e "${RED}[ROLLBACK] 旧二进制恢复后预检失败。 ${NC}" >&2
+          rollback_failed=true
+        fi
+      else
+        echo -e "${RED}[ROLLBACK] 无法恢复旧二进制。 ${NC}" >&2
+        rollback_failed=true
+      fi
     else
-      rm -f "${INSTALL_DIR}/dbbridge"
+      if ! rm -f "${INSTALL_DIR}/dbbridge"; then
+        echo -e "${RED}[ROLLBACK] 无法移除本次安装的二进制。 ${NC}" >&2
+        rollback_failed=true
+      fi
     fi
+
     if [ "$HAD_OLD_UNIT" = true ]; then
-      cp -p "$BACKUP_UNIT" "$UNIT_FILE"
+      restore_tmp="$(mktemp /etc/systemd/system/.dbbridge.service.restore.XXXXXX)"
+      if [ -n "$restore_tmp" ] && cp -p "$BACKUP_UNIT" "$restore_tmp" && mv -f "$restore_tmp" "$UNIT_FILE"; then
+        restore_tmp=""
+        if ! cmp -s "$BACKUP_UNIT" "$UNIT_FILE"; then
+          echo -e "${RED}[ROLLBACK] systemd 服务配置恢复校验失败。 ${NC}" >&2
+          rollback_failed=true
+        fi
+      else
+        echo -e "${RED}[ROLLBACK] 无法恢复 systemd 服务配置。 ${NC}" >&2
+        rollback_failed=true
+      fi
     else
-      rm -f "$UNIT_FILE"
+      if ! rm -f "$UNIT_FILE"; then
+        echo -e "${RED}[ROLLBACK] 无法移除本次生成的 systemd 服务配置。 ${NC}" >&2
+        rollback_failed=true
+      fi
     fi
-    systemctl daemon-reload
+
+    if ! systemctl daemon-reload; then
+      echo -e "${RED}[ROLLBACK] systemd daemon-reload 失败。 ${NC}" >&2
+      rollback_failed=true
+    fi
     if [ "$OLD_SERVICE_ENABLED" = true ]; then
-      systemctl enable dbbridge
+      systemctl enable dbbridge || rollback_failed=true
     else
-      systemctl disable dbbridge
+      systemctl disable dbbridge || rollback_failed=true
     fi
     if [ "$OLD_SERVICE_ACTIVE" = true ]; then
-      systemctl restart dbbridge
+      systemctl restart dbbridge || rollback_failed=true
+      systemctl is-active --quiet dbbridge || rollback_failed=true
     else
-      systemctl stop dbbridge
+      systemctl stop dbbridge || rollback_failed=true
+      if systemctl is-active --quiet dbbridge; then rollback_failed=true; fi
     fi
-    echo -e "${YELLOW}[ROLLBACK] 已尝试恢复原二进制和服务配置；请检查 systemctl status dbbridge。 ${NC}" >&2
+
+    if [ "$rollback_failed" = true ]; then
+      echo -e "${RED}[ROLLBACK] 恢复未能完整验证。保留备份文件：$BACKUP_BIN 和 $BACKUP_UNIT ${NC}" >&2
+    else
+      echo -e "${GREEN}[ROLLBACK] 已恢复旧二进制、服务配置及服务状态。 ${NC}" >&2
+      rm -f "$BACKUP_BIN" "$BACKUP_UNIT"
+    fi
   fi
-  rm -f "$STAGED_BIN" "$BACKUP_BIN" "$BACKUP_UNIT"
+
+  rm -f "$STAGED_BIN"
+  if [ -n "$restore_tmp" ]; then rm -f "$restore_tmp"; fi
   exit "$status"
 }
 trap 'rollback_install $?' ERR
