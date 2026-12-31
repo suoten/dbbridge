@@ -170,53 +170,24 @@ jobs:
       - name: Build
         run: go build ./...
 
-      - name: Validate Go formatting (web server)
+      - name: Validate Go formatting (all tracked Go files)
         shell: bash
         run: |
-          # Windows checkout may use CRLF; normalize line endings before comparing gofmt output.
-          for file in "main.go" "internal/webserver/webserver.go" "internal/webserver/security_test.go" "internal/webserver/backup_restore_test.go"; do
+          failed=0
+          while IFS= read -r -d '' file; do
             normalized="$(mktemp)"
             tr -d '\r' < "$file" > "$normalized"
-            diff="$(gofmt -d "$normalized")"
+            diff_output="$(gofmt -d "$normalized")"
             rm -f "$normalized"
-            if [[ -n "$diff" ]]; then
+            if [[ -n "$diff_output" ]]; then
               echo "Unformatted Go file: $file"
-              printf '%s\n' "$diff"
-              exit 1
+              printf '%s\n' "$diff_output"
+              failed=1
             fi
-          done
-
-      - name: Validate Go formatting (migration engine)
-        shell: bash
-        run: |
-          # Windows checkout may use CRLF; normalize line endings before comparing gofmt output.
-          for file in "internal/orchestrator/orchestrator.go" "internal/orchestrator/orchestrator_test.go" "internal/orchestrator/parallel_cancel_test.go" "internal/orchestrator/drop_target_table_test.go" "internal/orchestrator/migration_cleanup_test.go"; do
-            normalized="$(mktemp)"
-            tr -d '\r' < "$file" > "$normalized"
-            diff="$(gofmt -d "$normalized")"
-            rm -f "$normalized"
-            if [[ -n "$diff" ]]; then
-              echo "Unformatted Go file: $file"
-              printf '%s\n' "$diff"
-              exit 1
-            fi
-          done
-
-      - name: Validate Go formatting (storage and adapters)
-        shell: bash
-        run: |
-          # Windows checkout may use CRLF; normalize line endings before comparing gofmt output.
-          for file in "internal/migrationlog/writer.go" "internal/migrationlog/writer_test.go" "internal/history/store.go" "internal/history/store_security_test.go" "internal/adapter/pgcompat/base.go" "internal/adapter/pgcompat/backup_name_test.go" "internal/adapter/pgcompat/restore_state_test.go" "internal/adapter/pgcompat/backup_restore_concurrency_integration_test.go" "internal/adapter/db2/backup_name_test.go" "internal/adapter/db2/adapter.go" "internal/adapter/oracle/adapter.go" "internal/adapter/mysqlcompat/base.go" "internal/adapter/mysqlcompat/base_test.go" "internal/adapter/mysqlcompat/backup_restore_integration_test.go" "internal/adapter/redis/adapter.go" "internal/adapter/redis/backup_name_test.go" "internal/adapter/redis/backup_restore_integration_test.go" "internal/adapter/tdengine/adapter.go" "internal/adapter/tdengine/backup_name_test.go" "internal/adapter/tdengine/backup_restore_guard_test.go" "internal/adapter/sqlite/backup_restore_guard_test.go" "internal/adapter/cockroachdb/adapter.go" "internal/service/backup.go" "internal/service/backup_test.go" "pkg/adapter.go" "pkg/adapter_test.go"; do
-            normalized="$(mktemp)"
-            tr -d '\r' < "$file" > "$normalized"
-            diff="$(gofmt -d "$normalized")"
-            rm -f "$normalized"
-            if [[ -n "$diff" ]]; then
-              echo "Unformatted Go file: $file"
-              printf '%s\n' "$diff"
-              exit 1
-            fi
-          done
+          done < <(git ls-files -z -- '*.go')
+          if [[ "$failed" -ne 0 ]]; then
+            exit 1
+          fi
 
       - name: Validate Linux deployment script syntax
         if: runner.os == 'Linux'
