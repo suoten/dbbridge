@@ -194,28 +194,27 @@ type SegmentParallelReader interface {
 	ReadDataSegment(ctx context.Context, tableName string, keyColumns []string, lastKeys, endKeys []any, limit int) ([]Row, error)
 }
 
-
- // ValidateWriteData 检查关系型批量写入的列清单，避免空列或重复列生成无效/歧义 SQL。
- // 空 rows 由调用方先行作为 no-op 处理；有数据时至少需要一个有效且唯一的列名。
- func ValidateWriteData(columns []string, rows []Row) error {
- 	if len(rows) == 0 {
- 		return nil
- 	}
- 	if len(columns) == 0 {
- 		return fmt.Errorf("写入列清单不能为空")
- 	}
- 	seen := make(map[string]struct{}, len(columns))
- 	for i, column := range columns {
- 		if strings.TrimSpace(column) == "" {
- 			return fmt.Errorf("第 %d 个写入列名为空", i+1)
- 		}
- 		if _, exists := seen[column]; exists {
- 			return fmt.Errorf("写入列名重复: %q", column)
- 		}
- 		seen[column] = struct{}{}
- 	}
- 	return nil
- }
+// ValidateWriteData 检查关系型批量写入的列清单，避免空列或重复列生成无效/歧义 SQL。
+// 空 rows 由调用方先行作为 no-op 处理；有数据时至少需要一个有效且唯一的列名。
+func ValidateWriteData(columns []string, rows []Row) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	if len(columns) == 0 {
+		return fmt.Errorf("写入列清单不能为空")
+	}
+	seen := make(map[string]struct{}, len(columns))
+	for i, column := range columns {
+		if strings.TrimSpace(column) == "" {
+			return fmt.Errorf("第 %d 个写入列名为空", i+1)
+		}
+		if _, exists := seen[column]; exists {
+			return fmt.Errorf("写入列名重复: %q", column)
+		}
+		seen[column] = struct{}{}
+	}
+	return nil
+}
 
 // AdapterFactory 适配器工厂函数类型
 type AdapterFactory func() DatabaseAdapter
