@@ -9,7 +9,7 @@ package db2
 
 import (
 	"context"
-	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -358,39 +358,63 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if !strings.EqualFold(backupSchema, targetSchema) {
 		return fmt.Errorf("IBM Db2: backup table %s and restore target %s must be in the same schema", backupName, originalName)
 	}
+
+	rollbackBare := db2RollbackTableName(originalName)
+	rollbackName := rollbackBare
+	if targetSchema != "" {
+		rollbackName = targetSchema + "." + rollbackBare
+	}
+	rollbackExists, err := a.TableExists(ctx, rollbackName)
+	if err != nil {
+		return fmt.Errorf("IBM Db2: check recovery table %s failed: %w", rollbackName, err)
+	}
+
 	backupExists, err := a.TableExists(ctx, backupName)
-	if err != nil { return fmt.Errorf("IBM Db2: check backup table %s failed: %w", backupName, err) }
-	if !backupExists { return fmt.Errorf("IBM Db2: backup table %s does not exist; target %s was not changed", backupName, originalName) }
+	if err != nil {
+		return fmt.Errorf("IBM Db2: check backup table %s failed: %w", backupName, err)
+	}
+	if !backupExists {
+		if rollbackExists {
+			return fmt.Errorf("IBM Db2: backup table %s is missing but recovery table %s remains; inspect target %s before retrying or removing the recovery table", backupName, rollbackName, originalName)
+		}
+		return fmt.Errorf("IBM Db2: backup table %s does not exist; target %s was not changed", backupName, originalName)
+	}
+
 	targetExists, err := a.TableExists(ctx, originalName)
-	if err != nil { return fmt.Errorf("IBM Db2: check restore target %s failed: %w", originalName, err) }
-	rollbackName := ""
+	if err != nil {
+		return fmt.Errorf("IBM Db2: check restore target %s failed: %w", originalName, err)
+	}
+	if rollbackExists && targetExists {
+		return fmt.Errorf("IBM Db2: recovery table %s and target %s both exist; refusing to overwrite either table during recovery", rollbackName, originalName)
+	}
+
 	if targetExists {
-		var suffix [8]byte
-		if _, err := rand.Read(suffix[:]); err != nil { return fmt.Errorf("IBM Db2: generate rollback table name failed: %w", err) }
-		rollbackBare := fmt.Sprintf("DBB_RB_%x", suffix[:])
-		rollbackName = rollbackBare
-		if targetSchema != "" { rollbackName = targetSchema + "." + rollbackBare }
-		occupied, err := a.TableExists(ctx, rollbackName)
-		if err != nil { return fmt.Errorf("IBM Db2: check rollback table name %s failed: %w", rollbackName, err) }
-		if occupied { return fmt.Errorf("IBM Db2: rollback table %s already exists; refusing to overwrite it", rollbackName) }
 		if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(originalName), escapeIdent(rollbackBare))); err != nil {
 			return fmt.Errorf("IBM Db2: preserve existing target %s before restore failed: %w", originalName, err)
 		}
+		rollbackExists = true
 	}
+
 	if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(backupName), escapeIdent(qualifyBare(originalName)))); err != nil {
-		if rollbackName != "" {
+		if rollbackExists {
 			if _, restoreErr := a.db.ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(rollbackName), escapeIdent(qualifyBare(originalName)))); restoreErr != nil {
 				return fmt.Errorf("IBM Db2: promote backup %s failed: %w; restoring previous target also failed: %v; previous target remains at %s", backupName, err, restoreErr, rollbackName)
 			}
 		}
 		return fmt.Errorf("IBM Db2: promote backup %s to %s failed; previous target was preserved: %w", backupName, originalName, err)
 	}
-	if rollbackName != "" {
+
+	if rollbackExists {
 		if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(rollbackName))); err != nil {
 			return fmt.Errorf("IBM Db2: restore succeeded, but previous target cleanup failed; previous target remains at %s: %w", rollbackName, err)
 		}
 	}
 	return nil
+}
+
+func db2RollbackTableName(originalName string) string {
+	sum := sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(originalName))))
+	return fmt.Sprintf("DBB_RB_%x", sum[:8])
 }
 
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
