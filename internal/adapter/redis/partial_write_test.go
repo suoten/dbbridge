@@ -84,3 +84,26 @@ func TestRedisStoppedWriteErrorDoesNotDoubleWrapPartialWrite(t *testing.T) {
 		t.Fatalf("existing partial error should be preserved, got %v", got)
 	}
 }
+
+func TestRedisPipelinePartialWriteErrorMarksTransportFailureAsUncertain(t *testing.T) {
+	transportErr := errors.New("read: connection reset")
+	commands := []redis.Cmder{
+		redis.NewCmd(context.Background(), "SET", "one", "1"),
+		redis.NewCmd(context.Background(), "SET", "two", "2"),
+	}
+	for _, command := range commands {
+		command.SetErr(transportErr)
+	}
+
+	got := redisPipelinePartialWriteError(commands, []int{21, 22}, transportErr, 5, 12)
+	if got == nil {
+		t.Fatal("expected partial write error")
+	}
+	if got.CommittedRows != 5 || got.UncertainRows != 2 ||
+		got.NotAttemptedRows != 5 || got.TotalRows != 12 {
+		t.Fatalf("unexpected transport-failure counts: %+v", got)
+	}
+	if !errors.Is(got, transportErr) {
+		t.Fatal("partial write error should preserve the transport failure")
+	}
+}
