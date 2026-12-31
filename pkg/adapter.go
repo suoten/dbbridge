@@ -45,7 +45,7 @@ type DatabaseAdapter interface {
 	ReadData(ctx context.Context, tableName string, offset, limit int) ([]Row, error)
 	// ReadDataKeyset 基于单列主键的游标分页读取，lastKey 为上一批末行的主键值（nil 表示从头开始）
 	ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]Row, error)
-	// WriteData 批量写入（内部事务保证批次原子性）
+	// WriteData 批量写入；批次原子性取决于具体适配器及底层存储的事务能力
 	WriteData(ctx context.Context, tableName string, columns []string, rows []Row) error
 	// ExecContext 执行原始 SQL（DDL 等）
 	ExecContext(ctx context.Context, sql string) error
