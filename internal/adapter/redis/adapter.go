@@ -1116,7 +1116,7 @@ func redisPipelinePartialWriteError(commands []redis.Cmder, commandRows []int, e
 	}
 }
 
-func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []string, rows []types.Row) error {
+func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []string, rows []types.Row) (writeErr error) {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -1124,6 +1124,21 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 	commands := make([]redis.Cmder, 0, redisWritePipelineBatchSize)
 	commandRows := make([]int, 0, redisWritePipelineBatchSize)
 	processed := 0
+	defer func() {
+		if writeErr == nil || processed == 0 {
+			return
+		}
+		var partial *types.PartialWriteError
+		if errors.As(writeErr, &partial) {
+			return
+		}
+		writeErr = &types.PartialWriteError{
+			CommittedRows:    int64(processed),
+			NotAttemptedRows: int64(len(rows) - processed),
+			TotalRows:        int64(len(rows)),
+			Err:              writeErr,
+		}
+	}()
 
 	flush := func() error {
 		if len(commands) == 0 {
