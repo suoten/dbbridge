@@ -257,8 +257,8 @@ func TestClassifyOraclePromotionOutcome(t *testing.T) {
 		target, backup, rollback bool
 		want string
 	}{
-		{name: "promotion committed", target: true, backup: false, rollback: true, want: "promoted"},
-		{name: "promotion committed without old target", target: true, backup: false, want: "promoted"},
+		{name: "promotion committed after previous target was moved", target: true, backup: false, rollback: true, want: "promoted"},
+		{name: "target exists but no evidence of previous-target move", target: true, backup: false, want: "unknown"},
 		{name: "promotion failed and old target can be restored", backup: true, rollback: true, want: "restore_previous"},
 		{name: "target absent and backup retained", backup: true, want: "unknown"},
 		{name: "conflicting objects", target: true, backup: true, rollback: true, want: "unknown"},

@@ -623,7 +623,11 @@ func classifyOraclePreserveOutcome(targetExists, rollbackExists bool) string {
 }
 
 func classifyOraclePromotionOutcome(targetExists, backupExists, rollbackExists bool) string {
-	if targetExists && !backupExists {
+	// A target with no backup is not sufficient evidence of promotion: a
+	// concurrent actor could have created the target after the backup was
+	// removed. The rollback table proves that the original target was moved
+	// aside as part of this restore, so require it before reporting success.
+	if targetExists && !backupExists && rollbackExists {
 		return "promoted"
 	}
 	if !targetExists && backupExists && rollbackExists {
