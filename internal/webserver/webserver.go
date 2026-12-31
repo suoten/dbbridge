@@ -746,6 +746,9 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 			status = "warning"
 		}
 		details := fmt.Sprintf("成功 %d，失败 %d，取消 %d", result.SuccessCount, result.FailedCount, result.CancelledCount)
+		if len(result.RestoredItems) > 0 {
+			details += "；恢复明细: " + strings.Join(result.RestoredItems, "；")
+		}
 		if len(result.Warnings) > 0 {
 			details += "；警告: " + strings.Join(result.Warnings, "；")
 		}
