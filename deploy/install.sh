@@ -151,15 +151,33 @@ mkdir -p "${INSTALL_DIR}"
 echo -e "${GREEN}[3/7]${NC} 预检并安装二进制文件"
 
 # Stage on the same filesystem as the live executable so mv is atomic.
-STAGED_BIN="$(mktemp "${INSTALL_DIR}/.dbbridge.new.XXXXXX")"
-BACKUP_BIN="$(mktemp "${INSTALL_DIR}/.dbbridge.old.XXXXXX")"
-BACKUP_UNIT="$(mktemp /etc/systemd/system/.dbbridge.service.old.XXXXXX)"
+# Install a lightweight cleanup trap before creating temporary files or copying
+# rollback snapshots. At this point the live binary and unit are untouched, so
+# an incomplete snapshot must never enter the full restore path.
+STAGED_BIN=""
+BACKUP_BIN=""
+BACKUP_UNIT=""
 UNIT_FILE="/etc/systemd/system/dbbridge.service"
 HAD_OLD_BIN=false
 HAD_OLD_UNIT=false
 OLD_SERVICE_ACTIVE=false
 OLD_SERVICE_ENABLED=false
 ROLLBACK_ENABLED=true
+
+cleanup_early_install_failure() {
+  local status="$1"
+  trap - ERR
+  set +e
+  [ -z "$STAGED_BIN" ] || rm -f -- "$STAGED_BIN"
+  [ -z "$BACKUP_BIN" ] || rm -f -- "$BACKUP_BIN"
+  [ -z "$BACKUP_UNIT" ] || rm -f -- "$BACKUP_UNIT"
+  exit "$status"
+}
+trap 'cleanup_early_install_failure $?' ERR
+
+STAGED_BIN="$(mktemp "${INSTALL_DIR}/.dbbridge.new.XXXXXX")"
+BACKUP_BIN="$(mktemp "${INSTALL_DIR}/.dbbridge.old.XXXXXX")"
+BACKUP_UNIT="$(mktemp /etc/systemd/system/.dbbridge.service.old.XXXXXX)"
 
 if [ -f "${INSTALL_DIR}/dbbridge" ]; then
   cp -p "${INSTALL_DIR}/dbbridge" "$BACKUP_BIN"
@@ -259,8 +277,10 @@ rollback_install() {
     fi
   fi
 
-  rm -f "$STAGED_BIN"
-  if [ -n "$restore_tmp" ]; then rm -f "$restore_tmp"; fi
+  [ -z "$STAGED_BIN" ] || rm -f -- "$STAGED_BIN"
+  [ -z "$BACKUP_BIN" ] || { [ "$rollback_failed" = true ] || rm -f -- "$BACKUP_BIN"; }
+  [ -z "$BACKUP_UNIT" ] || { [ "$rollback_failed" = true ] || rm -f -- "$BACKUP_UNIT"; }
+  if [ -n "$restore_tmp" ]; then rm -f -- "$restore_tmp"; fi
   exit "$status"
 }
 trap 'rollback_install $?' ERR
