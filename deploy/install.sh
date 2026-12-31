@@ -208,7 +208,13 @@ mkdir -p "$LOG_DIR"
 if ! id "$APP_USER" >/dev/null 2>&1; then
   useradd --system --home-dir "$DATA_DIR" --create-home --shell /usr/sbin/nologin "$APP_USER"
 fi
-chown -R "$APP_USER:$APP_USER" "$INSTALL_DIR" "$DATA_DIR" "$LOG_DIR"
+# Keep executable code and deployment assets owned by root. The service account
+# only needs write access to its application data and log directories.
+chown root:root "$INSTALL_DIR"
+chmod 755 "$INSTALL_DIR"
+chown root:root "${INSTALL_DIR}/dbbridge"
+chmod 755 "${INSTALL_DIR}/dbbridge"
+chown -R "$APP_USER:$APP_USER" "$DATA_DIR" "$LOG_DIR"
 chmod 750 "$DATA_DIR" "$LOG_DIR"
 
 # ── 安装 systemd 服务 ─────────────────────────────────────────
@@ -277,7 +283,7 @@ NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=${DATA_DIR} ${LOG_DIR} ${INSTALL_DIR}
+ReadWritePaths=${DATA_DIR} ${LOG_DIR}
 
 # 日志
 StandardOutput=append:${LOG_DIR}/dbbridge.log
