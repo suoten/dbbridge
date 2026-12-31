@@ -213,7 +213,7 @@ func TestOracleRollbackTableNameIsStableAndOracleSafe(t *testing.T) {
 	if len(first) > 30 {
 		t.Fatalf("rollback name exceeds Oracle's 30-byte identifier limit: %q (%d)", first, len(first))
 	}
-	if !strings.HasPrefix(first, "DBB_RB_") {
+	if !strings.HasPrefix(first, "DBB_RC_") {
 		t.Fatalf("unexpected rollback name prefix: %q", first)
 	}
 	if first == oracleRollbackTableName("sales.customers") {
