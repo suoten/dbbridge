@@ -305,7 +305,6 @@ func (a *committedCleanupRestoreAdapter) RestoreFromBackup(context.Context, stri
 	return &types.RestoreCommittedError{Err: errors.New("foreign key pragma cleanup failed")}
 }
 
-
 func TestRestoreAllTablesRejectsDuplicateBackupNames(t *testing.T) {
 	const testType types.DatabaseType = "backup-duplicate-name-test"
 	adapter := &committedCleanupRestoreAdapter{restoreOK: true}
