@@ -338,8 +338,10 @@ start_service() {
     done
 
     journalctl -u dbbridge -n 30 --no-pager 2>/dev/null || true
-    systemctl stop dbbridge 2>/dev/null || true
-    fatal "DBBridge 未能通过 HTTP 健康检查。已停止不健康服务，且未降级为 root 进程。请检查日志: $LOG_FILE"
+    if ! dbbridge_stop_service_safely dbbridge; then
+        fatal "DBBridge 未通过 HTTP 健康检查，且无法确认服务已停止。请立即检查 systemctl status dbbridge 和日志: $LOG_FILE"
+    fi
+    fatal "DBBridge 未能通过 HTTP 健康检查。已确认停止不健康服务，且未降级为 root 进程。请检查日志: $LOG_FILE"
 }
 
 
@@ -434,10 +436,21 @@ case "${1:-}" in
             exit 1
         fi
         echo -e "${YELLOW}卸载 DBBridge...${NC}"
-        systemctl stop dbbridge 2>/dev/null || true
-        systemctl disable dbbridge 2>/dev/null || true
-        rm -f /etc/systemd/system/dbbridge.service
-        systemctl daemon-reload 2>/dev/null
+        if ! dbbridge_stop_service_safely dbbridge; then
+            fatal "无法确认 DBBridge 服务已停止，拒绝删除程序文件。"
+        fi
+        if ! systemctl disable dbbridge; then
+            fatal "无法禁用 DBBridge 服务，拒绝继续卸载。"
+        fi
+        if systemctl is-enabled --quiet dbbridge; then
+            fatal "DBBridge 服务仍处于 enabled 状态，拒绝继续卸载。"
+        fi
+        if ! rm -f /etc/systemd/system/dbbridge.service; then
+            fatal "无法删除 DBBridge systemd unit，程序文件已保留。"
+        fi
+        if ! systemctl daemon-reload; then
+            fatal "systemd daemon-reload 失败，程序文件已保留，请手动检查。"
+        fi
         rm -rf "$APP_DIR" "$LOG_DIR"
         rm -f "$PID_FILE"
         userdel "$APP_USER" 2>/dev/null || true

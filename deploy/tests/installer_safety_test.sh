@@ -69,6 +69,9 @@ if ! grep -Fq 'chown -R root:root "$APP_DIR"' "${SCRIPT_DIR}/../install.sh"; the
 if grep -Fq 'ReadWritePaths=${DATA_DIR} ${LOG_DIR} ${APP_DIR}' "${SCRIPT_DIR}/../install.sh"; then echo "source service can write executable directory" >&2; exit 1; fi
 if grep -Fq 'nohup "$APP_BIN" --web' "${SCRIPT_DIR}/../install.sh"; then echo "source installer can run DBBridge as root after systemd failure" >&2; exit 1; fi
 if ! grep -Fq 'HTTP 健康检查' "${SCRIPT_DIR}/../install.sh"; then echo "source installer lacks a health-check failure path" >&2; exit 1; fi
+source_installer="${SCRIPT_DIR}/../install.sh"
+if ! grep -Fq 'dbbridge_stop_service_safely dbbridge' "$source_installer"; then echo "source installer does not verify stop after failed health check" >&2; exit 1; fi
+if ! grep -Fq '无法禁用 DBBridge 服务' "$source_installer"; then echo "source uninstaller ignores disable failure" >&2; exit 1; fi
 release_installer="${SCRIPT_DIR}/install.sh"
 if ! grep -Fq 'dbbridge_stop_service_safely dbbridge' "$release_installer"; then echo "release installer does not verify service stop before restarting" >&2; exit 1; fi
 if ! grep -Fq '拒绝覆盖正在使用的程序文件' "$release_installer"; then echo "release rollback does not fail closed while service remains active" >&2; exit 1; fi
