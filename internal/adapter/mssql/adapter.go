@@ -648,7 +648,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 			switch {
 			case !backupNow && targetNow:
 				return nil // The backup was promoted; the commit took effect.
-			case backupNow == true && targetNow == targetCount > 0:
+			case backupNow && targetNow == (targetCount > 0):
 				return fmt.Errorf("MSSQL: commit restore transaction failed and the original pre-commit state is still visible (backup %s exists, target %s exists=%t); restore was not committed and may be retried: %w", backupName, originalName, targetNow, err)
 			}
 		}
