@@ -152,7 +152,6 @@ func TestMigrateTableParallelReturnsSuccessfullyWrittenRowsOnFailure(t *testing.
 	}
 }
 
-
 // inFlightSegmentSource makes both disjoint segments produce one batch so the
 // target can deterministically exercise a sibling write already in flight.
 type inFlightSegmentSource struct {
