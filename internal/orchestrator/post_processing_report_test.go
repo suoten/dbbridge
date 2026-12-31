@@ -123,7 +123,7 @@ func TestMigrateEnumTypesReportsSourceReadFailureAsWarning(t *testing.T) {
 	o := &Orchestrator{
 		sourceAdapter: &enumReportSource{err: readErr},
 		targetAdapter: &enumReportTarget{},
-		activeReport: report,
+		activeReport:  report,
 	}
 	o.migrateEnumTypes(context.Background(), []string{"orders"})
 
