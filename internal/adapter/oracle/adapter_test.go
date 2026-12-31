@@ -231,3 +231,23 @@ func TestValidateOracleRecoveryTableAvailable(t *testing.T) {
 	}
 }
 
+func TestNewOracleBackupTableNameIsUniqueAndOracleSafe(t *testing.T) {
+	first, err := newOracleBackupTableName("sales.orders")
+	if err != nil {
+		t.Fatalf("generate backup name: %v", err)
+	}
+	second, err := newOracleBackupTableName("sales.orders")
+	if err != nil {
+		t.Fatalf("generate second backup name: %v", err)
+	}
+	if first == second {
+		t.Fatalf("backup names unexpectedly collided: %q", first)
+	}
+	if len(first) > 30 || len(second) > 30 {
+		t.Fatalf("backup name exceeds Oracle's 30-byte limit: %q, %q", first, second)
+	}
+	if !strings.HasPrefix(first, "DBB_") || !strings.HasPrefix(second, "DBB_") {
+		t.Fatalf("unexpected backup name format: %q, %q", first, second)
+	}
+}
+
