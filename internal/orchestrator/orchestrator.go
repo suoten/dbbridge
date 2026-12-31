@@ -45,6 +45,7 @@ type Orchestrator struct {
 	tableReports map[int]types.TableReport // 按表序号保存，保证报告顺序稳定
 	pendingFKs   []pendingFK               // 延后添加的外键（数据迁完后统一补建）
 	logFile      *migrationlog.Writer      // 本地日志文件（可能为 nil：创建失败时降级）
+	activeReport *types.MigrationReport      // 当前运行报告；由 mu 保护，供并发 worker 记录结构化警告
 
 	// Schema 映射：compiledRules 在 Run 启动阶段预编译，之后只读（并发 worker 安全）
 	compiledRules []compiledSchemaRule
@@ -397,6 +398,14 @@ func (o *Orchestrator) Run(ctx context.Context) (*types.MigrationReport, error) 
 	report := &types.MigrationReport{
 		StartTime: o.startTime.Format("2006-01-02 15:04:05"),
 	}
+	o.mu.Lock()
+	o.activeReport = report
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		o.activeReport = nil
+		o.mu.Unlock()
+	}()
 
 	// 本地日志文件：完整记录本次迁移所有日志（含失败详情），便于事后查看与复制。
 	// 创建失败仅告警降级，不阻塞迁移。
@@ -1551,6 +1560,19 @@ func parallelMigrationError(err error, processed int64) error {
 	return fmt.Errorf("%w (已确认处理 %d 行)", err, processed)
 }
 
+// recordMigrationWarning 将非致命但会影响目标库完整性/后续写入的警告写入结构化报告。
+func (o *Orchestrator) recordMigrationWarning(tableName, message string) {
+	warning := message
+	if tableName != "" {
+		warning = tableName + ": " + warning
+	}
+	o.mu.Lock()
+	if o.activeReport != nil {
+		o.activeReport.Warnings = append(o.activeReport.Warnings, warning)
+	}
+	o.mu.Unlock()
+}
+
 // finalizeTableData 数据迁移完成后的公共收尾：延后索引创建 + 自增序列修复。
 // 并行分段路径与串行流水线路径共用。
 func (o *Orchestrator) finalizeTableData(ctx context.Context, tableName, targetName string,
@@ -1561,7 +1583,9 @@ func (o *Orchestrator) finalizeTableData(ctx context.Context, tableName, targetN
 		o.log("INFO", tableName, fmt.Sprintf("开始创建 %d 个延后索引...", len(deferredIndexDDLs)))
 		for _, stmt := range deferredIndexDDLs {
 			if err := o.targetAdapter.ExecContext(ctx, stmt); err != nil {
-				o.log("WARN", tableName, fmt.Sprintf("创建延后索引失败（数据已迁移，可手动补建）: %v (SQL: %s)", err, truncate(stmt, 200)))
+				message := fmt.Sprintf("创建延后索引失败（数据已迁移，可手动补建）: %v (SQL: %s)", err, truncate(stmt, 200))
+				o.recordMigrationWarning(tableName, message)
+				o.log("WARN", tableName, message)
 			}
 		}
 		o.log("INFO", tableName, "延后索引创建完成")
@@ -1571,7 +1595,9 @@ func (o *Orchestrator) finalizeTableData(ctx context.Context, tableName, targetN
 	// 不修复的话目标库下一条自动 INSERT 会主键冲突。失败只告警不阻断迁移结果。
 	if fixer, ok := o.targetAdapter.(types.SequenceFixer); ok {
 		if err := fixer.FixAutoIncrementSequences(ctx, targetName, schema.Columns); err != nil {
-			o.log("WARN", tableName, fmt.Sprintf("自增序列修复失败（后续 INSERT 可能主键冲突）: %v", err))
+			message := fmt.Sprintf("自增序列修复失败（后续 INSERT 可能主键冲突）: %v", err)
+			o.recordMigrationWarning(tableName, message)
+			o.log("WARN", tableName, message)
 		} else {
 			o.log("INFO", tableName, "自增序列已重置到当前最大值")
 		}
@@ -1581,7 +1607,9 @@ func (o *Orchestrator) finalizeTableData(ctx context.Context, tableName, targetN
 	// 都依赖 pg_class.reltuples——COPY 大量数据后统计信息是旧的，不更新会导致
 	// 校验的估算比对全部回退精确 COUNT（慢）甚至误报不一致。失败仅告警。
 	if err := o.targetAdapter.ExecContext(ctx, fmt.Sprintf(`ANALYZE %s`, targetName)); err != nil {
-		o.log("WARN", tableName, fmt.Sprintf("更新目标表统计信息失败（不影响迁移结果，可手动 ANALYZE）: %v", err))
+		message := fmt.Sprintf("更新目标表统计信息失败（不影响迁移结果，可手动 ANALYZE）: %v", err)
+		o.recordMigrationWarning(tableName, message)
+		o.log("WARN", tableName, message)
 	} else {
 		o.log("INFO", tableName, "目标表统计信息已更新（ANALYZE）")
 	}

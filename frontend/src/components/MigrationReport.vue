@@ -60,6 +60,7 @@ interface MigrationReport {
   pluginErrors?: string[]
   logFile?: string
   cleanupWarnings?: string[]
+  warnings?: string[]
   fkErrors?: string[]
   error?: string
 }
@@ -206,6 +207,20 @@ function getStatus(s: string) {
       </div>
       <div class="error-list">
         <div class="error-item" v-for="(warning, i) in report.cleanupWarnings" :key="'cleanup-' + i">
+          <AlertCircle :size="12" />
+          <span>{{ warning }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- ====== Migration Warnings ====== -->
+    <div class="details-section" v-if="report.warnings && report.warnings.length > 0">
+      <div class="details-header">
+        <AlertCircle :size="16" />
+        <span>迁移警告（需要关注）</span>
+      </div>
+      <div class="error-list">
+        <div class="error-item" v-for="(warning, i) in report.warnings" :key="'warning-' + i">
           <AlertCircle :size="12" />
           <span>{{ warning }}</span>
         </div>
