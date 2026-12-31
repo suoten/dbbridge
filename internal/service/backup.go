@@ -238,14 +238,24 @@ func (s *BackupService) DeleteBackup(ctx context.Context, config types.Connectio
 	if err != nil {
 		return err
 	}
+	deleted := false
 	defer func() {
 		if closeErr := adapter.Close(); closeErr != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("关闭备份清理数据库连接失败: %w", closeErr))
+			closeErr = fmt.Errorf("关闭备份清理数据库连接失败: %w", closeErr)
+			if deleted {
+				retErr = &types.BackupDeletedError{Err: errors.Join(retErr, closeErr)}
+			} else {
+				retErr = errors.Join(retErr, closeErr)
+			}
 		}
 	}()
 
 	if err := adapter.Connect(ctx, config); err != nil {
 		return err
 	}
-	return adapter.DropBackup(ctx, backupName)
+	if err := adapter.DropBackup(ctx, backupName); err != nil {
+		return err
+	}
+	deleted = true
+	return nil
 }
