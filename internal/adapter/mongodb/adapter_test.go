@@ -45,6 +45,35 @@ func TestMongoIndexDocumentValuePreservesCompoundKeyOrder(t *testing.T) {
 	}
 }
 
+func TestValidateMongoIndexOptions(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		index bson.D
+		wantErr bool
+	}{
+		{name: "supported options", index: bson.D{
+			{Key: "v", Value: int32(2)}, {Key: "name", Value: "tenant_created"},
+			{Key: "ns", Value: "db.events"}, {Key: "key", Value: bson.D{{Key: "tenant", Value: int32(1)}}},
+			{Key: "unique", Value: true}, {Key: "partialFilterExpression", Value: bson.D{{Key: "active", Value: true}}},
+		}},
+		{name: "unsupported text weights", index: bson.D{
+			{Key: "name", Value: "text_idx"}, {Key: "key", Value: bson.D{{Key: "_fts", Value: "text"}}},
+			{Key: "weights", Value: bson.D{{Key: "description", Value: int32(1)}}},
+		}, wantErr: true},
+		{name: "unsupported wildcard projection", index: bson.D{
+			{Key: "name", Value: "wildcard_idx"}, {Key: "key", Value: bson.D{{Key: "$**", Value: int32(1)}}},
+			{Key: "wildcardProjection", Value: bson.D{{Key: "secret", Value: int32(0)}}},
+		}, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateMongoIndexOptions(tt.index)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validateMongoIndexOptions() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestMongoIndexDocumentValueMissingField(t *testing.T) {
 	if value, ok := mongoIndexDocumentValue(bson.D{{Key: "name", Value: "idx"}}, "key"); ok {
 		t.Fatalf("unexpected key value %v", value)
