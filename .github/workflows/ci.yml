@@ -13,6 +13,31 @@ permissions:
   contents: read
 
 jobs:
+  mongodb-integration:
+    name: MongoDB Backup/Restore Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      mongodb:
+        image: mongo:8.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ ping: 1 }).ok'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+      - name: Test MongoDB backup and restore against a real server
+        env:
+          DBBRIDGE_TEST_MONGO_URI: mongodb://127.0.0.1:27017
+        run: go test ./internal/adapter/mongodb -run "^TestMongoBackupRestoreRenameIntegration$" -v -timeout 2m
+
 
   redis-integration:
     name: Redis Backup/Restore Integration
