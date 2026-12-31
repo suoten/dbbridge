@@ -347,3 +347,33 @@ func TestReadDataPreservesBlobAndGetTriggers(t *testing.T) {
 		t.Fatalf("触发器读取结果异常: %+v", triggers)
 	}
 }
+
+
+func TestWriteDataRejectsInvalidColumnLists(t *testing.T) {
+	a := newTestAdapter(t)
+	if err := a.ExecContext(context.Background(), "CREATE TABLE write_validation (id INTEGER, value TEXT)"); err != nil {
+		t.Fatalf("创建测试表失败: %v", err)
+	}
+	rows := []types.Row{{"id": int64(1), "value": "one"}}
+	for _, tc := range []struct {
+		name    string
+		columns []string
+	}{
+		{name: "empty", columns: nil},
+		{name: "duplicate", columns: []string{"id", "id"}},
+		{name: "blank", columns: []string{"id", " "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := a.WriteData(context.Background(), "write_validation", tc.columns, rows); err == nil {
+				t.Fatal("WriteData() error = nil, want invalid column list error")
+			}
+		})
+	}
+	count, err := a.GetRowCount(context.Background(), "write_validation")
+	if err != nil {
+		t.Fatalf("读取测试表行数失败: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("无效写入后行数 = %d, want 0", count)
+	}
+}
