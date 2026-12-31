@@ -934,6 +934,19 @@ type indexedTable struct {
 	target string // 目标限定表名（未配置映射时与源表名相同）
 }
 
+// sourceRowCount 获取源表行数用于进度估算。统计失败不阻断数据迁移，
+// 但必须在报告中明确提示进度总量未知，避免用户把 0 行误认为真实统计结果。
+func (o *Orchestrator) sourceRowCount(ctx context.Context, tableName string) int64 {
+	count, err := o.sourceAdapter.GetRowCount(ctx, tableName)
+	if err != nil {
+		message := fmt.Sprintf("获取源表行数失败，迁移仍将继续但进度估算不可用: %v", err)
+		o.recordMigrationWarning(tableName, message)
+		o.log("WARN", tableName, message)
+		return 0
+	}
+	return count
+}
+
 // migrateTable 迁移单张表，返回迁移的行数。
 // tableName 为源表名（源库读侧），targetName 为目标限定表名（目标库写侧）。
 // 表迁移在并行 worker 中执行，因此 schema 解析必须无状态：
@@ -1112,7 +1125,7 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 		}
 
 		// 获取总行数（失败不阻塞，仅影响进度百分比）
-		totalRows, _ := o.sourceAdapter.GetRowCount(ctx, tableName)
+		totalRows := o.sourceRowCount(ctx, tableName)
 		o.log("INFO", tableName, fmt.Sprintf("开始迁移数据, 总行数: %d", totalRows))
 
 		batchSize, hasLOB := effectiveBatchSize(o.config, schema)
