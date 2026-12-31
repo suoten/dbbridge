@@ -57,6 +57,7 @@ jobs:
           cp README.md "$package_dir/README.md"
           cp deploy/install.sh "$package_dir/install.sh"
           cp deploy/uninstall.sh "$package_dir/uninstall.sh"
+          cp deploy/safety.sh "$package_dir/safety.sh"
           cp deploy/baota-proxy.sh "$package_dir/baota-proxy.sh"
           cp deploy/baota-nginx.conf "$package_dir/baota-nginx.conf"
           chmod +x "$package_dir/dbbridge" "$package_dir/"*.sh

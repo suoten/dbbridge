@@ -49,15 +49,9 @@ if [ "$EUID" -ne 0 ]; then
 fi
 
 # Serialize installs so two upgrades cannot overwrite each other.
-if ! command -v flock >/dev/null 2>&1; then
-  echo -e "${RED}缺少 flock 命令，无法安全执行安装。请安装 util-linux。 ${NC}" >&2
-  exit 1
-fi
-exec 9>/run/lock/dbbridge-install.lock
-if ! flock -n 9; then
-  echo -e "${RED}另一个 DBBridge 安装/升级任务正在执行，请稍后重试。 ${NC}" >&2
-  exit 1
-fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/safety.sh"
+if ! dbbridge_acquire_operation_lock /run/lock/dbbridge-install.lock; then exit 1; fi
 
 # Check managed paths only after acquiring the shared install/uninstall lock,
 # so no cooperating DBBridge operation can replace them between validation
@@ -66,16 +60,7 @@ fi
 # These locations contain executable code, persistent data, logs, and the
 # systemd unit; silently following a pre-existing link could modify unrelated
 # files outside DBBridge's installation boundaries.
-for managed_path in "$INSTALL_DIR" "$DATA_DIR" "$LOG_DIR" "/etc/systemd/system/dbbridge.service"; do
-  if [ -L "$managed_path" ]; then
-    echo -e "${RED}拒绝安装：受管理路径是符号链接: $managed_path${NC}" >&2
-    exit 1
-  fi
-done
-if [ -e "${INSTALL_DIR}/dbbridge" ] && [ ! -f "${INSTALL_DIR}/dbbridge" ]; then
-  echo -e "${RED}拒绝安装：现有程序路径不是普通文件: ${INSTALL_DIR}/dbbridge${NC}" >&2
-  exit 1
-fi
+if ! dbbridge_validate_managed_paths "$INSTALL_DIR" "$DATA_DIR" "$LOG_DIR" "/etc/systemd/system/dbbridge.service"; then exit 1; fi
 
 
 # Require an HTTP client before changing the existing installation.

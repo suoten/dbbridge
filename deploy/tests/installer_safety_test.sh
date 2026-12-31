@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${SCRIPT_DIR}/safety.sh"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+install_dir="${tmp}/install"; data_dir="${tmp}/data"; log_dir="${tmp}/logs"; unit_file="${tmp}/systemd/dbbridge.service"
+mkdir -p "$install_dir" "$data_dir" "$log_dir" "$(dirname "$unit_file")" "${tmp}/outside"
+dbbridge_validate_managed_paths "$install_dir" "$data_dir" "$log_dir" "$unit_file"
+printf 'ok\n' > "${install_dir}/dbbridge"
+dbbridge_validate_managed_paths "$install_dir" "$data_dir" "$log_dir" "$unit_file"
+rm "${install_dir}/dbbridge"
+ln -s "${tmp}/outside" "${install_dir}/dbbridge"
+if dbbridge_validate_managed_paths "$install_dir" "$data_dir" "$log_dir" "$unit_file"; then echo "binary symlink accepted" >&2; exit 1; fi
+rm "${install_dir}/dbbridge"
+ln -s "${tmp}/outside" "$data_dir"
+if dbbridge_validate_managed_paths "$install_dir" "$data_dir" "$log_dir" "$unit_file"; then echo "data symlink accepted" >&2; exit 1; fi
+rm "$data_dir"
+touch "$unit_file"
+dbbridge_validate_managed_paths "$install_dir" "$data_dir" "$log_dir" "$unit_file"
+rm "$unit_file"
+ln -s "${tmp}/outside" "$unit_file"
+if dbbridge_validate_managed_paths "$install_dir" "$data_dir" "$log_dir" "$unit_file"; then echo "unit symlink accepted" >&2; exit 1; fi
+lock_file="${tmp}/operation.lock"
+( dbbridge_acquire_operation_lock "$lock_file"; sleep 2 ) &
+holder=$!
+sleep 0.2
+if dbbridge_acquire_operation_lock "$lock_file"; then echo "concurrent lock accepted" >&2; kill "$holder" 2>/dev/null || true; exit 1; fi
+wait "$holder"
+echo "installer safety tests passed"
