@@ -56,4 +56,8 @@ release_installer="${SCRIPT_DIR}/../install.sh"
 if ! grep -Fq 'if ! systemctl stop dbbridge; then' "$release_installer"; then echo "release rollback does not stop service before replacing executable" >&2; exit 1; fi
 if ! grep -Fq '拒绝覆盖正在使用的程序文件' "$release_installer"; then echo "release rollback does not fail closed while service remains active" >&2; exit 1; fi
 if ! grep -Fq '服务未通过 HTTP 健康检查，安装将回滚' "$release_installer"; then echo "release installer health failure is not wired to rollback" >&2; exit 1; fi
+uninstaller="${SCRIPT_DIR}/../uninstall.sh"
+if ! grep -Fq 'if ! systemctl stop dbbridge; then' "$uninstaller"; then echo "uninstaller ignores service stop failure" >&2; exit 1; fi
+if ! grep -Fq 'if systemctl is-active --quiet dbbridge; then' "$uninstaller"; then echo "uninstaller does not verify service stopped" >&2; exit 1; fi
+if ! grep -Fq 'if ! systemctl disable dbbridge; then' "$uninstaller"; then echo "uninstaller ignores disable failure" >&2; exit 1; fi
 echo "installer safety tests passed"

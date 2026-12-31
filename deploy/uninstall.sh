@@ -40,13 +40,26 @@ fi
 
 # ── 停止并禁用服务 ────────────────────────────────────────────
 echo -e "${GREEN}[1/4]${NC} 停止服务..."
-systemctl stop dbbridge 2>/dev/null || true
-systemctl disable dbbridge 2>/dev/null || true
+if ! systemctl stop dbbridge; then
+  echo -e "${RED}无法确认 DBBridge 服务已停止，拒绝删除程序文件。${NC}" >&2
+  exit 1
+fi
+if systemctl is-active --quiet dbbridge; then
+  echo -e "${RED}DBBridge 服务仍在运行，拒绝删除程序文件。${NC}" >&2
+  exit 1
+fi
+if ! systemctl disable dbbridge; then
+  echo -e "${RED}无法禁用 DBBridge 服务，拒绝继续卸载。${NC}" >&2
+  exit 1
+fi
 
 # ── 删除 systemd 服务文件 ─────────────────────────────────────
 echo -e "${GREEN}[2/4]${NC} 删除 systemd 服务..."
 rm -f /etc/systemd/system/dbbridge.service
-systemctl daemon-reload
+if ! systemctl daemon-reload; then
+  echo -e "${RED}systemd daemon-reload 失败。程序文件和数据目录暂时保留，请手动检查。${NC}" >&2
+  exit 1
+fi
 
 # ── 删除程序文件 ──────────────────────────────────────────────
 echo -e "${GREEN}[3/4]${NC} 删除程序文件..."
