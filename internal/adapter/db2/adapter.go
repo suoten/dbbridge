@@ -403,7 +403,10 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 			_, restoreErr := a.db.ExecContext(restoreCtx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(rollbackName), escapeIdent(qualifyBare(originalName))))
 			cancel()
 			if restoreErr != nil {
-				return fmt.Errorf("IBM Db2: promote backup %s failed: %w; restoring previous target also failed: %v; previous target remains at %s", backupName, err, restoreErr, rollbackName)
+				return errors.Join(
+					fmt.Errorf("IBM Db2: promote backup %s failed: %w", backupName, err),
+					fmt.Errorf("IBM Db2: restoring previous target also failed: %w; previous target remains at %s", restoreErr, rollbackName),
+				)
 			}
 		}
 		return fmt.Errorf("IBM Db2: promote backup %s to %s failed; previous target was preserved: %w", backupName, originalName, err)
