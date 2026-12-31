@@ -51,3 +51,16 @@ func TestBuildPhysicalRowIDQueryUsesRID(t *testing.T) {
 		})
 	}
 }
+
+func TestDb2RollbackTableNameIsStable(t *testing.T) {
+	first := db2RollbackTableName("sales.orders")
+	if first != db2RollbackTableName("SALES.ORDERS") {
+		t.Fatalf("rollback name must be stable across identifier case: %q vs %q", first, db2RollbackTableName("SALES.ORDERS"))
+	}
+	if !strings.HasPrefix(first, "DBB_RB_") {
+		t.Fatalf("unexpected rollback name prefix: %q", first)
+	}
+	if first == db2RollbackTableName("sales.customers") {
+		t.Fatal("different targets must have different rollback names")
+	}
+}
