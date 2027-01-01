@@ -372,3 +372,64 @@ func TestInstallConnectionPoolRejectsReplacementWhenSnapshotCleanupFails(t *test
 		t.Fatalf("replacement pool should remain caller-owned and usable: %v", err)
 	}
 }
+
+
+type connectionPoolCloseErrorDriver struct{}
+type connectionPoolCloseErrorConn struct{}
+
+var (
+	connectionPoolCloseFailure       = errors.New("connection pool driver close failure")
+	registerConnectionPoolCloseError sync.Once
+)
+
+func (connectionPoolCloseErrorDriver) Open(string) (driver.Conn, error) {
+	return connectionPoolCloseErrorConn{}, nil
+}
+func (connectionPoolCloseErrorConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("Prepare is not supported")
+}
+func (connectionPoolCloseErrorConn) Close() error {
+	return connectionPoolCloseFailure
+}
+func (connectionPoolCloseErrorConn) Begin() (driver.Tx, error) {
+	return lifecycleTestTx{}, nil
+}
+
+func TestInstallConnectionPoolRejectsReplacementWhenOldPoolCloseFails(t *testing.T) {
+	registerConnectionPoolCloseError.Do(func() {
+		sql.Register("pgcompat-pool-close-error", connectionPoolCloseErrorDriver{})
+	})
+	oldDB, err := sql.Open("pgcompat-pool-close-error", "")
+	if err != nil {
+		t.Fatalf("open old connection pool: %v", err)
+	}
+	oldDB.SetMaxIdleConns(1)
+	t.Cleanup(func() { _ = oldDB.Close() })
+	conn, err := oldDB.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("acquire old connection: %v", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("return old connection to pool: %v", err)
+	}
+
+	newDB := openLifecycleTestDB(t)
+	adapter := New("postgres")
+	adapter.db = oldDB
+
+	adapter.snapshotMu.Lock()
+	err = adapter.installConnectionPool(newDB)
+	adapter.snapshotMu.Unlock()
+	if !errors.Is(err, connectionPoolCloseFailure) {
+		t.Fatalf("replacement error = %v, want old pool close failure", err)
+	}
+	if adapter.db != nil || !adapter.closed {
+		t.Fatal("adapter must remain closed without an active pool when old pool close fails")
+	}
+	if err := oldDB.Ping(); err == nil {
+		t.Fatal("old connection pool remained usable after failed close")
+	}
+	if err := newDB.Ping(); err != nil {
+		t.Fatalf("replacement pool should remain caller-owned and usable: %v", err)
+	}
+}
