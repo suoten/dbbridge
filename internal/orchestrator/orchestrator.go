@@ -1058,17 +1058,24 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 				// 备份模式：将目标表重命名为备份表名
 				o.log("INFO", tableName, "目标库存在同名表，正在备份...")
 				backupName, err := o.targetAdapter.BackupTable(ctx, targetName)
+				// 部分适配器（如 Access）通过复制实现备份：备份副本可能已创建，
+				// 但删除原表失败。只要返回了备份名，就必须先登记恢复点再传播错误。
+				if backupName != "" {
+					o.mu.Lock()
+					o.backups = append(o.backups, types.BackupInfo{
+						OriginalTable: tableName,
+						BackupTable:   backupName,
+						CreatedAt:     time.Now().Format("2006-01-02 15:04:05"),
+					})
+					o.mu.Unlock()
+				}
 				if err != nil {
+					if backupName != "" {
+						o.log("ERROR", tableName, fmt.Sprintf("备份副本 %s 已保留，但原表备份操作未完成: %v", backupName, err))
+					}
 					return 0, fmt.Errorf("备份目标表失败: %w", err)
 				}
 				o.log("INFO", tableName, fmt.Sprintf("已备份为 %s", backupName))
-				o.mu.Lock()
-				o.backups = append(o.backups, types.BackupInfo{
-					OriginalTable: tableName,
-					BackupTable:   backupName,
-					CreatedAt:     time.Now().Format("2006-01-02 15:04:05"),
-				})
-				o.mu.Unlock()
 				// 分区父表：BackupTable 已随层级改名 attached 分区；
 				// 旧版本平铺迁移遗留的游离同名子表在此兜底改名让位
 				o.backupStalePartitionChildren(ctx, tableName)
