@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"dbbridge/internal/adapter/pagination"
@@ -23,7 +24,9 @@ import (
 
 // Adapter Db2 database adapter
 type Adapter struct {
-	db         *sql.DB
+	lifecycleMu sync.Mutex
+	dbMu        sync.RWMutex
+	db          *sql.DB
 	brand      string
 	tablespace string // 目标表空间（CREATE TABLE ... IN "ts"）
 }
@@ -41,6 +44,9 @@ func init() {
 }
 
 func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
 	port := config.Port
 	if port == 0 {
 		port = 50000
@@ -53,23 +59,67 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 	}
 	db.SetMaxOpenConns(10)
 	if err := db.PingContext(ctx); err != nil {
-		db.Close()
-		return fmt.Errorf("IBM Db2: connect failed: %w", err)
+		return errors.Join(
+			fmt.Errorf("IBM Db2: connect failed: %w", err),
+			wrapDb2CloseError(db.Close(), "close uninstalled connection pool failed"),
+		)
+	}
+	return a.installConnectionPool(db)
+}
+
+// DB returns the current database connection pool.
+func (a *Adapter) DB() *sql.DB {
+	a.dbMu.RLock()
+	defer a.dbMu.RUnlock()
+	return a.db
+}
+
+// installConnectionPool replaces the active pool while lifecycleMu is held.
+func (a *Adapter) installConnectionPool(db *sql.DB) error {
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
+
+	if a.db != nil {
+		if err := a.DB().Close(); err != nil {
+			a.db = nil
+			return errors.Join(
+				fmt.Errorf("IBM Db2: close old connection pool failed: %w", err),
+				wrapDb2CloseError(db.Close(), "close uninstalled connection pool failed"),
+			)
+		}
 	}
 	a.db = db
 	return nil
 }
 
+func wrapDb2CloseError(err error, message string) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("IBM Db2: %s: %w", message, err)
+}
+
 func (a *Adapter) Close() error {
-	if a.db != nil {
-		return a.db.Close()
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
+
+	if a.db == nil {
+		return nil
+	}
+	db := a.db
+	a.db = nil
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("IBM Db2: close connection pool failed: %w", err)
 	}
 	return nil
 }
 
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 	var version string
-	err := a.db.QueryRowContext(ctx, "SELECT SERVICE_LEVEL FROM TABLE(SYSPROC.ENV_GET_INST_INFO()) AS T").Scan(&version)
+	err := a.DB().QueryRowContext(ctx, "SELECT SERVICE_LEVEL FROM TABLE(SYSPROC.ENV_GET_INST_INFO()) AS T").Scan(&version)
 	if err != nil {
 		return "", fmt.Errorf("IBM Db2: get version failed: %w", err)
 	}
@@ -77,7 +127,7 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 }
 
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT TABNAME, REMARKS
 		FROM SYSCAT.TABLES
 		WHERE TABSCHEMA = CURRENT SCHEMA AND TYPE = 'T'
@@ -111,7 +161,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	schemaFilter := "TABSCHEMA = CASE WHEN ? = '' THEN CURRENT SCHEMA ELSE UPPER(?) END"
 	schemaArgs := []any{schemaName, schemaName}
 
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT COLNAME, TYPENAME, LENGTH, SCALE, NULLS, DEFAULT, COLNO, GENERATED
 		FROM SYSCAT.COLUMNS
 		WHERE TABNAME = UPPER(?) AND `+schemaFilter+`
@@ -159,7 +209,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	schema.Columns = columns
 
 	// Primary key
-	pkRows, err := a.db.QueryContext(ctx, `
+	pkRows, err := a.DB().QueryContext(ctx, `
 		SELECT COLNAME
 		FROM SYSCAT.KEYCOLUSE
 		WHERE TABNAME = UPPER(?) AND `+schemaFilter+`
@@ -196,7 +246,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	}
 
 	// 获取二级索引（SYSCAT.INDEXES + SYSCAT.INDEXCOLUSE）
-	idxRows, err := a.db.QueryContext(ctx, `
+	idxRows, err := a.DB().QueryContext(ctx, `
 		SELECT i.INDNAME, ic.COLNAME, i.UNIQUERULE
 		FROM SYSCAT.INDEXES i
 		JOIN SYSCAT.INDEXCOLUSE ic ON i.INDSCHEMA = ic.INDSCHEMA AND i.INDNAME = ic.INDNAME
@@ -236,7 +286,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		schema.Indexes = append(schema.Indexes, *idxMap[name])
 	}
 	// 获取外键
-	fkRows, err := a.db.QueryContext(ctx, `
+	fkRows, err := a.DB().QueryContext(ctx, `
 		SELECT r.CONSTNAME, k.COLNAME, r.REFTABNAME, rk.COLNAME,
 		       r.DELETERULE, r.UPDATERULE
 		FROM SYSCAT.REFERENCES r
@@ -280,7 +330,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		schema.ForeignKeys = append(schema.ForeignKeys, *fkMap[name])
 	}
 	// 获取 CHECK 约束
-	checkRows, err := a.db.QueryContext(ctx, `
+	checkRows, err := a.DB().QueryContext(ctx, `
 		SELECT c.CONSTNAME, c.TEXT
 		FROM SYSCAT.CHECKS c
 		WHERE c.TABNAME = UPPER(?) AND c.TABSCHEMA = CASE WHEN ? = '' THEN CURRENT SCHEMA ELSE UPPER(?) END
@@ -314,7 +364,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	var count int64
-	err := a.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s`, qualifyTable(tableName))).Scan(&count)
+	err := a.DB().QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s`, qualifyTable(tableName))).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("IBM Db2: get row count failed: %w", err)
 	}
@@ -324,7 +374,7 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, error) {
 	schemaName, table := types.SplitQualified(tableName)
 	var count int
-	err := a.db.QueryRowContext(ctx, `
+	err := a.DB().QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM SYSCAT.TABLES
 		WHERE TABNAME = UPPER(?) AND TABSCHEMA = CASE WHEN ? = '' THEN CURRENT SCHEMA ELSE UPPER(?) END AND TYPE = 'T'
 	`, table, schemaName, schemaName).Scan(&count)
@@ -339,7 +389,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	_, bareTable := types.SplitQualified(tableName)
 	backupName := fmt.Sprintf("_bak_%s_%s", bareTable, time.Now().Format("20060102_150405"))
 	// Db2 RENAME TABLE 目标侧不能带 schema（重命名后留在原 schema）
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(tableName), escapeIdent(backupName)))
+	_, err := a.DB().ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(tableName), escapeIdent(backupName)))
 	if err != nil {
 		return "", fmt.Errorf("IBM Db2: backup table failed: %w", err)
 	}
@@ -389,18 +439,18 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	}
 
 	if targetExists {
-		if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(originalName), escapeIdent(rollbackBare))); err != nil {
+		if _, err := a.DB().ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(originalName), escapeIdent(rollbackBare))); err != nil {
 			return fmt.Errorf("IBM Db2: preserve existing target %s before restore failed: %w", originalName, err)
 		}
 		rollbackExists = true
 	}
 
-	if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(backupName), escapeIdent(qualifyBare(originalName)))); err != nil {
+	if _, err := a.DB().ExecContext(ctx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(backupName), escapeIdent(qualifyBare(originalName)))); err != nil {
 		if rollbackExists {
 			// The caller may have cancelled after the original table was renamed.
 			// Do not let that cancellation prevent the bounded rollback attempt.
 			restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, restoreErr := a.db.ExecContext(restoreCtx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(rollbackName), escapeIdent(qualifyBare(originalName))))
+			_, restoreErr := a.DB().ExecContext(restoreCtx, fmt.Sprintf(`RENAME TABLE %s TO "%s"`, qualifyTable(rollbackName), escapeIdent(qualifyBare(originalName))))
 			cancel()
 			if restoreErr != nil {
 				return errors.Join(
@@ -413,7 +463,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	}
 
 	if rollbackExists {
-		if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(rollbackName))); err != nil {
+		if _, err := a.DB().ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(rollbackName))); err != nil {
 			return &types.RestoreCommittedError{Err: fmt.Errorf("IBM Db2: restore succeeded, but previous target cleanup failed; previous target remains at %s: %w", rollbackName, err)}
 		}
 	}
@@ -426,7 +476,7 @@ func db2RollbackTableName(originalName string) string {
 }
 
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(backupName)))
+	_, err := a.DB().ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s`, qualifyTable(backupName)))
 	if err != nil {
 		return fmt.Errorf("IBM Db2: drop backup table failed: %w", err)
 	}
@@ -595,7 +645,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 
 	oneRowPlaceholders := "(" + strings.Repeat("?,", len(columns)-1) + "?)"
 
-	tx, err := a.db.BeginTx(ctx, nil)
+	tx, err := a.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("IBM Db2: begin tx failed: %w", err)
 	}
@@ -635,7 +685,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 }
 
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
-	_, err := a.db.ExecContext(ctx, sqlText)
+	_, err := a.DB().ExecContext(ctx, sqlText)
 	return err
 }
 
@@ -644,7 +694,7 @@ func (a *Adapter) MapType(col types.ColumnMeta) string {
 }
 
 func (a *Adapter) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT TRIGNAME, TRIGEVENT, TRIGTIME, TABNAME, TEXT
 		FROM SYSCAT.TRIGGERS
 		WHERE TABSCHEMA = CURRENT SCHEMA
@@ -673,7 +723,7 @@ func (a *Adapter) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) 
 }
 
 func (a *Adapter) GetRoutines(ctx context.Context) ([]types.RoutineMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT ROUTINENAME, ROUTINETYPE
 		FROM SYSCAT.ROUTINES
 		WHERE ROUTINESCHEMA = CURRENT SCHEMA
@@ -719,7 +769,7 @@ func (a *Adapter) GenerateRoutineDDL(routine types.RoutineMeta, targetDialect ty
 }
 
 func (a *Adapter) scanRows(ctx context.Context, query string, args []any, cols []string) ([]types.Row, error) {
-	rows, err := a.db.QueryContext(ctx, query, args...)
+	rows, err := a.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("IBM Db2: query data failed: %w", err)
 	}
@@ -824,7 +874,7 @@ func (a *Adapter) ReadDataByPhysicalRowID(ctx context.Context, tableName string,
 	}
 
 	// 使用动态列扫描（查询返回 colList + "_physrowid"，别名加引号防 Db2 转大写）
-	rows, err := a.db.QueryContext(ctx, query, args...)
+	rows, err := a.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("IBM Db2: query data failed: %w", err)
 	}
