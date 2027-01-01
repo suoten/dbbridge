@@ -20,4 +20,4 @@ manual `h(...)` calls), you can enable Volar's Take Over mode by following these
    Take Over mode will enable itself if the default TypeScript extension is disabled.
 2. Reload the VS Code window by running `Developer: Reload Window` from the command palette.
 
-You can learn more about Take Over mode [here](https://github.com/johnsoncodehk/volar/discussions/471).
+You can learn more about Take Over mode [here](https://github.com/vuejs/language-tools/discussions/471).
