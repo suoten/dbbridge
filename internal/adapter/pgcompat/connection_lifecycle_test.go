@@ -540,10 +540,13 @@ func TestCloseWaitsForConsistentSnapshotReader(t *testing.T) {
 		t.Fatal("snapshot reader did not enter its callback")
 	}
 
+	closeStarted := make(chan struct{})
 	closeDone := make(chan error, 1)
 	go func() {
+		close(closeStarted)
 		closeDone <- adapter.Close()
 	}()
+	<-closeStarted
 
 	select {
 	case err := <-closeDone:
