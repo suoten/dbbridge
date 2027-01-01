@@ -144,6 +144,7 @@ func TestRedisDropBackupRejectsBusinessPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	adapter := &Adapter{client: client}
+	adapter.operations.EndTransition(true)
 	if err := adapter.DropBackup(ctx, "orders"); err == nil {
 		t.Fatal("DropBackup must reject an ordinary business prefix")
 	}
@@ -222,6 +223,7 @@ func TestRedisBackupCollisionPreservesExistingBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	adapter := &Adapter{client: client}
+	adapter.operations.EndTransition(true)
 	if _, err := adapter.backupTableAt(ctx, "orders", fixedTime); err == nil {
 		t.Fatal("backup name collision should be rejected")
 	}
@@ -254,6 +256,7 @@ func TestRedisRestoreStagingCollisionPreservesExistingKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	adapter := &Adapter{client: client}
+	adapter.operations.EndTransition(true)
 	backupName, err := adapter.BackupTable(ctx, "orders")
 	if err != nil {
 		t.Fatalf("create backup: %v", err)
@@ -528,6 +531,7 @@ func TestRedisDropBackupDeletesLargeBackupInBatches(t *testing.T) {
 	}
 
 	adapter := &Adapter{client: client}
+	adapter.operations.EndTransition(true)
 	if err := adapter.DropBackup(ctx, backupName); err != nil {
 		t.Fatalf("drop large backup: %v", err)
 	}
@@ -578,6 +582,7 @@ func TestRedisBackupSnapshotVerificationDetectsSourceMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	adapter := &Adapter{client: client}
+	adapter.operations.EndTransition(true)
 	keys := []string{"verify_source:item:1"}
 	if err := adapter.verifyRedisBackupSnapshot(ctx, "verify_source", "verify_backup", keys); err != nil {
 		t.Fatalf("unchanged source should verify: %v", err)
@@ -669,6 +674,7 @@ func TestRedisRestoreRejectsOversizedKeyspacesWithoutMutation(t *testing.T) {
 				t.Fatalf("seed oversized %s keyspace: %v", scenario, err)
 			}
 			adapter := &Adapter{client: client}
+	adapter.operations.EndTransition(true)
 			err := adapter.restoreFromBackupWithPrefix(ctx, backupName, "orders", "_dbbridge_restore_limit_test")
 			if err == nil {
 				t.Fatal("restore should reject keyspaces exceeding the atomic promotion limit")
@@ -720,6 +726,7 @@ func TestRedisPrefixGlobCharactersStayLiteralAcrossBackupRestoreAndDrop(t *testi
 	defer client.FlushDB(context.Background())
 
 	adapter := &Adapter{client: client}
+	adapter.operations.EndTransition(true)
 	const literalPrefix = "orders*"
 	if err := client.Set(ctx, literalPrefix+":item", "before", 0).Err(); err != nil {
 		t.Fatal(err)
