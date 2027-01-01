@@ -821,9 +821,11 @@ func TestCloseWaitsForSnapshotExportToFinish(t *testing.T) {
 
 
 type snapshotExportFailureState struct {
-	queryErr   error
-	queryCtx   context.Context
-	rollbacks  int
+	beginErr  error
+	beginCtx  context.Context
+	queryErr  error
+	queryCtx  context.Context
+	rollbacks int
 }
 
 type snapshotExportFailureDriver struct {
@@ -862,7 +864,11 @@ func (c *snapshotExportFailureConn) Begin() (driver.Tx, error) {
 	return &snapshotExportFailureTx{state: c.state}, nil
 }
 
-func (c *snapshotExportFailureConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+func (c *snapshotExportFailureConn) BeginTx(ctx context.Context, _ driver.TxOptions) (driver.Tx, error) {
+	c.state.beginCtx = ctx
+	if c.state.beginErr != nil {
+		return nil, c.state.beginErr
+	}
 	return &snapshotExportFailureTx{state: c.state}, nil
 }
 
@@ -913,5 +919,42 @@ func TestBeginConsistentSnapshotCleansUpAfterExportQueryFailure(t *testing.T) {
 	}
 	if len(adapter.snapshots) != 0 {
 		t.Errorf("failed export left %d snapshots registered", len(adapter.snapshots))
+	}
+}
+
+
+func TestBeginConsistentSnapshotCleansUpAfterBeginTransactionFailure(t *testing.T) {
+	registerSnapshotExportFailureDriver.Do(func() {
+		sql.Register("pgcompat-snapshot-export-failure", snapshotExportFailureDriver{})
+	})
+	const dsn = "begin-transaction-failure"
+	beginErr := errors.New("snapshot transaction begin failed")
+	state := &snapshotExportFailureState{beginErr: beginErr}
+	snapshotExportFailureStates[dsn] = state
+	t.Cleanup(func() { delete(snapshotExportFailureStates, dsn) })
+
+	db, err := sql.Open("pgcompat-snapshot-export-failure", dsn)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	adapter := New("postgres")
+	adapter.db = db
+	token, err := adapter.BeginConsistentSnapshot(context.Background())
+	if !errors.Is(err, beginErr) {
+		t.Fatalf("BeginConsistentSnapshot error = %v, want transaction begin failure", err)
+	}
+	if token != "" {
+		t.Fatalf("snapshot token = %q, want empty token", token)
+	}
+	if state.beginCtx == nil || state.beginCtx.Err() == nil {
+		t.Error("snapshot transaction context was not cancelled after BeginTx failure")
+	}
+	if got := db.Stats().InUse; got != 0 {
+		t.Errorf("database connections still in use after BeginTx failure: %d", got)
+	}
+	if len(adapter.snapshots) != 0 {
+		t.Errorf("failed transaction begin left %d snapshots registered", len(adapter.snapshots))
 	}
 }
