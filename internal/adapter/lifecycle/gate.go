@@ -11,11 +11,11 @@ var ErrUnavailable = errors.New("connection is unavailable")
 // Gate coordinates active operations with connection replacement and shutdown.
 // A transition blocks new operations and waits for all current operations to exit.
 type Gate struct {
-	mu           sync.Mutex
-	cond         *sync.Cond
-	active       int
-	transition   bool
-	available    bool
+	mu         sync.Mutex
+	cond       *sync.Cond
+	active     int
+	transition bool
+	available  bool
 }
 
 func (g *Gate) condition() *sync.Cond {
@@ -46,11 +46,17 @@ func (g *Gate) Acquire() (func(), error) {
 	}, nil
 }
 
-// BeginTransition prevents new operations and waits for active operations to finish.
+// BeginTransition serializes connection transitions, blocks new operations,
+// and waits for all operations using the previous connection to finish.
 func (g *Gate) BeginTransition() {
 	g.mu.Lock()
-	g.transition = true
 	cond := g.condition()
+	// Keep transition ownership until EndTransition. A second Connect/Close
+	// must not pass the first transition while it is mutating the connection.
+	for g.transition {
+		cond.Wait()
+	}
+	g.transition = true
 	for g.active > 0 {
 		cond.Wait()
 	}

@@ -76,6 +76,39 @@ func TestGateRejectsNewOperationsDuringTransition(t *testing.T) {
 	release()
 }
 
+func TestGateSerializesConcurrentTransitions(t *testing.T) {
+	var gate Gate
+	gate.EndTransition(true)
+	gate.BeginTransition()
+
+	secondStarted := make(chan struct{})
+	secondEntered := make(chan struct{})
+	go func() {
+		close(secondStarted)
+		gate.BeginTransition()
+		close(secondEntered)
+		gate.EndTransition(false)
+	}()
+
+	<-secondStarted
+	select {
+	case <-secondEntered:
+		t.Fatal("second transition entered before the first transition ended")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	gate.EndTransition(true)
+	select {
+	case <-secondEntered:
+	case <-time.After(time.Second):
+		t.Fatal("second transition did not enter after the first transition ended")
+	}
+
+	if _, err := gate.Acquire(); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Acquire() after second transition error = %v, want %v", err, ErrUnavailable)
+	}
+}
+
 func TestGateReleaseIsIdempotent(t *testing.T) {
 	var gate Gate
 	gate.EndTransition(true)
