@@ -30,7 +30,7 @@ type Adapter struct {
 	lifecycleMu sync.Mutex
 	dbMu        sync.RWMutex
 	db          *sql.DB
-	brand string
+	brand       string
 }
 
 func init() {
