@@ -16,6 +16,7 @@ import (
 
 	"dbbridge/internal/adapter/pagination"
 
+	"dbbridge/internal/adapter/lifecycle"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -28,6 +29,7 @@ type Adapter struct {
 	lifecycleMu sync.Mutex
 	clientMu    sync.RWMutex
 	client      influxdb2.Client
+	operations  lifecycle.Gate
 	org         string
 	bucket      string
 	brand       string
@@ -55,7 +57,10 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		client.Close()
 		return fmt.Errorf("InfluxDB: 连接失败: %w", err)
 	}
-	return a.installClient(client, config.Username, config.Database)
+	a.operations.BeginTransition()
+	err := a.installClient(client, config.Username, config.Database)
+	a.operations.EndTransition(err == nil)
+	return err
 }
 
 func (a *Adapter) clientHandle() influxdb2.Client {
@@ -92,6 +97,8 @@ func (a *Adapter) installClient(client influxdb2.Client, org, bucket string) err
 func (a *Adapter) Close() error {
 	a.lifecycleMu.Lock()
 	defer a.lifecycleMu.Unlock()
+	a.operations.BeginTransition()
+	defer a.operations.EndTransition(false)
 	a.clientMu.Lock()
 	defer a.clientMu.Unlock()
 	client := a.client
@@ -105,6 +112,11 @@ func (a *Adapter) Close() error {
 }
 
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return "", err
+	}
+	defer finishOperation()
 	pingResult, err := a.clientHandle().Ping(ctx)
 	if err != nil {
 		return "", fmt.Errorf("InfluxDB: 获取版本失败: %w", err)
@@ -124,6 +136,11 @@ func influxRecordString(value any, field string) (string, error) {
 
 // GetTables 获取所有 measurement（通过 Flux 查询）
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer finishOperation()
 	query := fmt.Sprintf(`import "influxdata/influxdb/schema"
 schema.measurements(bucket: %s)`, fluxString(a.bucketName()))
 	result, err := a.clientHandle().QueryAPI(a.orgName()).Query(ctx, query)
@@ -147,6 +164,11 @@ schema.measurements(bucket: %s)`, fluxString(a.bucketName()))
 
 // GetTableSchema 获取 measurement 的结构（tag keys + fields）
 func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (schema types.TableSchema, retErr error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return types.TableSchema{}, err
+	}
+	defer finishOperation()
 	schema = types.TableSchema{Name: tableName}
 
 	// 获取 tag keys
@@ -232,6 +254,11 @@ schema.fieldKeys(bucket: %s, measurement: %s)`, fluxString(a.bucketName()), flux
 }
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return 0, err
+	}
+	defer finishOperation()
 	// 使用 pivot 后的查询计数，避免每个 field 单独计数导致行数虚高
 	query := fmt.Sprintf(`from(bucket: %s)
   |> range(start: 0)
@@ -254,6 +281,11 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 }
 
 func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return false, err
+	}
+	defer finishOperation()
 	tables, err := a.GetTables(ctx)
 	if err != nil {
 		return false, err
@@ -331,6 +363,11 @@ func (a *Adapter) copyMeasurement(ctx context.Context, sourceName, destinationNa
 }
 
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return "", err
+	}
+	defer finishOperation()
 	// InfluxDB has no RENAME operation, so copy all points before deleting the source.
 	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405"))
 	if _, err := a.copyMeasurement(ctx, tableName, backupName); err != nil {
@@ -347,6 +384,11 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 }
 
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer finishOperation()
 	if _, err := a.copyMeasurement(ctx, backupName, originalName); err != nil {
 		return fmt.Errorf("InfluxDB: restore from %q to %q failed: %w", backupName, originalName, err)
 	}
@@ -354,6 +396,11 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 }
 
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer finishOperation()
 	// 删除备份 measurement 的所有数据
 	start := time.Unix(0, 0)
 	stop := time.Now().Add(time.Hour)
@@ -374,6 +421,11 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 // InfluxDB Flux 返回的是列式数据（每个 field 一条记录），
 // 需要 pivot 为行式数据（每个时间点一行，field 作为列）。
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) (resultRows []types.Row, retErr error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer finishOperation()
 	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
 		return nil, fmt.Errorf("InfluxDB: invalid pagination: %w", err)
 	}
@@ -406,6 +458,11 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 }
 
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) (resultRows []types.Row, retErr error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer finishOperation()
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -447,6 +504,11 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 }
 
 func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []string, rows []types.Row) error {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer finishOperation()
 	if len(rows) == 0 {
 		return nil
 	}
@@ -519,6 +581,11 @@ func influxTimestamp(value any) (time.Time, error) {
 }
 
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) (retErr error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer finishOperation()
 	// InfluxDB 支持 Flux 查询语言
 	result, err := a.clientHandle().QueryAPI(a.orgName()).Query(ctx, sqlText)
 	if err != nil {
