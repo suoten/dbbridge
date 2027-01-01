@@ -140,6 +140,58 @@ func TestEmbeddedPGE2E(t *testing.T) {
 	if n, err := pg.GetRowCount(ctx, "users"); err != nil || n != 100 {
 		t.Fatalf("PG 行数 = %d, err = %v, want 100", n, err)
 	}
+
+	// A single exported MVCC snapshot must pin both segment boundaries and
+	// every worker batch even while concurrent transactions mutate the table.
+	snapshotID, err := pg.BeginConsistentSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("导出一致性快照失败: %v", err)
+	}
+	defer func() {
+		if err := pg.EndConsistentSnapshot(context.Background(), snapshotID); err != nil {
+			t.Errorf("释放一致性快照失败: %v", err)
+		}
+	}()
+	bounds, err := pg.SegmentBoundariesWithSnapshot(ctx, snapshotID, "users", []string{"id"}, 4)
+	if err != nil {
+		t.Fatalf("快照分段边界计算失败: %v", err)
+	}
+	if len(bounds) == 0 {
+		t.Fatal("快照未返回任何分段边界")
+	}
+	for _, statement := range []string{
+		`UPDATE users SET name = 'changed-after-snapshot' WHERE id = 1`,
+		`DELETE FROM users WHERE id = 2`,
+		`INSERT INTO users (id, name, email, balance, status, created_at, image) VALUES (101, 'inserted-after-snapshot', 'u101@x.com', 101.5, 'pending', '2026-08-30 10:00:00', NULL)`,
+	} {
+		if err := pg.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("快照建立后的并发变更失败: %v", err)
+		}
+	}
+	snapshotRows, err := pg.ReadDataSegmentWithSnapshot(ctx, snapshotID, "users", []string{"id"}, nil, bounds[len(bounds)-1], 200)
+	if err != nil {
+		t.Fatalf("读取一致性快照失败: %v", err)
+	}
+	if len(snapshotRows) != 100 {
+		t.Fatalf("一致性快照行数 = %d, want 100", len(snapshotRows))
+	}
+	seenID1, seenID2, seenID101 := false, false, false
+	for _, row := range snapshotRows {
+		switch fmt.Sprint(row["id"]) {
+		case "1":
+			seenID1 = true
+			if row["name"] != "user1" {
+				t.Errorf("快照中的 id=1 name = %v, want user1", row["name"])
+			}
+		case "2":
+			seenID2 = true
+		case "101":
+			seenID101 = true
+		}
+	}
+	if !seenID1 || !seenID2 || seenID101 {
+		t.Errorf("快照数据不一致: id1=%v id2=%v id101=%v", seenID1, seenID2, seenID101)
+	}
 	pgSchema, err := pg.GetTableSchema(ctx, "users")
 	if err != nil {
 		t.Fatalf("读 PG 结构失败: %v", err)
