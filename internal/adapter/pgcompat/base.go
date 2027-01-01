@@ -2329,7 +2329,7 @@ func toStringVal(v any) string {
 
 // SegmentBoundaries 将表按主键字典序均分为 segments 段，返回每段上界键。
 // 一次索引扫描（NTILE 窗口）取每段末行；行数少于段数时实际段数收缩。
-func (a *Base) SegmentBoundaries(ctx context.Context, tableName string, keyColumns []string, segments int) ([][]any, error) {
+func (a *Base) SegmentBoundaries(ctx context.Context, tableName string, keyColumns []string, segments int) (bounds [][]any, retErr error) {
 	if segments <= 0 {
 		segments = 1
 	}
@@ -2355,7 +2355,9 @@ func (a *Base) SegmentBoundaries(ctx context.Context, tableName string, keyColum
 	if err != nil {
 		return nil, fmt.Errorf("%s: 计算分段边界失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() {
+		retErr = errors.Join(retErr, rows.Close())
+	}()
 
 	// 倒序收集后反转为段序
 	boundsRev := [][]any{}
@@ -2379,7 +2381,7 @@ func (a *Base) SegmentBoundaries(ctx context.Context, tableName string, keyColum
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("%s: 遍历分段边界失败: %w", a.brand(), err)
 	}
-	bounds := make([][]any, len(boundsRev))
+	bounds = make([][]any, len(boundsRev))
 	for i, b := range boundsRev {
 		bounds[len(boundsRev)-1-i] = b
 	}
