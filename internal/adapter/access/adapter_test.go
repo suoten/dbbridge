@@ -178,10 +178,10 @@ func TestGenerateRoutineDDLNotSupported(t *testing.T) {
 
 func TestValidateAccessRestoreNames(t *testing.T) {
 	tests := []struct {
-		name       string
-		backup     string
-		target     string
-		wantErr    bool
+		name    string
+		backup  string
+		target  string
+		wantErr bool
 	}{
 		{name: "distinct names", backup: "_bak_users_20261231_120000", target: "users"},
 		{name: "empty backup", backup: " ", target: "users", wantErr: true},
@@ -198,7 +198,6 @@ func TestValidateAccessRestoreNames(t *testing.T) {
 		})
 	}
 }
-
 
 func TestNewAccessBackupNameRespectsObjectNameLimit(t *testing.T) {
 	cases := []struct {
