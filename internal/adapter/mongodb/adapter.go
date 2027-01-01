@@ -403,7 +403,9 @@ func (a *Adapter) copyCollection(ctx context.Context, sourceName, destinationNam
 // closeMongoCursor closes server cursors even when the request context has
 // already been cancelled, preventing early failures from leaking cursor resources.
 func closeMongoCursor(cursor *mongo.Cursor) error {
-	if cursor == nil { return nil }
+	if cursor == nil {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return cursor.Close(ctx)
@@ -445,16 +447,24 @@ func copyCollectionIndexes(ctx context.Context, source, destination *mongo.Colle
 		}
 		model := mongo.IndexModel{Keys: keys, Options: options.Index().SetName(name)}
 		if unique, ok := mongoIndexDocumentValue(index, "unique"); ok {
-			if value, valid := unique.(bool); valid { model.Options.SetUnique(value) }
+			if value, valid := unique.(bool); valid {
+				model.Options.SetUnique(value)
+			}
 		}
 		if sparse, ok := mongoIndexDocumentValue(index, "sparse"); ok {
-			if value, valid := sparse.(bool); valid { model.Options.SetSparse(value) }
+			if value, valid := sparse.(bool); valid {
+				model.Options.SetSparse(value)
+			}
 		}
 		if hidden, ok := mongoIndexDocumentValue(index, "hidden"); ok {
-			if value, valid := hidden.(bool); valid { model.Options.Hidden = &value }
+			if value, valid := hidden.(bool); valid {
+				model.Options.Hidden = &value
+			}
 		}
 		if expire, ok := mongoIndexDocumentValue(index, "expireAfterSeconds"); ok {
-			if value, valid := expire.(int32); valid { model.Options.SetExpireAfterSeconds(value) }
+			if value, valid := expire.(int32); valid {
+				model.Options.SetExpireAfterSeconds(value)
+			}
 		}
 		if partial, ok := mongoIndexDocumentValue(index, "partialFilterExpression"); ok {
 			model.Options.SetPartialFilterExpression(partial)
@@ -481,7 +491,6 @@ func copyCollectionIndexes(ctx context.Context, source, destination *mongo.Colle
 	_, err = destination.Indexes().CreateMany(ctx, models)
 	return err
 }
-
 
 // validateMongoIndexOptions prevents a backup/restore from silently changing
 // index semantics when the server reports options this adapter does not copy.
