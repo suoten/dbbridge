@@ -169,11 +169,15 @@ func (a *Base) Connect(ctx context.Context, config types.ConnectionConfig) error
 func (a *Base) Close() error {
 	var closeErr error
 	a.snapshotMu.Lock()
+	snapshots := make([]*exportedSnapshot, 0, len(a.snapshots))
 	for id, snapshot := range a.snapshots {
-		closeErr = errors.Join(closeErr, snapshot.tx.Rollback(), snapshot.conn.Close())
+		snapshots = append(snapshots, snapshot)
 		delete(a.snapshots, id)
 	}
 	a.snapshotMu.Unlock()
+	for _, snapshot := range snapshots {
+		closeErr = errors.Join(closeErr, releaseExportedSnapshot(a.brand(), snapshot))
+	}
 	if a.db != nil {
 		closeErr = errors.Join(closeErr, a.db.Close())
 	}
@@ -2936,9 +2940,31 @@ func (a *Base) DeleteWatermark(ctx context.Context, tableName string) error {
 // exportedSnapshot retains the exporting transaction for the lifetime of all
 // worker transactions importing its PostgreSQL snapshot.
 type exportedSnapshot struct {
-	conn  *sql.Conn
-	tx    *sql.Tx
-	token string
+	conn   *sql.Conn
+	tx     *sql.Tx
+	token  string
+	cancel context.CancelFunc
+}
+
+// releaseExportedSnapshot cancels the transaction context before rollback.
+// database/sql does not accept a context in Tx.Rollback; cancelling the context
+// used by BeginTx is the supported way to interrupt an in-flight exporter.
+func releaseExportedSnapshot(brand string, snapshot *exportedSnapshot) error {
+	if snapshot == nil {
+		return nil
+	}
+	if snapshot.cancel != nil {
+		snapshot.cancel()
+	}
+	rollbackErr := snapshot.tx.Rollback()
+	// Cancellation may already have completed database/sql's automatic rollback.
+	if errors.Is(rollbackErr, sql.ErrTxDone) {
+		rollbackErr = nil
+	}
+	return errors.Join(
+		wrapRowsCloseError(brand, "回滚一致性快照事务", rollbackErr),
+		wrapRowsCloseError(brand, "归还一致性快照连接", snapshot.conn.Close()),
+	)
 }
 
 // SupportsConsistentSnapshot reports whether this backend implements PostgreSQL
@@ -2958,20 +2984,23 @@ func (a *Base) BeginConsistentSnapshot(ctx context.Context) (string, error) {
 	if !a.SupportsConsistentSnapshot() {
 		return "", fmt.Errorf("%s: 不支持 PostgreSQL 导出快照", a.brand())
 	}
-	conn, err := a.db.Conn(ctx)
+	snapshotCtx, cancelSnapshot := context.WithCancel(ctx)
+	conn, err := a.db.Conn(snapshotCtx)
 	if err != nil {
+		cancelSnapshot()
 		return "", fmt.Errorf("%s: 获取快照连接失败: %w", a.brand(), err)
 	}
-	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := conn.BeginTx(snapshotCtx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		_ = conn.Close()
-		return "", fmt.Errorf("%s: 开启快照事务失败: %w", a.brand(), err)
+		cancelSnapshot()
+		return "", errors.Join(fmt.Errorf("%s: 开启快照事务失败: %w", a.brand(), err),
+			wrapRowsCloseError(a.brand(), "关闭快照连接", conn.Close()))
 	}
+	snapshot := &exportedSnapshot{conn: conn, tx: tx, cancel: cancelSnapshot}
 	var token string
-	if err := tx.QueryRowContext(ctx, "SELECT pg_export_snapshot()").Scan(&token); err != nil {
-		_ = tx.Rollback()
-		_ = conn.Close()
-		return "", fmt.Errorf("%s: 导出一致性快照失败: %w", a.brand(), err)
+	if err := tx.QueryRowContext(snapshotCtx, "SELECT pg_export_snapshot()").Scan(&token); err != nil {
+		return "", errors.Join(fmt.Errorf("%s: 导出一致性快照失败: %w", a.brand(), err),
+			releaseExportedSnapshot(a.brand(), snapshot))
 	}
 	a.snapshotMu.Lock()
 	if a.snapshots == nil {
@@ -2979,18 +3008,18 @@ func (a *Base) BeginConsistentSnapshot(ctx context.Context) (string, error) {
 	}
 	if _, exists := a.snapshots[token]; exists {
 		a.snapshotMu.Unlock()
-		_ = tx.Rollback()
-		_ = conn.Close()
-		return "", fmt.Errorf("%s: 导出快照标识重复", a.brand())
+		return "", errors.Join(fmt.Errorf("%s: 导出快照标识重复", a.brand()),
+			releaseExportedSnapshot(a.brand(), snapshot))
 	}
-	a.snapshots[token] = &exportedSnapshot{conn: conn, tx: tx, token: token}
+	snapshot.token = token
+	a.snapshots[token] = snapshot
 	a.snapshotMu.Unlock()
 	return token, nil
 }
 
 // EndConsistentSnapshot releases the exporter transaction. Call only after all
 // workers have stopped importing/using this snapshot.
-func (a *Base) EndConsistentSnapshot(_ context.Context, snapshotID string) error {
+func (a *Base) EndConsistentSnapshot(ctx context.Context, snapshotID string) error {
 	a.snapshotMu.Lock()
 	snapshot, ok := a.snapshots[snapshotID]
 	if ok {
@@ -3000,7 +3029,13 @@ func (a *Base) EndConsistentSnapshot(_ context.Context, snapshotID string) error
 	if !ok {
 		return fmt.Errorf("%s: 一致性快照不存在或已释放", a.brand())
 	}
-	return errors.Join(snapshot.tx.Rollback(), snapshot.conn.Close())
+	// The transaction owns a cancellable context created at export time.
+	// Cancelling it interrupts the exporter even when the caller's cleanup
+	// context has expired; Tx.Rollback itself has no context-aware variant.
+	if ctx.Err() != nil && snapshot.cancel != nil {
+		snapshot.cancel()
+	}
+	return releaseExportedSnapshot(a.brand(), snapshot)
 }
 
 // withConsistentSnapshot imports the exported snapshot before executing any

@@ -141,6 +141,24 @@ func TestEmbeddedPGE2E(t *testing.T) {
 		t.Fatalf("PG 行数 = %d, err = %v, want 100", n, err)
 	}
 
+	// Cancelling the context that created an exporter must still allow the
+	// adapter to release its registry entry and return the pinned connection.
+	exportCtx, cancelExport := context.WithCancel(ctx)
+	cancelledSnapshotID, err := pg.BeginConsistentSnapshot(exportCtx)
+	if err != nil {
+		t.Fatalf("导出可取消快照失败: %v", err)
+	}
+	cancelExport()
+	if err := pg.EndConsistentSnapshot(context.Background(), cancelledSnapshotID); err != nil {
+		t.Fatalf("取消后释放快照失败: %v", err)
+	}
+	pg.snapshotMu.RLock()
+	_, stillRegistered := pg.snapshots[cancelledSnapshotID]
+	pg.snapshotMu.RUnlock()
+	if stillRegistered {
+		t.Fatal("取消后的快照仍留在注册表中")
+	}
+
 	// A single exported MVCC snapshot must pin both segment boundaries and
 	// every worker batch even while concurrent transactions mutate the table.
 	snapshotID, err := pg.BeginConsistentSnapshot(ctx)
