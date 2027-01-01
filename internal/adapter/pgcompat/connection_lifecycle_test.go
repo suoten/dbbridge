@@ -254,7 +254,7 @@ var (
 	snapshotRollbackFailureTwo         = errors.New("snapshot rollback failure two")
 	snapshotConnectionCloseFailure     = errors.New("snapshot connection close failure")
 	registerSnapshotCleanupErrorDriver sync.Once
-	snapshotConnectionCloseObserved atomic.Bool
+	snapshotConnectionCloseObserved    atomic.Bool
 )
 
 func (snapshotCleanupErrorDriver) Open(name string) (driver.Conn, error) {
