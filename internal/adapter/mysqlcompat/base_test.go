@@ -162,3 +162,30 @@ func TestInstallConnectionPoolRejectsNewPoolWhenOldCloseFails(t *testing.T) {
 		t.Fatalf("rejected new pool driver close count = %d, want 1", newConnector.closeCnt)
 	}
 }
+
+func TestCloseClearsPoolWhenDriverCloseFails(t *testing.T) {
+	closeFailure := errors.New("driver close failed")
+	connector := &mysqlLifecycleConnector{closeErr: closeFailure}
+	base := New("MySQL")
+	db := newMySQLLifecycleDB(t, connector)
+	if err := installMySQLLifecyclePool(t, base, db); err != nil {
+		t.Fatalf("install pool: %v", err)
+	}
+
+	if err := base.Close(); !errors.Is(err, closeFailure) {
+		t.Fatalf("Close() error = %v, want wrapped driver close failure", err)
+	}
+	if base.DB() != nil {
+		t.Fatal("Close() should clear the pool reference even when driver close fails")
+	}
+	if connector.closeCnt != 1 {
+		t.Fatalf("driver close count = %d, want 1", connector.closeCnt)
+	}
+
+	if err := base.Close(); err != nil {
+		t.Fatalf("second Close() error = %v, want nil", err)
+	}
+	if connector.closeCnt != 1 {
+		t.Fatalf("second Close() retried driver close; count = %d, want 1", connector.closeCnt)
+	}
+}
