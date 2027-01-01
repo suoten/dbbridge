@@ -222,13 +222,11 @@ func (a *Base) Close() error {
 	defer a.snapshotMu.Unlock()
 
 	a.closed = true
-	var closeErr error
-	for id, snapshot := range a.snapshots {
-		closeErr = errors.Join(closeErr, releaseExportedSnapshot(a.brand(), snapshot))
-		delete(a.snapshots, id)
-	}
+	closeErr := a.releaseAllExportedSnapshots()
 	if a.db != nil {
-		closeErr = errors.Join(closeErr, a.db.Close())
+		db := a.db
+		a.db = nil
+		closeErr = errors.Join(closeErr, db.Close())
 	}
 	return closeErr
 }
