@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"database/sql"
 	"bytes"
 	"context"
 	"path/filepath"
