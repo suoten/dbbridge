@@ -26,8 +26,10 @@ import (
 
 // Adapter Oracle 数据库适配器
 type Adapter struct {
-	db    *sql.DB
-	brand string
+	lifecycleMu sync.Mutex
+	dbMu        sync.RWMutex
+	db          *sql.DB
+	brand       string
 
 	tablespace string // 目标表空间（可选，CREATE TABLE 时追加 TABLESPACE 子句）
 
@@ -65,6 +67,9 @@ func init() {
 
 // Connect 连接 Oracle 数据库
 func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
 	port := config.Port
 	if port == 0 {
 		port = 1521
@@ -78,10 +83,11 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 	}
 	db.SetMaxOpenConns(10)
 	if err := db.PingContext(ctx); err != nil {
-		db.Close()
-		return fmt.Errorf("Oracle: 连接失败: %w", err)
+		return errors.Join(
+			fmt.Errorf("Oracle: 连接失败: %w", err),
+			wrapOracleCloseError(db.Close(), "关闭未安装的新连接池失败"),
+		)
 	}
-	a.db = db
 	// 设置 NLS 日期格式，使 Oracle 能接受标准 SQL datetime 字符串（YYYY-MM-DD HH:MI:SS）
 	// 跨库迁移时 SQLite/MySQL 等源库返回的日期为标准格式，Oracle 默认 NLS_DATE_FORMAT 为 DD-MON-RR
 	// 不设置会导致 ORA-01843/01858 错误
@@ -91,11 +97,13 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		`ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM'`,
 	} {
 		if _, err := db.ExecContext(ctx, nls); err != nil {
-			db.Close()
-			return fmt.Errorf("Oracle: 设置 NLS 格式失败: %w", err)
+			return errors.Join(
+				fmt.Errorf("Oracle: 设置 NLS 格式失败: %w", err),
+				wrapOracleCloseError(db.Close(), "关闭未安装的新连接池失败"),
+			)
 		}
 	}
-	return nil
+	return a.installConnectionPool(db)
 }
 
 // versionBannerRe 从 BANNER 提取主版本号（避免服务端 REGEXP_SUBSTR/TO_NUMBER
@@ -108,13 +116,14 @@ var versionBannerRe = regexp.MustCompile(`\d+`)
 // 失败时保守回退到 SEQUENCE+触发器方案（所有版本均可用）。
 func (a *Adapter) ensureIdentityDetected() {
 	a.identityOnce.Do(func() {
-		if a.db == nil {
+		db := a.DB()
+		if db == nil {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		var banner string
-		err := a.db.QueryRowContext(ctx,
+		err := db.QueryRowContext(ctx,
 			`SELECT BANNER FROM v$version WHERE ROWNUM = 1`).Scan(&banner)
 		if err != nil {
 			return // 检测失败 → 回退序列方案
@@ -131,10 +140,53 @@ func (a *Adapter) ensureIdentityDetected() {
 	})
 }
 
-// Close 关闭连接
-func (a *Adapter) Close() error {
+// DB 返回当前连接池句柄。
+func (a *Adapter) DB() *sql.DB {
+	a.dbMu.RLock()
+	defer a.dbMu.RUnlock()
+	return a.db
+}
+
+// installConnectionPool 在生命周期锁保护下替换连接池。
+func (a *Adapter) installConnectionPool(db *sql.DB) error {
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
+
 	if a.db != nil {
-		return a.db.Close()
+		if err := a.DB().Close(); err != nil {
+			a.db = nil
+			return errors.Join(
+				fmt.Errorf("Oracle: 关闭旧连接池失败: %w", err),
+				wrapOracleCloseError(db.Close(), "关闭未安装的新连接池失败"),
+			)
+		}
+	}
+	a.db = db
+	return nil
+}
+
+func wrapOracleCloseError(err error, message string) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("Oracle: %s: %w", message, err)
+}
+
+// Close 关闭连接。
+func (a *Adapter) Close() error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
+
+	if a.db == nil {
+		return nil
+	}
+	db := a.db
+	a.db = nil
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("Oracle: 关闭连接池失败: %w", err)
 	}
 	return nil
 }
@@ -142,7 +194,7 @@ func (a *Adapter) Close() error {
 // GetVersion 获取数据库版本
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 	var version string
-	err := a.db.QueryRowContext(ctx, "SELECT BANNER FROM v$version WHERE ROWNUM = 1").Scan(&version)
+	err := a.DB().QueryRowContext(ctx, "SELECT BANNER FROM v$version WHERE ROWNUM = 1").Scan(&version)
 	if err != nil {
 		return "", fmt.Errorf("Oracle: 获取版本失败: %w", err)
 	}
@@ -151,7 +203,7 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 
 // GetTables 获取所有表（当前用户 schema）
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT t.TABLE_NAME, c.COMMENTS
 		FROM USER_TABLES t
 		LEFT JOIN USER_TAB_COMMENTS c ON t.TABLE_NAME = c.TABLE_NAME
@@ -183,7 +235,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	schemaName, table := types.SplitQualified(tableName)
 
 	// 获取列信息（IDENTITY_COLUMN/VIRTUAL_COLUMN 为 12c+ 新增列，11g 上查询失败则回退）
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 SELECT COLUMN_NAME, DATA_TYPE, DATA_LENGTH, DATA_PRECISION, DATA_SCALE,
        NULLABLE, DATA_DEFAULT, COLUMN_ID, IDENTITY_COLUMN, VIRTUAL_COLUMN
 FROM ALL_TAB_COLUMNS
@@ -191,7 +243,7 @@ WHERE OWNER = NVL(:1, USER) AND TABLE_NAME = UPPER(:2)
 ORDER BY COLUMN_ID
 `, schemaName, table)
 	if err != nil {
-		rows, err = a.db.QueryContext(ctx, `
+		rows, err = a.DB().QueryContext(ctx, `
 SELECT COLUMN_NAME, DATA_TYPE, DATA_LENGTH, DATA_PRECISION, DATA_SCALE,
        NULLABLE, DATA_DEFAULT, COLUMN_ID, 'NO', 'NO'
 FROM ALL_TAB_COLUMNS
@@ -265,7 +317,7 @@ ORDER BY COLUMN_ID
 	schema.Columns = columns
 
 	// 获取主键
-	pkRows, err := a.db.QueryContext(ctx, `
+	pkRows, err := a.DB().QueryContext(ctx, `
 	SELECT cc.COLUMN_NAME
 	FROM ALL_CONSTRAINTS c
 	JOIN ALL_CONS_COLUMNS cc ON c.CONSTRAINT_NAME = cc.CONSTRAINT_NAME AND c.OWNER = cc.OWNER
@@ -303,7 +355,7 @@ ORDER BY COLUMN_ID
 	}
 
 	// 获取二级索引（ALL_IND_COLUMNS + ALL_INDEXES）
-	idxRows, err := a.db.QueryContext(ctx, `
+	idxRows, err := a.DB().QueryContext(ctx, `
 SELECT i.INDEX_NAME, ic.COLUMN_NAME, i.UNIQUENESS
 FROM ALL_INDEXES i
 JOIN ALL_IND_COLUMNS ic ON i.INDEX_NAME = ic.INDEX_NAME AND i.OWNER = ic.INDEX_OWNER
@@ -343,7 +395,7 @@ ORDER BY i.INDEX_NAME, ic.COLUMN_POSITION
 		schema.Indexes = append(schema.Indexes, *idxMap[name])
 	}
 	// 获取外键
-	fkRows, err := a.db.QueryContext(ctx, `
+	fkRows, err := a.DB().QueryContext(ctx, `
 SELECT c.CONSTRAINT_NAME, cc.COLUMN_NAME, r.TABLE_NAME, rc.COLUMN_NAME,
        c.DELETE_RULE, c.UPDATE_RULE
 FROM ALL_CONSTRAINTS c
@@ -389,7 +441,7 @@ ORDER BY c.CONSTRAINT_NAME, cc.POSITION
 		schema.ForeignKeys = append(schema.ForeignKeys, *fkMap[name])
 	}
 	// 获取 CHECK 约束
-	checkRows, err := a.db.QueryContext(ctx, `
+	checkRows, err := a.DB().QueryContext(ctx, `
 SELECT c.CONSTRAINT_NAME, c.SEARCH_CONDITION
 FROM ALL_CONSTRAINTS c
 WHERE c.OWNER = NVL(:1, USER) AND c.TABLE_NAME = UPPER(:2)
@@ -426,7 +478,7 @@ ORDER BY c.CONSTRAINT_NAME
 // GetRowCount 获取表的行数
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	var count int64
-	err := a.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s`, qualifyTable(tableName))).Scan(&count)
+	err := a.DB().QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s`, qualifyTable(tableName))).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("Oracle: 获取行数失败: %w", err)
 	}
@@ -437,7 +489,7 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, error) {
 	var count int
 	schemaName, table := types.SplitQualified(tableName)
-	err := a.db.QueryRowContext(ctx, `
+	err := a.DB().QueryRowContext(ctx, `
 SELECT COUNT(*) FROM ALL_TABLES WHERE OWNER = NVL(:1, USER) AND TABLE_NAME = UPPER(:2)
 `, schemaName, table).Scan(&count)
 	if err != nil {
@@ -452,7 +504,7 @@ SELECT COUNT(*) FROM ALL_TABLES WHERE OWNER = NVL(:1, USER) AND TABLE_NAME = UPP
 func (a *Adapter) tableObjectID(ctx context.Context, tableName string) (int64, error) {
 	schemaName, table := types.SplitQualified(tableName)
 	var objectID int64
-	err := a.db.QueryRowContext(ctx, `
+	err := a.DB().QueryRowContext(ctx, `
 SELECT OBJECT_ID FROM ALL_OBJECTS
 WHERE OWNER = NVL(:1, USER) AND OBJECT_NAME = UPPER(:2) AND OBJECT_TYPE = 'TABLE'
 `, schemaName, table).Scan(&objectID)
@@ -476,7 +528,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	if schemaName != "" {
 		qualifiedBackup = schemaName + "." + backupName
 	}
-	_, err = a.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO %s`,
+	_, err = a.DB().ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO %s`,
 		qualifyTable(tableName), oraIdent(backupName)))
 	if err != nil {
 		return "", fmt.Errorf("Oracle: 备份表失败 (%s→%s): %w", tableName, qualifiedBackup, err)
@@ -535,7 +587,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	}
 
 	if targetExists {
-		if _, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(originalName), oraIdent(rollbackBare))); err != nil {
+		if _, err := a.DB().ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(originalName), oraIdent(rollbackBare))); err != nil {
 			// As with promotion, an Oracle DDL error does not prove that the
 			// rename was rolled back. Verify both names before deciding whether
 			// the target is still in place or has moved to the recovery name.
@@ -564,7 +616,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		}
 	}
 
-	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(backupName), oraIdent(qualifyBare(originalName)))); err != nil {
+	if _, err := a.DB().ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(backupName), oraIdent(qualifyBare(originalName)))); err != nil {
 		// Oracle DDL may commit even when the client loses the response. Inspect
 		// all three names with an independent context before compensating; never
 		// blindly rename the rollback table into a possibly occupied target.
@@ -599,7 +651,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 			// The backup remains in place and the target is absent, so restoring
 			// the previous target cannot overwrite a newly-created target.
 			restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, restoreErr := a.db.ExecContext(restoreCtx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(rollbackName), oraIdent(qualifyBare(originalName))))
+			_, restoreErr := a.DB().ExecContext(restoreCtx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", qualifyTable(rollbackName), oraIdent(qualifyBare(originalName))))
 			restoreCancel()
 			if restoreErr != nil {
 				return errors.Join(
@@ -614,7 +666,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	}
 
 	if rollbackExists {
-		if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE %s PURGE", qualifyTable(rollbackName))); err != nil {
+		if _, err := a.DB().ExecContext(ctx, fmt.Sprintf("DROP TABLE %s PURGE", qualifyTable(rollbackName))); err != nil {
 			// DROP may have committed even if the response was lost. Verify the
 			// recovery table with an independent context before describing its
 			// state; never retry the destructive DDL blindly.
@@ -714,7 +766,7 @@ func oracleRollbackTableName(originalName string) string {
 
 // DropBackup 删除备份表
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s PURGE`, qualifyTable(backupName)))
+	_, err := a.DB().ExecContext(ctx, fmt.Sprintf(`DROP TABLE %s PURGE`, qualifyTable(backupName)))
 	if err != nil {
 		return fmt.Errorf("Oracle: 删除备份表失败: %w", err)
 	}
@@ -1007,7 +1059,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		multiRowBatchSize = maxRowsByParams
 	}
 
-	tx, err := a.db.BeginTx(ctx, nil)
+	tx, err := a.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("Oracle: 开启事务失败: %w", err)
 	}
@@ -1139,7 +1191,7 @@ func normalizeTimestampString(s string, isTS bool) string {
 
 // ExecContext 执行原始 SQL
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
-	_, err := a.db.ExecContext(ctx, sqlText)
+	_, err := a.DB().ExecContext(ctx, sqlText)
 	return err
 }
 
@@ -1150,7 +1202,7 @@ func (a *Adapter) MapType(col types.ColumnMeta) string {
 
 // GetTriggers 获取触发器定义
 func (a *Adapter) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT TRIGGER_NAME, TRIGGERING_EVENT, TRIGGER_TYPE, TABLE_NAME, TRIGGER_BODY
 		FROM USER_TRIGGERS
 		ORDER BY TRIGGER_NAME
@@ -1179,7 +1231,7 @@ func (a *Adapter) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) 
 
 // GetRoutines 获取存储过程和函数定义
 func (a *Adapter) GetRoutines(ctx context.Context) ([]types.RoutineMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT OBJECT_NAME, OBJECT_TYPE
 		FROM USER_OBJECTS
 		WHERE OBJECT_TYPE IN ('PROCEDURE', 'FUNCTION')
@@ -1241,7 +1293,7 @@ func (a *Adapter) FixAutoIncrementSequences(ctx context.Context, tableName strin
 		}
 		alter := fmt.Sprintf(`ALTER TABLE %s MODIFY (%s GENERATED BY DEFAULT ON NULL AS IDENTITY (START WITH LIMIT VALUE))`,
 			qualifyTable(tableName), oraIdent(col.Name))
-		if _, err := a.db.ExecContext(ctx, alter); err == nil {
+		if _, err := a.DB().ExecContext(ctx, alter); err == nil {
 			continue
 		}
 		if err := a.legacySequenceFallback(ctx, tableName, col); err != nil {
@@ -1262,27 +1314,27 @@ func (a *Adapter) legacySequenceFallback(ctx context.Context, tableName string, 
 
 	// 序列不存在则创建（START WITH 为当前最大值+1，空表为 1）
 	var seqCount int
-	if err := a.db.QueryRowContext(ctx,
+	if err := a.DB().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM user_sequences WHERE sequence_name = :1`, seqName).Scan(&seqCount); err != nil {
 		return fmt.Errorf("查询序列失败: %w", err)
 	}
 	if seqCount == 0 {
 		var maxVal sql.NullInt64
-		if err := a.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT MAX(%s) FROM %s`, oraIdent(col.Name), qualifyTable(tableName))).Scan(&maxVal); err != nil {
+		if err := a.DB().QueryRowContext(ctx, fmt.Sprintf(`SELECT MAX(%s) FROM %s`, oraIdent(col.Name), qualifyTable(tableName))).Scan(&maxVal); err != nil {
 			return fmt.Errorf("查询当前最大值失败: %w", err)
 		}
 		start := maxVal.Int64 + 1
 		if !maxVal.Valid {
 			start = 1
 		}
-		if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`CREATE SEQUENCE %s START WITH %d CACHE 20`, oraIdent(seqName), start)); err != nil {
+		if _, err := a.DB().ExecContext(ctx, fmt.Sprintf(`CREATE SEQUENCE %s START WITH %d CACHE 20`, oraIdent(seqName), start)); err != nil {
 			return fmt.Errorf("创建序列失败: %w", err)
 		}
 	}
 
 	// 触发器不存在则创建（CREATE OR REPLACE 保证幂等）
 	var trgCount int
-	if err := a.db.QueryRowContext(ctx,
+	if err := a.DB().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM user_triggers WHERE trigger_name = :1`, trgName).Scan(&trgCount); err != nil {
 		return fmt.Errorf("查询触发器失败: %w", err)
 	}
@@ -1295,7 +1347,7 @@ BEGIN
   :NEW.%s := %s.NEXTVAL;
 END;`,
 			oraIdent(trgName), qualifyTable(tableName), oraIdent(col.Name), oraIdent(col.Name), oraIdent(seqName))
-		if _, err := a.db.ExecContext(ctx, body); err != nil {
+		if _, err := a.DB().ExecContext(ctx, body); err != nil {
 			return fmt.Errorf("创建自增触发器失败: %w", err)
 		}
 	}
@@ -1311,7 +1363,7 @@ func truncateIdent(name string, max int) string {
 }
 
 func (a *Adapter) scanRows(ctx context.Context, query string, args []any, cols []string) ([]types.Row, error) {
-	rows, err := a.db.QueryContext(ctx, query, args...)
+	rows, err := a.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("Oracle: 查询数据失败: %w", err)
 	}
