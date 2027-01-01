@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dbbridge/internal/adapter/pagination"
@@ -26,7 +27,9 @@ import (
 
 // Adapter TDengine 适配器
 type Adapter struct {
-	db    *sql.DB
+	lifecycleMu sync.Mutex
+	dbMu        sync.RWMutex
+	db          *sql.DB
 	brand string
 }
 
@@ -37,6 +40,9 @@ func init() {
 }
 
 func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
 	port := config.Port
 	if port == 0 {
 		port = 6041
@@ -51,23 +57,50 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 	}
 	db.SetMaxOpenConns(10)
 	if err := db.PingContext(ctx); err != nil {
-		db.Close()
-		return fmt.Errorf("TDengine: connect failed: %w", err)
+		return errors.Join(fmt.Errorf("TDengine: connect failed: %w", err), wrapTDengineCloseError(db.Close(), "close uninstalled connection pool failed"))
+	}
+	return a.installConnectionPool(db)
+}
+
+func (a *Adapter) DB() *sql.DB {
+	a.dbMu.RLock()
+	defer a.dbMu.RUnlock()
+	return a.db
+}
+
+func (a *Adapter) installConnectionPool(db *sql.DB) error {
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
+	if a.db != nil {
+		if err := a.db.Close(); err != nil {
+			a.db = nil
+			return errors.Join(fmt.Errorf("TDengine: close old connection pool failed: %w", err), wrapTDengineCloseError(db.Close(), "close uninstalled connection pool failed"))
+		}
 	}
 	a.db = db
 	return nil
 }
 
+func wrapTDengineCloseError(err error, message string) error {
+	if err == nil { return nil }
+	return fmt.Errorf("TDengine: %s: %w", message, err)
+}
+
 func (a *Adapter) Close() error {
-	if a.db != nil {
-		return a.db.Close()
-	}
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
+	if a.db == nil { return nil }
+	db := a.db
+	a.db = nil
+	if err := db.Close(); err != nil { return fmt.Errorf("TDengine: close connection pool failed: %w", err) }
 	return nil
 }
 
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 	var version string
-	err := a.db.QueryRowContext(ctx, "SELECT server_version()").Scan(&version)
+	err := a.DB().QueryRowContext(ctx, "SELECT server_version()").Scan(&version)
 	if err != nil {
 		return "", fmt.Errorf("TDengine: get version failed: %w", err)
 	}
@@ -75,7 +108,7 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 }
 
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT TABLE_NAME, TABLE_TYPE
 		FROM INFORMATION_SCHEMA.INS_TABLES
 		WHERE DB_NAME = DATABASE()
@@ -83,7 +116,7 @@ func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	`)
 	if err != nil {
 		// fallback to SHOW TABLES
-		rows, err = a.db.QueryContext(ctx, "SHOW TABLES")
+		rows, err = a.DB().QueryContext(ctx, "SHOW TABLES")
 		if err != nil {
 			return nil, fmt.Errorf("TDengine: query tables failed: %w", err)
 		}
@@ -182,7 +215,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (schema 
 
 	// DESCRIBE returns field | type | length | note. Scan dynamically because
 	// supported TDengine versions expose different result column counts.
-	rows, err := a.db.QueryContext(ctx, fmt.Sprintf("DESCRIBE `%s`", escapeIdent(tableName)))
+	rows, err := a.DB().QueryContext(ctx, fmt.Sprintf("DESCRIBE `%s`", escapeIdent(tableName)))
 	if err != nil {
 		return schema, fmt.Errorf("TDengine: describe table failed: %w", err)
 	}
@@ -250,7 +283,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (schema 
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	var count int64
-	err := a.db.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM `%s`", escapeIdent(tableName))).Scan(&count)
+	err := a.DB().QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM `%s`", escapeIdent(tableName))).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("TDengine: get row count failed: %w", err)
 	}
@@ -259,7 +292,7 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 
 func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, error) {
 	var count int
-	err := a.db.QueryRowContext(ctx, `
+	err := a.DB().QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM INFORMATION_SCHEMA.INS_TABLES
 		WHERE DB_NAME = DATABASE() AND TABLE_NAME = ?
 	`, tableName).Scan(&count)
@@ -395,7 +428,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 		return "", fmt.Errorf("TDengine: count source table %q before backup failed: %w", tableName, err)
 	}
 
-	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(backupName), escapeIdent(tableName))); err != nil {
+	if _, err := a.DB().ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(backupName), escapeIdent(tableName))); err != nil {
 		// A transport failure may be returned after the server committed the
 		// CREATE. Do not DROP a name whose ownership is uncertain.
 		return "", fmt.Errorf("TDengine: create backup for %q returned an ambiguous error; backup table may exist as %q: %w", tableName, backupName, err)
@@ -466,7 +499,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	dropTable := func(name string) error {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, err := a.db.ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(name)))
+		_, err := a.DB().ExecContext(cleanupCtx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(name)))
 		return err
 	}
 	cleanupStaging := func(cause error) error {
@@ -484,7 +517,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if err != nil {
 		return fmt.Errorf("TDengine: count backup %q before staging failed; target %q was not changed: %w", backupName, originalName, err)
 	}
-	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(stagingName), escapeIdent(backupName))); err != nil {
+	if _, err := a.DB().ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(stagingName), escapeIdent(backupName))); err != nil {
 		// Do not drop the generated name here: CREATE may have failed because
 		// another object already owns it, and cleanup could delete that object.
 		// CREATE may have completed on the server even if its response was
@@ -543,7 +576,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		if err != nil {
 			return cleanupStaging(fmt.Errorf("TDengine: count target %q before replacement failed; target was not changed: %w", originalName, err))
 		}
-		if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(rollbackName), escapeIdent(originalName))); err != nil {
+		if _, err := a.DB().ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(rollbackName), escapeIdent(originalName))); err != nil {
 			// As with every remote DDL, a transport failure cannot establish
 			// whether CREATE committed. Report the possible snapshot name.
 			return cleanupStaging(fmt.Errorf("TDengine: preserve target %q before replacement returned an ambiguous error; target was not changed; rollback snapshot may exist as %q: %w", originalName, rollbackName, err))
@@ -597,7 +630,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		}
 		rollbackCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if _, err := a.db.ExecContext(rollbackCtx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(originalName), escapeIdent(rollbackName))); err != nil {
+		if _, err := a.DB().ExecContext(rollbackCtx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(originalName), escapeIdent(rollbackName))); err != nil {
 			return fmt.Errorf("%w; restoring previous target %q failed: %v; rollback snapshot retained in %q", cause, originalName, err, rollbackName)
 		}
 		restoredSchema, schemaErr := a.GetTableSchema(rollbackCtx, originalName)
@@ -621,7 +654,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	}
 
 	if targetExists {
-		if _, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE `%s`", escapeIdent(originalName))); err != nil {
+		if _, err := a.DB().ExecContext(ctx, fmt.Sprintf("DROP TABLE `%s`", escapeIdent(originalName))); err != nil {
 			// A transport error does not prove the server rejected the DDL:
 			// DROP may have committed remotely before the response was lost.
 			// Never delete either recovery copy while the target's state is
@@ -630,7 +663,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 				originalName, err, rollbackName, stagingName)
 		}
 	}
-	if _, err := a.db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(originalName), escapeIdent(stagingName))); err != nil {
+	if _, err := a.DB().ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` AS SELECT * FROM `%s`", escapeIdent(originalName), escapeIdent(stagingName))); err != nil {
 		return restoreOriginal(fmt.Errorf("TDengine: recreate target %q failed: %w", originalName, err))
 	}
 	restoredSchema, err := a.GetTableSchema(ctx, originalName)
@@ -666,7 +699,7 @@ func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	if !isValidTDengineBackupName(backupName) {
 		return fmt.Errorf("TDengine: refusing to drop non-backup table %q", backupName)
 	}
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(backupName)))
+	_, err := a.DB().ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS `%s`", escapeIdent(backupName)))
 	if err != nil {
 		return fmt.Errorf("TDengine: drop backup %q failed: %w", backupName, err)
 	}
@@ -759,7 +792,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 
 	oneRowPlaceholders := "(" + strings.Repeat("?,", len(columns)-1) + "?)"
 
-	tx, err := a.db.BeginTx(ctx, nil)
+	tx, err := a.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("TDengine: begin tx failed: %w", err)
 	}
@@ -803,7 +836,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 }
 
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
-	_, err := a.db.ExecContext(ctx, sqlText)
+	_, err := a.DB().ExecContext(ctx, sqlText)
 	return err
 }
 
@@ -828,7 +861,7 @@ func (a *Adapter) GenerateRoutineDDL(routine types.RoutineMeta, targetDialect ty
 }
 
 func (a *Adapter) scanRows(ctx context.Context, query string, args []any, cols []string) ([]types.Row, error) {
-	rows, err := a.db.QueryContext(ctx, query, args...)
+	rows, err := a.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("TDengine: query data failed: %w", err)
 	}
