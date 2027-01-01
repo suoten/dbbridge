@@ -153,7 +153,7 @@ func (a *Adapter) installConnectionPool(db *sql.DB) error {
 	defer a.dbMu.Unlock()
 
 	if a.db != nil {
-		if err := a.DB().Close(); err != nil {
+		if err := a.db.Close(); err != nil {
 			a.db = nil
 			return errors.Join(
 				fmt.Errorf("Oracle: 关闭旧连接池失败: %w", err),
