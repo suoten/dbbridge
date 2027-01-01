@@ -1080,6 +1080,9 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 					} else if backupCreated {
 						o.log("ERROR", tableName, fmt.Sprintf("完整备份副本 %s 已保留，但后续步骤失败: %v", backupName, err))
 					}
+					if backupName != "" && !backupCreated {
+						return 0, fmt.Errorf("备份目标表失败；残留对象 %q 未验证为可恢复备份: %w", backupName, err)
+					}
 					return 0, fmt.Errorf("备份目标表失败: %w", err)
 				}
 				o.log("INFO", tableName, fmt.Sprintf("已备份为 %s", backupName))
