@@ -176,7 +176,7 @@ func TestMigrateTableCleansPartialTargetThenRestoresBackup(t *testing.T) {
 
 func TestMigrateTableRegistersBackupWhenOriginalDropFails(t *testing.T) {
 	dropErr := errors.New("simulated failure dropping original table")
-	target := &migrationCleanupTarget{tableExists: true, backupErr: dropErr}
+	target := &migrationCleanupTarget{tableExists: true, backupErr: &types.BackupCreatedError{BackupName: "target_table_backup", Err: dropErr}}
 	o := newCleanupTestOrchestrator(types.MigrationConfig{BackupBefore: true}, target)
 
 	_, err := o.migrateTable(context.Background(), "source_table", "target_table")
@@ -192,6 +192,23 @@ func TestMigrateTableRegistersBackupWhenOriginalDropFails(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "target_table_backup") {
 		t.Fatalf("error = %v, want actionable backup name", err)
+	}
+}
+
+func TestMigrateTableDoesNotRegisterUnverifiedBackupArtifact(t *testing.T) {
+	partialErr := errors.New("copy failed; partial artifact retained")
+	target := &migrationCleanupTarget{tableExists: true, backupErr: partialErr}
+	o := newCleanupTestOrchestrator(types.MigrationConfig{BackupBefore: true}, target)
+
+	_, err := o.migrateTable(context.Background(), "source_table", "target_table")
+	if err == nil || !errors.Is(err, partialErr) {
+		t.Fatalf("migrateTable() error = %v, want wrapped partial backup error", err)
+	}
+	if len(o.backups) != 0 {
+		t.Fatalf("backup records = %+v, want no recoverable backup registration for an unverified artifact", o.backups)
+	}
+	if !strings.Contains(err.Error(), "target_table_backup") {
+		t.Fatalf("error = %v, want retained artifact name", err)
 	}
 }
 
