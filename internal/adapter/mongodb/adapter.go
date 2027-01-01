@@ -163,7 +163,7 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 	defer release()
 
 	var result bson.M
-	err := a.clientHandle().Database("admin").RunCommand(ctx, bson.D{{Key: "buildInfo", Value: 1}}).Decode(&result)
+	err = a.clientHandle().Database("admin").RunCommand(ctx, bson.D{{Key: "buildInfo", Value: 1}}).Decode(&result)
 	if err != nil {
 		return "", fmt.Errorf("MongoDB: 获取版本失败: %w", err)
 	}
