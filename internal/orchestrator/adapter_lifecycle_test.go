@@ -108,7 +108,6 @@ func TestRunReportsSourceAdapterCloseFailure(t *testing.T) {
 	}
 }
 
-
 func TestRecordCleanupWarningAddsToActiveReport(t *testing.T) {
 	report := &types.MigrationReport{}
 	o := &Orchestrator{activeReport: report}
