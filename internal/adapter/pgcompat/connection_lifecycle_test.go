@@ -841,9 +841,9 @@ type snapshotExportFailureTx struct {
 }
 
 var (
-	snapshotExportFailure = errors.New("snapshot export query failed")
+	snapshotExportFailure               = errors.New("snapshot export query failed")
 	registerSnapshotExportFailureDriver sync.Once
-	snapshotExportFailureStates = make(map[string]*snapshotExportFailureState)
+	snapshotExportFailureStates         = make(map[string]*snapshotExportFailureState)
 )
 
 func (d snapshotExportFailureDriver) Open(name string) (driver.Conn, error) {
