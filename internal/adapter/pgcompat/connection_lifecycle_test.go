@@ -322,3 +322,53 @@ func TestReleaseAllExportedSnapshotsAggregatesCleanupErrors(t *testing.T) {
 		t.Errorf("snapshot registry still contains %d entries after cleanup", len(adapter.snapshots))
 	}
 }
+
+func TestInstallConnectionPoolRejectsReplacementWhenSnapshotCleanupFails(t *testing.T) {
+	registerSnapshotCleanupErrorDriver.Do(func() {
+		sql.Register("pgcompat-snapshot-cleanup-errors", snapshotCleanupErrorDriver{})
+	})
+
+	oldDB, err := sql.Open("pgcompat-snapshot-cleanup-errors", "one")
+	if err != nil {
+		t.Fatalf("open old connection pool: %v", err)
+	}
+	t.Cleanup(func() { _ = oldDB.Close() })
+	snapshotConn, err := oldDB.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("get snapshot connection: %v", err)
+	}
+	tx, err := snapshotConn.BeginTx(context.Background(), &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		_ = snapshotConn.Close()
+		t.Fatalf("begin snapshot transaction: %v", err)
+	}
+
+	newDB := openLifecycleTestDB(t)
+	adapter := New("postgres")
+	adapter.db = oldDB
+	adapter.snapshots = map[string]*exportedSnapshot{
+		"snapshot-one": {conn: snapshotConn, tx: tx, token: "snapshot-one"},
+	}
+
+	adapter.snapshotMu.Lock()
+	err = adapter.installConnectionPool(newDB)
+	adapter.snapshotMu.Unlock()
+	if !errors.Is(err, snapshotRollbackFailureOne) {
+		t.Fatalf("replacement error = %v, want snapshot rollback failure", err)
+	}
+	if adapter.db != nil || !adapter.closed {
+		t.Fatal("adapter must remain closed without an active pool after snapshot cleanup failure")
+	}
+	if len(adapter.snapshots) != 0 {
+		t.Fatalf("snapshot registry still contains %d entries", len(adapter.snapshots))
+	}
+	if err := oldDB.Ping(); err == nil {
+		t.Fatal("old connection pool remained usable after failed replacement")
+	}
+	if err := newDB.Ping(); err != nil {
+		t.Fatalf("replacement pool should remain caller-owned and usable: %v", err)
+	}
+}
