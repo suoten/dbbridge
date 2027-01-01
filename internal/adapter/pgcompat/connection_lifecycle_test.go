@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -253,6 +254,7 @@ var (
 	snapshotRollbackFailureTwo         = errors.New("snapshot rollback failure two")
 	snapshotConnectionCloseFailure     = errors.New("snapshot connection close failure")
 	registerSnapshotCleanupErrorDriver sync.Once
+	snapshotConnectionCloseObserved atomic.Bool
 )
 
 func (snapshotCleanupErrorDriver) Open(name string) (driver.Conn, error) {
@@ -273,7 +275,12 @@ func (snapshotCleanupErrorDriver) Open(name string) (driver.Conn, error) {
 func (c snapshotCleanupErrorConn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("Prepare is not supported")
 }
-func (c snapshotCleanupErrorConn) Close() error { return c.closeErr }
+func (c snapshotCleanupErrorConn) Close() error {
+	if c.closeErr != nil {
+		snapshotConnectionCloseObserved.Store(true)
+	}
+	return c.closeErr
+}
 func (c snapshotCleanupErrorConn) Begin() (driver.Tx, error) {
 	return snapshotCleanupErrorTx{rollbackErr: c.rollbackErr}, nil
 }
@@ -331,10 +338,11 @@ func TestReleaseAllExportedSnapshotsAggregatesCleanupErrors(t *testing.T) {
 	}
 }
 
-func TestReleaseAllExportedSnapshotsReportsConnectionCloseFailure(t *testing.T) {
+func TestReleaseAllExportedSnapshotsAttemptsConnectionCloseAndClearsRegistry(t *testing.T) {
 	registerSnapshotCleanupErrorDriver.Do(func() {
 		sql.Register("pgcompat-snapshot-cleanup-errors", snapshotCleanupErrorDriver{})
 	})
+	snapshotConnectionCloseObserved.Store(false)
 
 	db, err := sql.Open("pgcompat-snapshot-cleanup-errors", "close")
 	if err != nil {
@@ -364,11 +372,16 @@ func TestReleaseAllExportedSnapshotsReportsConnectionCloseFailure(t *testing.T) 
 	err = adapter.releaseAllExportedSnapshots()
 	adapter.snapshotMu.Unlock()
 
-	if !errors.Is(err, snapshotConnectionCloseFailure) {
-		t.Fatalf("cleanup error = %v, want snapshot connection close failure", err)
+	// database/sql does not surface the underlying driver Conn.Close error
+	// through sql.Conn.Close, but it must still attempt to close the connection.
+	if err != nil {
+		t.Fatalf("cleanup returned unexpected error: %v", err)
+	}
+	if !snapshotConnectionCloseObserved.Load() {
+		t.Fatal("snapshot cleanup did not attempt to close the underlying driver connection")
 	}
 	if len(adapter.snapshots) != 0 {
-		t.Errorf("snapshot registry still contains %d entries after connection close failure", len(adapter.snapshots))
+		t.Errorf("snapshot registry still contains %d entries after connection cleanup", len(adapter.snapshots))
 	}
 }
 
