@@ -186,12 +186,24 @@ func TestEmbeddedPGE2E(t *testing.T) {
 			t.Fatalf("快照建立后的并发变更失败: %v", err)
 		}
 	}
-	snapshotRows, err := pg.ReadDataSegmentWithSnapshot(ctx, snapshotID, "users", []string{"id"}, nil, bounds[len(bounds)-1], 200)
-	if err != nil {
-		t.Fatalf("读取一致性快照失败: %v", err)
+	// Read in multiple keyset batches after the concurrent mutations. Every
+	// batch must import the same snapshot: the deleted row remains visible,
+	// the updated value stays old, and the newly inserted row stays invisible.
+	var snapshotRows []types.Row
+	var lastKeys []any
+	for {
+		batch, err := pg.ReadDataSegmentWithSnapshot(ctx, snapshotID, "users", []string{"id"}, lastKeys, nil, 13)
+		if err != nil {
+			t.Fatalf("分批读取一致性快照失败: %v", err)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		snapshotRows = append(snapshotRows, batch...)
+		lastKeys = []any{batch[len(batch)-1]["id"]}
 	}
 	if len(snapshotRows) != 100 {
-		t.Fatalf("一致性快照行数 = %d, want 100", len(snapshotRows))
+		t.Fatalf("多批一致性快照行数 = %d, want 100", len(snapshotRows))
 	}
 	seenID1, seenID2, seenID101 := false, false, false
 	for _, row := range snapshotRows {
@@ -208,7 +220,7 @@ func TestEmbeddedPGE2E(t *testing.T) {
 		}
 	}
 	if !seenID1 || !seenID2 || seenID101 {
-		t.Errorf("快照数据不一致: id1=%v id2=%v id101=%v", seenID1, seenID2, seenID101)
+		t.Errorf("多批快照数据不一致: id1=%v id2=%v id101=%v", seenID1, seenID2, seenID101)
 	}
 	pgSchema, err := pg.GetTableSchema(ctx, "users")
 	if err != nil {
