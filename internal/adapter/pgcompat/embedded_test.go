@@ -324,6 +324,14 @@ func TestEmbeddedPGE2E(t *testing.T) {
 	if n, err := dst.GetRowCount(ctx, "users"); err != nil || n != 100 {
 		t.Fatalf("回迁后 SQLite 行数 = %d, err = %v, want 100", n, err)
 	}
+
+	// Close must serialize with snapshot creation and reject new exporters.
+	if err := pg.Close(); err != nil {
+		t.Fatalf("关闭 PostgreSQL 适配器失败: %v", err)
+	}
+	if _, err := pg.BeginConsistentSnapshot(ctx); err == nil || !strings.Contains(err.Error(), "适配器已关闭") {
+		t.Fatalf("关闭后创建快照应返回适配器已关闭错误，实际: %v", err)
+	}
 }
 
 func envOr(k, def string) string {

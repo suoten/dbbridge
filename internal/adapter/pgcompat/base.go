@@ -59,6 +59,7 @@ type Base struct {
 	filters            map[string]string // 按表 WHERE 过滤（源端读取生效，见 SetTableFilters）
 	snapshotMu         sync.RWMutex
 	snapshots          map[string]*exportedSnapshot
+	closed             bool
 }
 
 // sqlDriver 按品牌选择底层驱动：
@@ -161,22 +162,24 @@ func (a *Base) Connect(ctx context.Context, config types.ConnectionConfig) error
 		db.Close()
 		return fmt.Errorf("%s: 连接失败: %w", a.brand(), err)
 	}
+	a.snapshotMu.Lock()
 	a.db = db
+	a.closed = false
+	a.snapshotMu.Unlock()
 	return nil
 }
 
-// Close 关闭连接
+// Close 关闭连接。持有生命周期锁完成快照释放和连接池关闭，防止并发
+// BeginConsistentSnapshot 在快照登记后才发现连接池已经关闭。
 func (a *Base) Close() error {
-	var closeErr error
 	a.snapshotMu.Lock()
-	snapshots := make([]*exportedSnapshot, 0, len(a.snapshots))
+	defer a.snapshotMu.Unlock()
+
+	a.closed = true
+	var closeErr error
 	for id, snapshot := range a.snapshots {
-		snapshots = append(snapshots, snapshot)
-		delete(a.snapshots, id)
-	}
-	a.snapshotMu.Unlock()
-	for _, snapshot := range snapshots {
 		closeErr = errors.Join(closeErr, releaseExportedSnapshot(a.brand(), snapshot))
+		delete(a.snapshots, id)
 	}
 	if a.db != nil {
 		closeErr = errors.Join(closeErr, a.db.Close())
@@ -2988,6 +2991,13 @@ func (a *Base) BeginConsistentSnapshot(ctx context.Context) (string, error) {
 	if !a.SupportsConsistentSnapshot() {
 		return "", fmt.Errorf("%s: 不支持 PostgreSQL 导出快照", a.brand())
 	}
+	// Serialize exporter creation with Close. Keep the lock until the new
+	// snapshot is registered, so Close cannot miss an in-flight exporter.
+	a.snapshotMu.Lock()
+	defer a.snapshotMu.Unlock()
+	if a.closed || a.db == nil {
+		return "", fmt.Errorf("%s: 适配器已关闭，无法创建一致性快照", a.brand())
+	}
 	snapshotCtx, cancelSnapshot := context.WithCancel(ctx)
 	conn, err := a.db.Conn(snapshotCtx)
 	if err != nil {
@@ -3006,18 +3016,15 @@ func (a *Base) BeginConsistentSnapshot(ctx context.Context) (string, error) {
 		return "", errors.Join(fmt.Errorf("%s: 导出一致性快照失败: %w", a.brand(), err),
 			releaseExportedSnapshot(a.brand(), snapshot))
 	}
-	a.snapshotMu.Lock()
 	if a.snapshots == nil {
 		a.snapshots = make(map[string]*exportedSnapshot)
 	}
 	if _, exists := a.snapshots[token]; exists {
-		a.snapshotMu.Unlock()
 		return "", errors.Join(fmt.Errorf("%s: 导出快照标识重复", a.brand()),
 			releaseExportedSnapshot(a.brand(), snapshot))
 	}
 	snapshot.token = token
 	a.snapshots[token] = snapshot
-	a.snapshotMu.Unlock()
 	return token, nil
 }
 
@@ -3025,21 +3032,19 @@ func (a *Base) BeginConsistentSnapshot(ctx context.Context) (string, error) {
 // workers have stopped importing/using this snapshot.
 func (a *Base) EndConsistentSnapshot(ctx context.Context, snapshotID string) error {
 	a.snapshotMu.Lock()
+	defer a.snapshotMu.Unlock()
 	snapshot, ok := a.snapshots[snapshotID]
-	if ok {
-		delete(a.snapshots, snapshotID)
-	}
-	a.snapshotMu.Unlock()
 	if !ok {
 		return fmt.Errorf("%s: 一致性快照不存在或已释放", a.brand())
 	}
-	// The transaction owns a cancellable context created at export time.
-	// Cancelling it interrupts the exporter even when the caller's cleanup
-	// context has expired; Tx.Rollback itself has no context-aware variant.
+	// Keep the lifecycle lock until rollback and connection return finish;
+	// Close must not close the pool while exporter cleanup is still running.
 	if ctx.Err() != nil && snapshot.cancel != nil {
 		snapshot.cancel()
 	}
-	return releaseExportedSnapshot(a.brand(), snapshot)
+	err := releaseExportedSnapshot(a.brand(), snapshot)
+	delete(a.snapshots, snapshotID)
+	return err
 }
 
 // withConsistentSnapshot imports the exported snapshot before executing any
