@@ -244,8 +244,8 @@ type snapshotCleanupErrorConn struct{ rollbackErr error }
 type snapshotCleanupErrorTx struct{ rollbackErr error }
 
 var (
-	snapshotRollbackFailureOne = errors.New("snapshot rollback failure one")
-	snapshotRollbackFailureTwo = errors.New("snapshot rollback failure two")
+	snapshotRollbackFailureOne         = errors.New("snapshot rollback failure one")
+	snapshotRollbackFailureTwo         = errors.New("snapshot rollback failure two")
 	registerSnapshotCleanupErrorDriver sync.Once
 )
 
