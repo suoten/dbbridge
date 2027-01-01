@@ -90,17 +90,10 @@ func openLifecycleTestDB(t *testing.T) *sql.DB {
 	return db
 }
 
-func appendSnapshot(snapshots map[string]*exportedSnapshot, id string, snapshot *exportedSnapshot) map[string]*exportedSnapshot {
-	if snapshots == nil {
-		snapshots = make(map[string]*exportedSnapshot)
-	}
-	snapshots[id] = snapshot
-	return snapshots
-}
-
 func TestReleaseAllExportedSnapshotsClearsRegistry(t *testing.T) {
 	db := openLifecycleTestDB(t)
 	adapter := New("postgres")
+	adapter.snapshots = make(map[string]*exportedSnapshot)
 	cancelled := make(map[string]bool)
 	for _, id := range []string{"snapshot-one", "snapshot-two"} {
 		conn, err := db.Conn(context.Background())
@@ -113,12 +106,12 @@ func TestReleaseAllExportedSnapshotsClearsRegistry(t *testing.T) {
 			t.Fatalf("begin transaction for %s: %v", id, err)
 		}
 		snapshotID := id
-		adapter.snapshots = appendSnapshot(adapter.snapshots, id, &exportedSnapshot{
+		adapter.snapshots[id] = &exportedSnapshot{
 			conn: conn,
 			tx: tx,
 			cancel: func() { cancelled[snapshotID] = true },
 			token: id,
-		})
+		}
 	}
 
 	adapter.snapshotMu.Lock()
