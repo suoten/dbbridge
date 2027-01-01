@@ -661,3 +661,160 @@ func TestEndConsistentSnapshotWaitsForActiveReader(t *testing.T) {
 		t.Fatal("EndConsistentSnapshot did not remove the exporter from the registry")
 	}
 }
+
+
+type snapshotBeginLifecycleGate struct {
+	queryEntered chan struct{}
+	releaseQuery chan struct{}
+}
+
+type snapshotBeginLifecycleDriver struct {
+	gate *snapshotBeginLifecycleGate
+}
+
+type snapshotBeginLifecycleConn struct {
+	gate *snapshotBeginLifecycleGate
+}
+
+type snapshotBeginLifecycleTx struct {
+	conn *snapshotBeginLifecycleConn
+}
+
+type snapshotBeginLifecycleRows struct {
+	returned bool
+}
+
+var (
+	registerSnapshotBeginLifecycleDriver sync.Once
+	snapshotBeginGate = &snapshotBeginLifecycleGate{
+		queryEntered: make(chan struct{}),
+		releaseQuery: make(chan struct{}),
+	}
+)
+
+func (d snapshotBeginLifecycleDriver) Open(string) (driver.Conn, error) {
+	return &snapshotBeginLifecycleConn{gate: d.gate}, nil
+}
+
+func (c *snapshotBeginLifecycleConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("Prepare is not supported")
+}
+
+func (c *snapshotBeginLifecycleConn) Close() error { return nil }
+
+func (c *snapshotBeginLifecycleConn) Begin() (driver.Tx, error) {
+	return &snapshotBeginLifecycleTx{conn: c}, nil
+}
+
+func (c *snapshotBeginLifecycleConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &snapshotBeginLifecycleTx{conn: c}, nil
+}
+
+func (c *snapshotBeginLifecycleConn) QueryContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+	select {
+	case <-c.gate.queryEntered:
+	default:
+		close(c.gate.queryEntered)
+	}
+	select {
+	case <-c.gate.releaseQuery:
+		return &snapshotBeginLifecycleRows{}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *snapshotBeginLifecycleConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+	return driver.RowsAffected(0), nil
+}
+
+func (tx *snapshotBeginLifecycleTx) Commit() error   { return nil }
+func (tx *snapshotBeginLifecycleTx) Rollback() error { return nil }
+
+func (r *snapshotBeginLifecycleRows) Columns() []string { return []string{"snapshot"} }
+func (r *snapshotBeginLifecycleRows) Close() error       { return nil }
+func (r *snapshotBeginLifecycleRows) Next(dest []driver.Value) error {
+	if r.returned {
+		return io.EOF
+	}
+	dest[0] = "snapshot-begin-lifecycle"
+	r.returned = true
+	return nil
+}
+
+func TestCloseWaitsForSnapshotExportToFinish(t *testing.T) {
+	registerSnapshotBeginLifecycleDriver.Do(func() {
+		sql.Register("pgcompat-snapshot-begin-lifecycle", snapshotBeginLifecycleDriver{gate: snapshotBeginGate})
+	})
+	db, err := sql.Open("pgcompat-snapshot-begin-lifecycle", "")
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-snapshotBeginGate.releaseQuery:
+		default:
+			close(snapshotBeginGate.releaseQuery)
+		}
+		_ = db.Close()
+	})
+
+	adapter := New("postgres")
+	adapter.db = db
+	beginDone := make(chan struct {
+		token string
+		err   error
+	}, 1)
+	go func() {
+		token, err := adapter.BeginConsistentSnapshot(context.Background())
+		beginDone <- struct {
+			token string
+			err   error
+		}{token: token, err: err}
+	}()
+
+	select {
+	case <-snapshotBeginGate.queryEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot export query did not start")
+	}
+
+	closeDone := make(chan error, 1)
+	closeStarted := make(chan struct{})
+	go func() {
+		close(closeStarted)
+		closeDone <- adapter.Close()
+	}()
+	<-closeStarted
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned while snapshot export was still in progress: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(snapshotBeginGate.releaseQuery)
+	select {
+	case result := <-beginDone:
+		if result.err != nil {
+			t.Fatalf("BeginConsistentSnapshot: %v", result.err)
+		}
+		if result.token != "snapshot-begin-lifecycle" {
+			t.Fatalf("snapshot token = %q, want snapshot-begin-lifecycle", result.token)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot export did not finish after query was released")
+	}
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not proceed after snapshot registration completed")
+	}
+	if adapter.db != nil || !adapter.closed || len(adapter.snapshots) != 0 {
+		t.Fatal("Close did not clear the pool, snapshot registry, and closed state")
+	}
+}
