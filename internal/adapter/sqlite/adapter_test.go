@@ -405,3 +405,78 @@ func TestWriteDataRollsBackEarlierBatchesWhenLaterBatchFails(t *testing.T) {
 		t.Fatalf("第二批失败后仍残留 %d 行，事务应回滚首批写入", count)
 	}
 }
+
+func TestConnectReplacesAndClosesPreviousPool(t *testing.T) {
+	ctx := context.Background()
+	config := types.ConnectionConfig{Database: filepath.Join(t.TempDir(), "lifecycle.db")}
+	adapter := &Adapter{}
+
+	if err := adapter.Connect(ctx, config); err != nil {
+		t.Fatalf("first Connect() error = %v", err)
+	}
+	oldDB := adapter.DB()
+	if oldDB == nil {
+		t.Fatal("first Connect() did not install a pool")
+	}
+
+	if err := adapter.Connect(ctx, config); err != nil {
+		t.Fatalf("second Connect() error = %v", err)
+	}
+	if oldDB.PingContext(ctx) != sql.ErrDBClosed {
+		t.Fatal("second Connect() should close the previous pool")
+	}
+	if adapter.DB() == nil {
+		t.Fatal("second Connect() did not install a new pool")
+	}
+	if err := adapter.DB().PingContext(ctx); err != nil {
+		t.Fatalf("new pool PingContext() error = %v", err)
+	}
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+}
+
+func TestFailedConnectPreservesExistingPool(t *testing.T) {
+	ctx := context.Background()
+	adapter := &Adapter{}
+	goodConfig := types.ConnectionConfig{Database: filepath.Join(t.TempDir(), "existing.db")}
+	if err := adapter.Connect(ctx, goodConfig); err != nil {
+		t.Fatalf("initial Connect() error = %v", err)
+	}
+	oldDB := adapter.DB()
+
+	badConfig := types.ConnectionConfig{Database: filepath.Join(t.TempDir(), "missing", "database.db")}
+	if err := adapter.Connect(ctx, badConfig); err == nil {
+		t.Fatal("Connect() with an invalid parent directory should fail")
+	}
+	if adapter.DB() != oldDB {
+		t.Fatal("failed Connect() should preserve the existing pool")
+	}
+	if err := adapter.DB().PingContext(ctx); err != nil {
+		t.Fatalf("existing pool should remain usable after failed Connect(): %v", err)
+	}
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+}
+
+func TestCloseClearsPoolAndIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	adapter := &Adapter{}
+	if err := adapter.Connect(ctx, types.ConnectionConfig{Database: filepath.Join(t.TempDir(), "close.db")}); err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+	oldDB := adapter.DB()
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if adapter.DB() != nil {
+		t.Fatal("Close() should clear the pool reference")
+	}
+	if err := oldDB.PingContext(ctx); err != sql.ErrDBClosed {
+		t.Fatalf("closed pool PingContext() error = %v, want sql.ErrDBClosed", err)
+	}
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("second Close() error = %v", err)
+	}
+}
