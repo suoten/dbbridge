@@ -236,7 +236,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	if err != nil {
 		// SELECT INTO 已创建备份副本。保留并返回其名称，即使原表删除失败，
 		// 让编排器登记这个可恢复点，避免留下不可发现的孤立备份表。
-		return backupName, fmt.Errorf("access: 删除原表 %q 失败；备份副本 %q 已创建并保留，原表仍可能存在: %w", tableName, backupName, err)
+		return backupName, &types.BackupCreatedError{BackupName: backupName, Err: fmt.Errorf("access: 删除原表 %q 失败；备份副本已完整创建并保留，原表仍存在: %w", tableName, err)}
 	}
 	return backupName, nil
 }
