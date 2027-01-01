@@ -468,3 +468,93 @@ func TestCloseClearsPoolAndReportsDriverCloseFailure(t *testing.T) {
 		t.Fatalf("second Close should remain idempotent after a driver close failure: %v", err)
 	}
 }
+
+type snapshotReadLifecycleDriver struct{}
+type snapshotReadLifecycleConn struct{}
+type snapshotReadLifecycleTx struct{}
+
+var registerSnapshotReadLifecycleDriver sync.Once
+
+func (snapshotReadLifecycleDriver) Open(string) (driver.Conn, error) {
+	return snapshotReadLifecycleConn{}, nil
+}
+func (snapshotReadLifecycleConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("Prepare is not supported")
+}
+func (snapshotReadLifecycleConn) Close() error { return nil }
+func (snapshotReadLifecycleConn) Begin() (driver.Tx, error) {
+	return snapshotReadLifecycleTx{}, nil
+}
+func (snapshotReadLifecycleConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return snapshotReadLifecycleTx{}, nil
+}
+func (snapshotReadLifecycleConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+	return driver.RowsAffected(0), nil
+}
+func (snapshotReadLifecycleTx) Commit() error   { return nil }
+func (snapshotReadLifecycleTx) Rollback() error { return nil }
+
+func TestCloseWaitsForConsistentSnapshotReader(t *testing.T) {
+	registerSnapshotReadLifecycleDriver.Do(func() {
+		sql.Register("pgcompat-snapshot-read-lifecycle", snapshotReadLifecycleDriver{})
+	})
+	db, err := sql.Open("pgcompat-snapshot-read-lifecycle", "")
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	adapter := New("postgres")
+	adapter.db = db
+	adapter.snapshots = map[string]*exportedSnapshot{
+		"snapshot-token": {token: "snapshot-token"},
+	}
+
+	readerEntered := make(chan struct{})
+	releaseReader := make(chan struct{})
+	readerDone := make(chan error, 1)
+	go func() {
+		readerDone <- adapter.withConsistentSnapshot(context.Background(), "snapshot-token", func(*sql.Tx) error {
+			close(readerEntered)
+			<-releaseReader
+			return nil
+		})
+	}()
+
+	select {
+	case <-readerEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot reader did not enter its callback")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- adapter.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned before the active snapshot reader finished: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(releaseReader)
+	select {
+	case err := <-readerDone:
+		if err != nil {
+			t.Fatalf("snapshot reader: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot reader did not finish after being released")
+	}
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not proceed after the snapshot reader finished")
+	}
+	if adapter.db != nil || !adapter.closed {
+		t.Fatal("Close did not clear the pool and mark the adapter closed")
+	}
+}
