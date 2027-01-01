@@ -2,11 +2,13 @@ package pgcompat
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"dbbridge/internal/adapter/sqlite"
 	types "dbbridge/pkg"
@@ -222,6 +224,48 @@ func TestEmbeddedPGE2E(t *testing.T) {
 	if !seenID1 || !seenID2 || seenID101 {
 		t.Errorf("多批快照数据不一致: id1=%v id2=%v id101=%v", seenID1, seenID2, seenID101)
 	}
+
+	// Releasing an exporter must wait for in-flight snapshot imports. Otherwise
+	// an active worker could lose its snapshot between registry lookup and query.
+	concurrentSnapshotID, err := pg.BeginConsistentSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("导出并发释放测试快照失败: %v", err)
+	}
+	readerEntered := make(chan struct{})
+	allowReaderExit := make(chan struct{})
+	readerDone := make(chan error, 1)
+	go func() {
+		readerDone <- pg.withConsistentSnapshot(ctx, concurrentSnapshotID, func(tx *sql.Tx) error {
+			close(readerEntered)
+			<-allowReaderExit
+			return nil
+		})
+	}()
+	select {
+	case <-readerEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("快照读取未能进入事务")
+	}
+	endStarted := make(chan struct{})
+	endDone := make(chan error, 1)
+	go func() {
+		close(endStarted)
+		endDone <- pg.EndConsistentSnapshot(context.Background(), concurrentSnapshotID)
+	}()
+	<-endStarted
+	select {
+	case err := <-endDone:
+		t.Fatalf("活动读取尚未结束时快照释放不应提前完成: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(allowReaderExit)
+	if err := <-readerDone; err != nil {
+		t.Fatalf("并发快照读取失败: %v", err)
+	}
+	if err := <-endDone; err != nil {
+		t.Fatalf("等待读取完成后释放快照失败: %v", err)
+	}
+
 	pgSchema, err := pg.GetTableSchema(ctx, "users")
 	if err != nil {
 		t.Fatalf("读 PG 结构失败: %v", err)
