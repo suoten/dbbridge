@@ -12,8 +12,10 @@ package access
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"dbbridge/internal/typeconv"
@@ -25,7 +27,9 @@ var _ types.DatabaseAdapter = (*Adapter)(nil)
 
 // Adapter Access 适配器
 type Adapter struct {
-	db    *sql.DB
+	lifecycleMu sync.Mutex
+	dbMu        sync.RWMutex
+	db          *sql.DB
 	brand string
 }
 
@@ -39,10 +43,39 @@ func init() {
 // 在 Windows 上通过 ODBC 连接，其他平台返回错误。
 
 // Close 关闭连接
-func (a *Adapter) Close() error {
+func (a *Adapter) DB() *sql.DB {
+	a.dbMu.RLock()
+	defer a.dbMu.RUnlock()
+	return a.db
+}
+
+func (a *Adapter) installConnectionPool(db *sql.DB) error {
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
 	if a.db != nil {
-		return a.db.Close()
+		if err := a.db.Close(); err != nil {
+			a.db = nil
+			return errors.Join(fmt.Errorf("access: 关闭旧连接池失败: %w", err), wrapAccessCloseError(db.Close()))
+		}
 	}
+	a.db = db
+	return nil
+}
+
+func wrapAccessCloseError(err error) error {
+	if err == nil { return nil }
+	return fmt.Errorf("access: 关闭未安装的新连接池失败: %w", err)
+}
+
+func (a *Adapter) Close() error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
+	if a.db == nil { return nil }
+	db := a.db
+	a.db = nil
+	if err := db.Close(); err != nil { return fmt.Errorf("access: 关闭连接池失败: %w", err) }
 	return nil
 }
 
@@ -50,7 +83,7 @@ func (a *Adapter) Close() error {
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 	// Access 通过 ODBC 获取版本信息有限，返回固定品牌标识
 	var ver string
-	err := a.db.QueryRowContext(ctx, "SELECT Val(GetOption(\"AccessVersion\"))").Scan(&ver)
+	err := a.DB().QueryRowContext(ctx, "SELECT Val(GetOption(\"AccessVersion\"))").Scan(&ver)
 	if err != nil {
 		// 某些 Access 版本不支持 GetOption，降级返回品牌
 		return a.brand, nil
@@ -60,7 +93,7 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 
 // GetTables 获取所有表
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT Name, Type FROM MSysObjects
 		WHERE Type IN (1, 4, 6)
 		AND Name NOT LIKE '~%'
@@ -94,7 +127,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	// Access 通过 ODBC 的 ANSI_NULLS + INFORMATION_SCHEMA 不可用，
 	// 使用 ADOX 风格的列信息查询
 	// 方案：用 SELECT TOP 1 * 读取列信息（ODBC + database/sql 返回 ColumnTypes）
-	rows, err := a.db.QueryContext(ctx,
+	rows, err := a.DB().QueryContext(ctx,
 		fmt.Sprintf("SELECT TOP 1 * FROM [%s]", escapeIdent(tableName)))
 	if err != nil {
 		return schema, fmt.Errorf("access: 获取表结构失败: %w", err)
@@ -163,7 +196,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 // GetRowCount 获取表的行数
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	var count int64
-	err := a.db.QueryRowContext(ctx,
+	err := a.DB().QueryRowContext(ctx,
 		fmt.Sprintf("SELECT COUNT(*) FROM [%s]", escapeIdent(tableName))).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("access: 获取行数失败: %w", err)
@@ -174,7 +207,7 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 // TableExists 检查表是否存在
 func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, error) {
 	var cnt int
-	err := a.db.QueryRowContext(ctx,
+	err := a.DB().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM MSysObjects WHERE Name=? AND Type IN (1,4,6) AND Flags=0`,
 		tableName).Scan(&cnt)
 	if err != nil {
@@ -187,12 +220,12 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
 	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405"))
 	// Access 不支持 RENAME，用 SELECT INTO 复制 + DROP
-	_, err := a.db.ExecContext(ctx,
+	_, err := a.DB().ExecContext(ctx,
 		fmt.Sprintf("SELECT * INTO [%s] FROM [%s]", escapeIdent(backupName), escapeIdent(tableName)))
 	if err != nil {
 		return "", fmt.Errorf("access: 备份表失败 (%s→%s): %w", tableName, backupName, err)
 	}
-	_, err = a.db.ExecContext(ctx,
+	_, err = a.DB().ExecContext(ctx,
 		fmt.Sprintf("DROP TABLE [%s]", escapeIdent(tableName)))
 	if err != nil {
 		return "", fmt.Errorf("access: 删除原表失败: %w", err)
@@ -224,7 +257,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 		return fmt.Errorf("access: 恢复目标 %q 已存在；为避免数据丢失，拒绝覆盖，请先显式处理目标表", originalName)
 	}
 
-	_, err = a.db.ExecContext(ctx,
+	_, err = a.DB().ExecContext(ctx,
 		fmt.Sprintf("SELECT * INTO [%s] FROM [%s]", escapeIdent(originalName), escapeIdent(backupName)))
 	if err == nil {
 		return nil
@@ -250,7 +283,7 @@ func validateAccessRestoreNames(backupName, originalName string) error {
 
 // DropBackup 删除备份表
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
-	_, err := a.db.ExecContext(ctx,
+	_, err := a.DB().ExecContext(ctx,
 		fmt.Sprintf("DROP TABLE [%s]", escapeIdent(backupName)))
 	if err != nil {
 		return fmt.Errorf("access: 删除备份表失败: %w", err)
@@ -424,7 +457,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 
 	oneRowPlaceholders := "(" + strings.Repeat("?,", len(columns)-1) + "?)"
 
-	tx, err := a.db.BeginTx(ctx, nil)
+	tx, err := a.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("access: 开启事务失败: %w", err)
 	}
@@ -470,7 +503,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 
 // ExecContext 执行原始 SQL
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
-	_, err := a.db.ExecContext(ctx, sqlText)
+	_, err := a.DB().ExecContext(ctx, sqlText)
 	return err
 }
 
@@ -501,7 +534,7 @@ func (a *Adapter) GenerateRoutineDDL(routine types.RoutineMeta, targetDialect ty
 
 // scanRows 执行查询并按列名映射为 Row
 func (a *Adapter) scanRows(ctx context.Context, query string, args []any, cols []string) ([]types.Row, error) {
-	rows, err := a.db.QueryContext(ctx, query, args...)
+	rows, err := a.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("access: 查询数据失败: %w", err)
 	}
