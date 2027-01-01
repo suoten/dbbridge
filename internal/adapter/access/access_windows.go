@@ -5,6 +5,7 @@ package access
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -16,6 +17,9 @@ import (
 // Connect 通过 ODBC 连接 Access 数据库
 // Windows 上需安装 Microsoft Access Database Engine（32 位或 64 位需匹配应用位数）
 func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
 	if strings.TrimSpace(config.Database) == "" {
 		return fmt.Errorf("access: 请指定 Access 数据库文件路径（.mdb 或 .accdb）")
 	}
@@ -42,10 +46,8 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 	db.SetMaxOpenConns(1) // Access 是桌面文件型数据库，并发写入受限
 
 	if err := db.PingContext(ctx); err != nil {
-		db.Close()
-		return fmt.Errorf("access: 连接失败: %w（请确认文件路径正确且已安装 Microsoft Access Database Engine）", err)
+		return errors.Join(fmt.Errorf("access: 连接失败: %w（请确认文件路径正确且已安装 Microsoft Access Database Engine）", err), wrapAccessCloseError(db.Close()))
 	}
 
-	a.db = db
-	return nil
+	return a.installConnectionPool(db)
 }
