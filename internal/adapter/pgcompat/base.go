@@ -177,6 +177,20 @@ func (a *Base) Connect(ctx context.Context, config types.ConnectionConfig) error
 // installConnectionPool replaces the active pool after a new pool has passed
 // PingContext. Connect holds snapshotMu while calling this method.
 func (a *Base) installConnectionPool(db *sql.DB) error {
+	// A snapshot token belongs to the server behind the old pool. Never carry
+	// snapshot registrations across a reconnect to a potentially different
+	// server/database.
+	snapshotErr := a.releaseAllExportedSnapshots()
+	if snapshotErr != nil {
+		var poolErr error
+		if a.db != nil && a.db != db {
+			poolErr = a.db.Close()
+		}
+		a.db = nil
+		a.closed = true
+		return errors.Join(fmt.Errorf("%s: 重连前释放一致性快照失败: %w", a.brand(), snapshotErr),
+			wrapRowsCloseError(a.brand(), "关闭旧连接池", poolErr))
+	}
 	if a.db != nil && a.db != db {
 		if err := a.db.Close(); err != nil {
 			// Do not publish the new pool if retiring the old one failed.
@@ -188,6 +202,17 @@ func (a *Base) installConnectionPool(db *sql.DB) error {
 	a.db = db
 	a.closed = false
 	return nil
+}
+
+// releaseAllExportedSnapshots releases every exporter transaction and clears
+// the registry. The caller must hold snapshotMu exclusively.
+func (a *Base) releaseAllExportedSnapshots() error {
+	var releaseErr error
+	for id, snapshot := range a.snapshots {
+		releaseErr = errors.Join(releaseErr, releaseExportedSnapshot(a.brand(), snapshot))
+		delete(a.snapshots, id)
+	}
+	return releaseErr
 }
 
 // Close 关闭连接。持有生命周期锁完成快照释放和连接池关闭，防止并发
