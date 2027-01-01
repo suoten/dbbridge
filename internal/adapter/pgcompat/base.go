@@ -2949,6 +2949,15 @@ type exportedSnapshot struct {
 // releaseExportedSnapshot cancels the transaction context before rollback.
 // database/sql does not accept a context in Tx.Rollback; cancelling the context
 // used by BeginTx is the supported way to interrupt an in-flight exporter.
+// snapshotRollbackError treats ErrTxDone as successful cleanup: database/sql
+// may have already rolled a transaction back after its context was cancelled.
+func snapshotRollbackError(err error) error {
+	if errors.Is(err, sql.ErrTxDone) {
+		return nil
+	}
+	return err
+}
+
 func releaseExportedSnapshot(brand string, snapshot *exportedSnapshot) error {
 	if snapshot == nil {
 		return nil
@@ -2956,13 +2965,8 @@ func releaseExportedSnapshot(brand string, snapshot *exportedSnapshot) error {
 	if snapshot.cancel != nil {
 		snapshot.cancel()
 	}
-	rollbackErr := snapshot.tx.Rollback()
-	// Cancellation may already have completed database/sql's automatic rollback.
-	if errors.Is(rollbackErr, sql.ErrTxDone) {
-		rollbackErr = nil
-	}
 	return errors.Join(
-		wrapRowsCloseError(brand, "回滚一致性快照事务", rollbackErr),
+		wrapRowsCloseError(brand, "回滚一致性快照事务", snapshotRollbackError(snapshot.tx.Rollback())),
 		wrapRowsCloseError(brand, "归还一致性快照连接", snapshot.conn.Close()),
 	)
 }
@@ -3058,7 +3062,7 @@ func (a *Base) withConsistentSnapshot(ctx context.Context, snapshotID string, fn
 	}
 	defer func() {
 		retErr = errors.Join(retErr,
-			wrapRowsCloseError(a.brand(), "回滚快照读取事务", tx.Rollback()),
+			wrapRowsCloseError(a.brand(), "回滚快照读取事务", snapshotRollbackError(tx.Rollback())),
 			wrapRowsCloseError(a.brand(), "归还快照读取连接", conn.Close()))
 	}()
 	// PostgreSQL requires SET TRANSACTION SNAPSHOT to be the first command
