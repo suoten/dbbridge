@@ -48,7 +48,6 @@ func TestRestoreLockNameIsStableAndWithinMySQLLimit(t *testing.T) {
 	}
 }
 
-
 // mysqlLifecycleConnector provides a controllable database/sql pool for lifecycle tests.
 type mysqlLifecycleConnector struct {
 	closeErr error
