@@ -179,7 +179,7 @@ type ConsistentSnapshotSegmentReader interface {
 	EndConsistentSnapshot(context.Context, string) error
 	SegmentBoundariesWithSnapshot(context.Context, string, string, []string, int) ([][]any, error)
 	ReadDataSegmentWithSnapshot(context.Context, string, string, []string, []any, []any, int) ([]Row, error)
- }
+}
 
 // SegmentParallelReader 可选能力：按主键范围切段的单表并行分页读取（PG 系实现）。
 //
