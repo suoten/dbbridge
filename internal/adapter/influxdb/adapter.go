@@ -377,7 +377,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	stop := time.Now().Add(time.Hour)
 	predicate := fmt.Sprintf(`_measurement=%s`, fluxString(tableName))
 	if err := a.clientHandle().DeleteAPI().DeleteWithName(ctx, a.orgName(), a.bucketName(), start, stop, predicate); err != nil {
-		return backupName, fmt.Errorf("InfluxDB: backup %q was created but source deletion failed: %w", backupName, err)
+		return backupName, &types.BackupCreatedError{BackupName: backupName, Err: fmt.Errorf("InfluxDB: backup was created but source deletion failed: %w", err)}
 	}
 	return backupName, nil
 }
