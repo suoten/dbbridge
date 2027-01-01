@@ -478,3 +478,30 @@ func (e *PartialWriteError) Unwrap() error {
 	}
 	return e.Err
 }
+
+
+// BackupCreatedError reports that a complete backup copy exists even though
+// a later step (for example, deleting the source table) failed. The backup is
+// safe to register as a recoverable point; other retained/ambiguous artifacts
+// must not be represented as completed backups.
+type BackupCreatedError struct {
+	BackupName string
+	Err        error
+}
+
+func (e *BackupCreatedError) Error() string {
+	if e == nil {
+		return "backup was created, but a subsequent step failed"
+	}
+	if e.Err == nil {
+		return fmt.Sprintf("backup %q was created, but a subsequent step failed", e.BackupName)
+	}
+	return fmt.Sprintf("backup %q was created, but a subsequent step failed: %v", e.BackupName, e.Err)
+}
+
+func (e *BackupCreatedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
