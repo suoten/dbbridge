@@ -3,6 +3,9 @@ package mongodb
 import (
 	"context"
 	"testing"
+	"time"
+
+	"dbbridge/internal/adapter/lifecycle"
 
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -68,5 +71,54 @@ func TestCloseClearsHandlesBeforeDisconnect(t *testing.T) {
 	}
 	if err := adapter.Close(); err != nil {
 		t.Fatalf("close should be idempotent: %v", err)
+	}
+}
+
+func TestCloseWaitsForActiveOperationLease(t *testing.T) {
+	adapter := &Adapter{}
+	adapter.operations.EndTransition(true)
+	release, err := adapter.operations.Acquire()
+	if err != nil {
+		t.Fatalf("acquire operation lease: %v", err)
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- adapter.Close()
+	}()
+
+	deadline := time.After(time.Second)
+	for {
+		probeRelease, acquireErr := adapter.operations.Acquire()
+		if acquireErr == lifecycle.ErrUnavailable {
+			break
+		}
+		if acquireErr == nil {
+			probeRelease()
+		}
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Close returned before the active operation released: %v", err)
+		case <-deadline:
+			t.Fatal("Close did not enter its lifecycle transition")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned while an operation lease was active: %v", err)
+	default:
+	}
+
+	release()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close after lease release: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not finish after the active operation released")
 	}
 }
