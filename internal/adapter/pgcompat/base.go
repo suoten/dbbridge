@@ -2936,8 +2936,8 @@ func (a *Base) DeleteWatermark(ctx context.Context, tableName string) error {
 // exportedSnapshot retains the exporting transaction for the lifetime of all
 // worker transactions importing its PostgreSQL snapshot.
 type exportedSnapshot struct {
-	conn *sql.Conn
-	tx   *sql.Tx
+	conn  *sql.Conn
+	tx    *sql.Tx
 	token string
 }
 
@@ -3036,7 +3036,9 @@ func (a *Base) withConsistentSnapshot(ctx context.Context, snapshotID string, fn
 func (a *Base) SegmentBoundariesWithSnapshot(ctx context.Context, snapshotID, tableName string, keyColumns []string, segments int) ([][]any, error) {
 	var bounds [][]any
 	err := a.withConsistentSnapshot(ctx, snapshotID, func(tx *sql.Tx) error {
-		if segments <= 0 { segments = 1 }
+		if segments <= 0 {
+			segments = 1
+		}
 		pkList := make([]string, len(keyColumns))
 		orderCols := make([]string, len(keyColumns))
 		for i, c := range keyColumns {
@@ -3046,11 +3048,15 @@ func (a *Base) SegmentBoundariesWithSnapshot(ctx context.Context, snapshotID, ta
 		inner := fmt.Sprintf(`SELECT %s, NTILE(%d) OVER (ORDER BY %s) AS _bucket FROM %s`,
 			strings.Join(pkList, ", "), segments, strings.Join(orderCols, ", "), qualifyTable(tableName))
 		orderColsDesc := make([]string, len(orderCols))
-		for i, c := range orderCols { orderColsDesc[i] = c + ` DESC` }
+		for i, c := range orderCols {
+			orderColsDesc[i] = c + ` DESC`
+		}
 		query := fmt.Sprintf(`SELECT DISTINCT ON (_bucket) _bucket, %s FROM (%s) x ORDER BY _bucket DESC, %s`,
 			strings.Join(pkList, ", "), inner, strings.Join(orderColsDesc, ", "))
 		rows, err := tx.QueryContext(ctx, query)
-		if err != nil { return fmt.Errorf("%s: 计算快照分段边界失败: %w", a.brand(), err) }
+		if err != nil {
+			return fmt.Errorf("%s: 计算快照分段边界失败: %w", a.brand(), err)
+		}
 		defer func() { _ = rows.Close() }()
 		var reversed [][]any
 		for rows.Next() {
@@ -3058,15 +3064,28 @@ func (a *Base) SegmentBoundariesWithSnapshot(ctx context.Context, snapshotID, ta
 			keys := make([]any, len(keyColumns))
 			ptrs := make([]any, len(keyColumns)+1)
 			ptrs[0] = &bucket
-			for i := range keys { keys[i] = new(any); ptrs[i+1] = keys[i] }
-			if err := rows.Scan(ptrs...); err != nil { return fmt.Errorf("%s: 读取快照分段边界失败: %w", a.brand(), err) }
-			for i := range keys { keys[i] = derefScalar(keys[i]) }
+			for i := range keys {
+				keys[i] = new(any)
+				ptrs[i+1] = keys[i]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				return fmt.Errorf("%s: 读取快照分段边界失败: %w", a.brand(), err)
+			}
+			for i := range keys {
+				keys[i] = derefScalar(keys[i])
+			}
 			reversed = append(reversed, keys)
 		}
-		if err := rows.Err(); err != nil { return fmt.Errorf("%s: 遍历快照分段边界失败: %w", a.brand(), err) }
-		if err := rows.Close(); err != nil { return fmt.Errorf("%s: 关闭快照分段边界结果失败: %w", a.brand(), err) }
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("%s: 遍历快照分段边界失败: %w", a.brand(), err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("%s: 关闭快照分段边界结果失败: %w", a.brand(), err)
+		}
 		bounds = make([][]any, len(reversed))
-		for i, b := range reversed { bounds[len(reversed)-1-i] = b }
+		for i, b := range reversed {
+			bounds[len(reversed)-1-i] = b
+		}
 		return nil
 	})
 	return bounds, err
@@ -3076,25 +3095,38 @@ func (a *Base) SegmentBoundariesWithSnapshot(ctx context.Context, snapshotID, ta
 // snapshot. Each batch imports the same snapshot in its own short-lived tx.
 func (a *Base) ReadDataSegmentWithSnapshot(ctx context.Context, snapshotID, tableName string, keyColumns []string, lastKeys, endKeys []any, limit int) ([]types.Row, error) {
 	schema, err := a.GetTableSchema(ctx, tableName)
-	if err != nil { return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err) }
+	if err != nil {
+		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
+	}
 	cols := schemaColumnNames(schema)
 	query := fmt.Sprintf(`SELECT * FROM %s`, qualifyTable(tableName))
 	var args []any
 	var conds []string
 	if lastKeys != nil {
-		if len(lastKeys) != len(keyColumns) { return nil, fmt.Errorf("%s: 游标值数量与主键列数不一致", a.brand()) }
+		if len(lastKeys) != len(keyColumns) {
+			return nil, fmt.Errorf("%s: 游标值数量与主键列数不一致", a.brand())
+		}
 		cond, values := buildCompositeKeysetCond(keyColumns, lastKeys)
-		conds = append(conds, cond); args = append(args, values...)
+		conds = append(conds, cond)
+		args = append(args, values...)
 	}
 	if endKeys != nil {
-		if len(endKeys) != len(keyColumns) { return nil, fmt.Errorf("%s: 段上界数量与主键列数不一致", a.brand()) }
+		if len(endKeys) != len(keyColumns) {
+			return nil, fmt.Errorf("%s: 段上界数量与主键列数不一致", a.brand())
+		}
 		cond, values := buildCompositeLECond(keyColumns, endKeys, len(args))
 		conds = append(conds, cond); args = append(args, values...)
 	}
-	if where, ok := a.whereFilterFor(tableName); ok { conds = append(conds, where) }
-	if len(conds) > 0 { query += ` WHERE ` + strings.Join(conds, " AND ") }
+	if where, ok := a.whereFilterFor(tableName); ok {
+		conds = append(conds, where)
+	}
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, " AND ")
+	}
 	order := make([]string, len(keyColumns))
-	for i, c := range keyColumns { order[i] = `"` + escapeIdent(c) + `"` }
+	for i, c := range keyColumns {
+		order[i] = `"` + escapeIdent(c) + `"`
+	}
 	query += fmt.Sprintf(` ORDER BY %s ASC LIMIT %d`, strings.Join(order, ", "), limit)
 	var rows []types.Row
 	err = a.withConsistentSnapshot(ctx, snapshotID, func(tx *sql.Tx) error {
