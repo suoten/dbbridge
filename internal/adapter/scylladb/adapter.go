@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"dbbridge/internal/adapter/pagination"
+	"dbbridge/internal/adapter/lifecycle"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -24,6 +25,7 @@ type Adapter struct {
 	lifecycleMu sync.Mutex
 	sessionMu   sync.RWMutex
 	session     *gocql.Session
+	operations  lifecycle.Gate
 	brand       string
 	keyspace    string
 }
@@ -89,7 +91,9 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		}
 	}
 
+	a.operations.BeginTransition()
 	a.installSession(session, config.Database)
+	a.operations.EndTransition(true)
 	return nil
 }
 
@@ -124,6 +128,8 @@ func (a *Adapter) installSession(session *gocql.Session, keyspace string) {
 func (a *Adapter) Close() error {
 	a.lifecycleMu.Lock()
 	defer a.lifecycleMu.Unlock()
+	a.operations.BeginTransition()
+	defer a.operations.EndTransition(false)
 	a.sessionMu.Lock()
 	defer a.sessionMu.Unlock()
 	session := a.session
@@ -136,6 +142,11 @@ func (a *Adapter) Close() error {
 }
 
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return "", err
+	}
+	defer finishOperation()
 	var version string
 	if err := a.sessionHandle().Query("SELECT release_version FROM system.local").WithContext(ctx).Consistency(gocql.One).Scan(&version); err != nil {
 		return "", fmt.Errorf("ScyllaDB: 获取版本失败: %w", err)
@@ -144,6 +155,11 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 }
 
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer finishOperation()
 	iter := a.sessionHandle().Query(`
 		SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?
 	`, a.keyspaceName()).WithContext(ctx).Iter()
@@ -163,6 +179,11 @@ func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 }
 
 func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.TableSchema, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return types.TableSchema{}, err
+	}
+	defer finishOperation()
 	schema := types.TableSchema{Name: tableName}
 
 	// ScyllaDB schema 变更需要时间传播到系统表，重试 3 次
@@ -308,6 +329,11 @@ func (a *Adapter) resolveTableName(ctx context.Context, tableName string) (strin
 }
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return 0, err
+	}
+	defer finishOperation()
 	actualName, err := a.resolveTableName(ctx, tableName)
 	if err != nil {
 		return 0, err
@@ -320,6 +346,11 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 }
 
 func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return false, err
+	}
+	defer finishOperation()
 	actual, err := a.resolveTableName(ctx, tableName)
 	if err != nil {
 		return false, err
@@ -335,6 +366,11 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 
 // BackupTable 创建备份表并复制数据
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return "", err
+	}
+	defer finishOperation()
 	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405.000000000"))
 	exists, err := a.TableExists(ctx, backupName)
 	if err != nil {
@@ -366,6 +402,11 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 
 // RestoreFromBackup 只恢复到不存在的目标表；失败时清理不完整目标并保留备份。
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer finishOperation()
 	backupExists, err := a.TableExists(ctx, backupName)
 	if err != nil {
 		return fmt.Errorf("ScyllaDB: 检查备份表失败: %w", err)
@@ -489,6 +530,11 @@ func (a *Adapter) dropTableForCleanup(tableName string) error {
 }
 
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer finishOperation()
 	query := fmt.Sprintf(`DROP TABLE IF EXISTS "%s"`, escapeIdent(backupName))
 	if err := a.sessionHandle().Query(query).WithContext(ctx).Exec(); err != nil {
 		return fmt.Errorf("ScyllaDB: 删除备份表失败: %w", err)
@@ -543,6 +589,11 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 
 // ReadData 读取数据（Cassandra/ScyllaDB 不支持 OFFSET，用 LIMIT + 内存跳过模拟）
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer finishOperation()
 	totalFetch, err := pagination.OffsetFetchLimit(offset, limit)
 	if err != nil {
 		return nil, fmt.Errorf("ScyllaDB: invalid pagination: %w", err)
@@ -591,6 +642,11 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 }
 
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer finishOperation()
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -634,6 +690,11 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 const maxScyllaDBBatchSize = 100
 
 func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []string, rows []types.Row) error {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer finishOperation()
 	if len(rows) == 0 {
 		return nil
 	}
@@ -770,6 +831,11 @@ func convertScyllaValue(val any, cassType string) (any, error) {
 }
 
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer finishOperation()
 	return a.sessionHandle().Query(sqlText).WithContext(ctx).Exec()
 }
 
@@ -778,10 +844,20 @@ func (a *Adapter) MapType(col types.ColumnMeta) string {
 }
 
 func (a *Adapter) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer finishOperation()
 	return nil, nil
 }
 
 func (a *Adapter) GetRoutines(ctx context.Context) ([]types.RoutineMeta, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer finishOperation()
 	return nil, nil
 }
 
