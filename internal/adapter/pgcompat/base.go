@@ -123,6 +123,11 @@ func New(brand string, opts ...Option) *Base {
 
 // Connect 连接 PostgreSQL 数据库
 func (a *Base) Connect(ctx context.Context, config types.ConnectionConfig) error {
+	// Serialize connection establishment with Close and snapshot creation. Without
+	// holding the lifecycle lock across PingContext, Close can mark the adapter
+	// closed while Ping is in flight, after which Connect would resurrect it.
+	a.snapshotMu.Lock()
+	defer a.snapshotMu.Unlock()
 	sslmode := config.SSLMode
 	if sslmode == "" {
 		sslmode = "prefer"
@@ -162,10 +167,8 @@ func (a *Base) Connect(ctx context.Context, config types.ConnectionConfig) error
 		db.Close()
 		return fmt.Errorf("%s: 连接失败: %w", a.brand(), err)
 	}
-	a.snapshotMu.Lock()
 	a.db = db
 	a.closed = false
-	a.snapshotMu.Unlock()
 	return nil
 }
 
