@@ -63,7 +63,9 @@ func (a *Adapter) installConnectionPool(db *sql.DB) error {
 }
 
 func wrapAccessCloseError(err error) error {
-	if err == nil { return nil }
+	if err == nil {
+		return nil
+	}
 	return fmt.Errorf("access: 关闭未安装的新连接池失败: %w", err)
 }
 
@@ -72,10 +74,14 @@ func (a *Adapter) Close() error {
 	defer a.lifecycleMu.Unlock()
 	a.dbMu.Lock()
 	defer a.dbMu.Unlock()
-	if a.db == nil { return nil }
+	if a.db == nil {
+		return nil
+	}
 	db := a.db
 	a.db = nil
-	if err := db.Close(); err != nil { return fmt.Errorf("access: 关闭连接池失败: %w", err) }
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("access: 关闭连接池失败: %w", err)
+	}
 	return nil
 }
 

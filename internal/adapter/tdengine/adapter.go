@@ -82,7 +82,9 @@ func (a *Adapter) installConnectionPool(db *sql.DB) error {
 }
 
 func wrapTDengineCloseError(err error, message string) error {
-	if err == nil { return nil }
+	if err == nil {
+		return nil
+	}
 	return fmt.Errorf("TDengine: %s: %w", message, err)
 }
 
@@ -91,10 +93,14 @@ func (a *Adapter) Close() error {
 	defer a.lifecycleMu.Unlock()
 	a.dbMu.Lock()
 	defer a.dbMu.Unlock()
-	if a.db == nil { return nil }
+	if a.db == nil {
+		return nil
+	}
 	db := a.db
 	a.db = nil
-	if err := db.Close(); err != nil { return fmt.Errorf("TDengine: close connection pool failed: %w", err) }
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("TDengine: close connection pool failed: %w", err)
+	}
 	return nil
 }
 
