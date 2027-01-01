@@ -1,9 +1,9 @@
 package sqlite
 
 import (
-	"database/sql"
 	"bytes"
 	"context"
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
