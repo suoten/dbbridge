@@ -125,3 +125,25 @@ func TestReleaseAllExportedSnapshotsClearsRegistry(t *testing.T) {
 		t.Fatalf("transaction rollback after release = %v, want %v", err, sql.ErrTxDone)
 	}
 }
+
+func TestCloseClearsConnectionPoolAndIsIdempotent(t *testing.T) {
+	db := openLifecycleTestDB(t)
+	adapter := New("postgres")
+	adapter.db = db
+
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if adapter.db != nil {
+		t.Fatal("Close did not clear the active connection pool")
+	}
+	if !adapter.closed {
+		t.Fatal("Close did not mark the adapter as closed")
+	}
+	if err := db.Ping(); err == nil {
+		t.Fatal("connection pool remained usable after Close")
+	}
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("second Close should be idempotent: %v", err)
+	}
+}
