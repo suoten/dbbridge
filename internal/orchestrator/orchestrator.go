@@ -1152,10 +1152,6 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 
 	// 迁移数据
 	if !o.config.StructureOnly {
-		// 当前适配器读取接口按批次独立查询，尚未建立跨批次源端快照。
-		// 必须把并发写入导致的视图不一致风险放进结构化报告，而不只依赖日志。
-		o.warnSourceSnapshotNotPinned(tableName)
-
 		// 如果是仅迁移数据且没有获取结构，则需要获取目标表结构
 		if o.config.DataOnly && len(schema.Columns) == 0 {
 			schema, err = o.targetAdapter.GetTableSchema(ctx, targetName)
@@ -1274,6 +1270,32 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			return processed, nil
 		}
 
+		// 串行 keyset 路径可复用 PostgreSQL 导出快照：每批在独立只读事务
+		// 中导入同一个快照，避免批次之间看到不同时间点的数据。
+		snapshotKeyCols := append([]string(nil), pkCols...)
+		if len(snapshotKeyCols) == 0 && pkCol != "" {
+			snapshotKeyCols = []string{pkCol}
+		}
+		snapshotReader, hasSnapshotReader := o.sourceAdapter.(types.ConsistentSnapshotSegmentReader)
+		useSnapshotRead := hasSnapshotReader && snapshotReader.SupportsConsistentSnapshot() && len(snapshotKeyCols) > 0
+		snapshotID := ""
+		if useSnapshotRead {
+			snapshotID, err = snapshotReader.BeginConsistentSnapshot(ctx)
+			if err != nil {
+				return processed, fmt.Errorf("开启串行迁移一致性快照失败: %w", err)
+			}
+			defer func() {
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cleanupCancel()
+				if cleanupErr := snapshotReader.EndConsistentSnapshot(cleanupCtx, snapshotID); cleanupErr != nil {
+					o.recordCleanupWarning(tableName, fmt.Sprintf("释放串行迁移一致性快照失败: %v", cleanupErr))
+				}
+			}()
+			o.log("INFO", tableName, "串行 keyset 分页启用源端一致性快照")
+		} else {
+			o.warnSourceSnapshotNotPinned(tableName)
+		}
+
 		// ====== 双缓冲流水线：读取与写入并行 ======
 		// 串行"读一批→写一批"模式下读取与写入互相等待（LOB 大批尤其明显）；
 		// 改为 producer 预读下一批、consumer 写当前批，吞吐趋近两者耗时的较大者。
@@ -1303,7 +1325,9 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 
 				var rows []types.Row
 				var err error
-				if useKeyset {
+				if useSnapshotRead {
+					rows, err = snapshotReader.ReadDataSegmentWithSnapshot(pipelineCtx, snapshotID, tableName, snapshotKeyCols, lastKeys, nil, batchSize)
+				} else if useKeyset {
 					rows, err = o.sourceAdapter.ReadDataKeyset(pipelineCtx, tableName, pkCol, lastKey, batchSize)
 				} else if useCompositeKeyset {
 					reader := o.sourceAdapter.(types.CompositeKeysetReader)
@@ -1350,7 +1374,19 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 				}
 
 				// keyset 游标：在写入前提取，避免 WriteData 实现意外修改 row 数据
-				if useKeyset {
+				if useSnapshotRead {
+					last := rows[len(rows)-1]
+					lastKeys = make([]any, len(snapshotKeyCols))
+					for i, c := range snapshotKeyCols {
+						v := last[c]
+						if v == nil {
+							batches <- batchResult{err: fmt.Errorf("主键列 %s 存在 NULL 值，无法使用一致性快照游标分页", c)}
+							return
+						}
+						lastKeys[i] = v
+					}
+				}
+				if useKeyset && !useSnapshotRead {
 					lastKey = rows[len(rows)-1][pkCol]
 					// 主键列含 NULL 时游标无法推进，SQL 会退化为无条件的全表首查导致死循环
 					if lastKey == nil {
@@ -1360,7 +1396,7 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 				}
 				// 复合 keyset 游标：提取本批末行全部主键列的值（主键列 NOT NULL 由约束保证，
 				// 但防御式检查——任何一列为 NULL 行值比较结果为 NULL，游标会停滞死循环）
-				if useCompositeKeyset {
+				if useCompositeKeyset && !useSnapshotRead {
 					last := rows[len(rows)-1]
 					lastKeys = make([]any, len(pkCols))
 					for i, c := range pkCols {
@@ -1485,6 +1521,8 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 				o.recordCleanupWarning(tableName, fmt.Sprintf("释放源端一致性快照失败: %v", cleanupErr))
 			}
 		}()
+	} else {
+		o.warnSourceSnapshotNotPinned(tableName)
 	}
 
 	segments := o.config.Concurrency
