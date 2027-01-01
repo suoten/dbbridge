@@ -1277,7 +1277,10 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 			snapshotKeyCols = []string{pkCol}
 		}
 		snapshotReader, hasSnapshotReader := o.sourceAdapter.(types.ConsistentSnapshotSegmentReader)
-		useSnapshotRead := hasSnapshotReader && snapshotReader.SupportsConsistentSnapshot() && len(snapshotKeyCols) > 0
+		snapshotPhysicalReader, hasSnapshotPhysicalReader := o.sourceAdapter.(types.ConsistentSnapshotPhysicalRowIDReader)
+		useSnapshotPhysicalRead := usePhysRowID && hasSnapshotPhysicalReader
+		useSnapshotRead := hasSnapshotReader && snapshotReader.SupportsConsistentSnapshot() &&
+			(len(snapshotKeyCols) > 0 || useSnapshotPhysicalRead)
 		snapshotID := ""
 		if useSnapshotRead {
 			snapshotID, err = snapshotReader.BeginConsistentSnapshot(ctx)
@@ -1291,7 +1294,11 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 					o.recordCleanupWarning(tableName, fmt.Sprintf("释放串行迁移一致性快照失败: %v", cleanupErr))
 				}
 			}()
-			o.log("INFO", tableName, "串行 keyset 分页启用源端一致性快照")
+			if useSnapshotPhysicalRead && len(snapshotKeyCols) == 0 {
+				o.log("INFO", tableName, "无主键表的 ctid 分页启用源端一致性快照")
+			} else {
+				o.log("INFO", tableName, "串行 keyset 分页启用源端一致性快照")
+			}
 		} else {
 			o.warnSourceSnapshotNotPinned(tableName)
 		}
@@ -1325,7 +1332,9 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 
 				var rows []types.Row
 				var err error
-				if useSnapshotRead {
+				if useSnapshotRead && useSnapshotPhysicalRead && len(snapshotKeyCols) == 0 {
+					rows, err = snapshotPhysicalReader.ReadDataByPhysicalRowIDWithSnapshot(pipelineCtx, snapshotID, tableName, lastPhysRowID, batchSize)
+				} else if useSnapshotRead {
 					rows, err = snapshotReader.ReadDataSegmentWithSnapshot(pipelineCtx, snapshotID, tableName, snapshotKeyCols, lastKeys, nil, batchSize)
 				} else if useKeyset {
 					rows, err = o.sourceAdapter.ReadDataKeyset(pipelineCtx, tableName, pkCol, lastKey, batchSize)

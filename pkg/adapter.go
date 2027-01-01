@@ -181,6 +181,13 @@ type ConsistentSnapshotSegmentReader interface {
 	ReadDataSegmentWithSnapshot(context.Context, string, string, []string, []any, []any, int) ([]Row, error)
 }
 
+// ConsistentSnapshotPhysicalRowIDReader reads physical-row cursor batches from
+// the same exported MVCC snapshot. This keeps no-primary-key PostgreSQL tables
+// stable across batches without relying on OFFSET pagination.
+type ConsistentSnapshotPhysicalRowIDReader interface {
+	ReadDataByPhysicalRowIDWithSnapshot(context.Context, string, string, any, int) ([]Row, error)
+}
+
 // SegmentParallelReader 可选能力：按主键范围切段的单表并行分页读取（PG 系实现）。
 //
 // 背景：大表迁移单线程"读→写"流水线受限于单连接吞吐。本接口支持将表

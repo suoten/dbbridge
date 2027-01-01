@@ -2870,6 +2870,41 @@ func (a *Base) ReadDataByPhysicalRowID(ctx context.Context, tableName string, la
 	return a.scanRows(ctx, query, args, allCols)
 }
 
+// ReadDataByPhysicalRowIDWithSnapshot reads a ctid cursor batch using the
+// shared exported snapshot. ctid ordering is stable for ordinary concurrent
+// DML within this MVCC snapshot; table rewrites/DDL remain outside this guarantee.
+func (a *Base) ReadDataByPhysicalRowIDWithSnapshot(ctx context.Context, snapshotID, tableName string, lastRowID any, limit int) ([]types.Row, error) {
+	if limit <= 0 {
+		return []types.Row{}, nil
+	}
+	schema, err := a.GetTableSchema(ctx, tableName)
+	if err != nil {
+		return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err)
+	}
+	cols := schemaColumnNames(schema)
+	if len(cols) == 0 {
+		return nil, fmt.Errorf("%s: 表 %s 无可读列", a.brand(), tableName)
+	}
+	colList := quoteIdentifiers(cols)
+	query := fmt.Sprintf("SELECT %s, ctid::text AS _physrowid FROM %s", colList, qualifyTable(tableName))
+	var args []any
+	if lastRowID != nil {
+		query += " WHERE ctid > $1::tid ORDER BY ctid LIMIT $2"
+		args = append(args, lastRowID, limit)
+	} else {
+		query += " ORDER BY ctid LIMIT $1"
+		args = append(args, limit)
+	}
+	allCols := append(append([]string{}, cols...), "_physrowid")
+	var rows []types.Row
+	err = a.withConsistentSnapshot(ctx, snapshotID, func(tx *sql.Tx) error {
+		var readErr error
+		rows, readErr = a.scanRowsWithQueryer(ctx, tx, query, args, allCols)
+		return readErr
+	})
+	return rows, err
+}
+
 // escapeSingleQuote 转义单引号
 func escapeSingleQuote(s string) string {
 	return strings.ReplaceAll(s, "'", "''")

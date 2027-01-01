@@ -325,6 +325,65 @@ func TestEmbeddedPGE2E(t *testing.T) {
 		t.Fatalf("回迁后 SQLite 行数 = %d, err = %v, want 100", n, err)
 	}
 
+	// A no-primary-key table can still use stable ctid keyset batches from one
+	// exported snapshot while concurrent UPDATE/DELETE/INSERT operations occur.
+	if err := pg.ExecContext(ctx, "CREATE TABLE snapshot_no_pk (value TEXT NOT NULL)"); err != nil {
+		t.Fatalf("创建无主键快照测试表失败: %v", err)
+	}
+	for i := 0; i < 25; i++ {
+		if err := pg.ExecContext(ctx, fmt.Sprintf("INSERT INTO snapshot_no_pk(value) VALUES ('row-%02d')", i)); err != nil {
+			t.Fatalf("填充无主键快照测试表失败: %v", err)
+		}
+	}
+	physicalSnapshotID, err := pg.BeginConsistentSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("导出无主键表快照失败: %v", err)
+	}
+	if err := pg.ExecContext(ctx, "UPDATE snapshot_no_pk SET value = 'changed' WHERE value = 'row-00'"); err != nil {
+		t.Fatalf("并发更新无主键测试表失败: %v", err)
+	}
+	if err := pg.ExecContext(ctx, "DELETE FROM snapshot_no_pk WHERE value = 'row-01'"); err != nil {
+		t.Fatalf("并发删除无主键测试表失败: %v", err)
+	}
+	if err := pg.ExecContext(ctx, "INSERT INTO snapshot_no_pk(value) VALUES ('new-row')"); err != nil {
+		t.Fatalf("并发插入无主键测试表失败: %v", err)
+	}
+	var physicalRows []types.Row
+	var lastPhysicalID any
+	for {
+		batch, err := pg.ReadDataByPhysicalRowIDWithSnapshot(ctx, physicalSnapshotID, "snapshot_no_pk", lastPhysicalID, 7)
+		if err != nil {
+			t.Fatalf("分批读取无主键表快照失败: %v", err)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		physicalRows = append(physicalRows, batch...)
+		lastPhysicalID = batch[len(batch)-1]["_physrowid"]
+	}
+	if err := pg.EndConsistentSnapshot(context.Background(), physicalSnapshotID); err != nil {
+		t.Fatalf("释放无主键表快照失败: %v", err)
+	}
+	if len(physicalRows) != 25 {
+		t.Fatalf("无主键表快照行数 = %d, want 25", len(physicalRows))
+	}
+	foundOriginal, foundDeleted, foundNew := false, false, false
+	for _, row := range physicalRows {
+		switch row["value"] {
+		case "row-00":
+			foundOriginal = true
+		case "row-01":
+			foundDeleted = true
+		case "new-row":
+			foundNew = true
+		case "changed":
+			t.Error("无主键快照不应看到并发更新后的值")
+		}
+	}
+	if !foundOriginal || !foundDeleted || foundNew {
+		t.Errorf("无主键快照结果不一致: original=%v deleted=%v new=%v", foundOriginal, foundDeleted, foundNew)
+	}
+
 	// Close must serialize with snapshot creation and reject new exporters.
 	if err := pg.Close(); err != nil {
 		t.Fatalf("关闭 PostgreSQL 适配器失败: %v", err)
