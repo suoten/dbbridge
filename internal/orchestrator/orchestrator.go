@@ -1452,6 +1452,24 @@ const segmentParallelMinRows = 50000
 func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types.SegmentParallelReader,
 	tableName, targetName string, pkCols []string, totalRows int64, batchSize int) (int64, error) {
 
+	snapshotReader, hasSnapshot := o.sourceAdapter.(types.ConsistentSnapshotSegmentReader)
+	useSnapshot := hasSnapshot && snapshotReader.SupportsConsistentSnapshot()
+	snapshotID := ""
+	if useSnapshot {
+		var snapshotErr error
+		snapshotID, snapshotErr = snapshotReader.BeginConsistentSnapshot(ctx)
+		if snapshotErr != nil {
+			return 0, fmt.Errorf("开启源端一致性快照失败: %w", snapshotErr)
+		}
+		defer func() {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cleanupCancel()
+			if cleanupErr := snapshotReader.EndConsistentSnapshot(cleanupCtx, snapshotID); cleanupErr != nil {
+				o.log("WARN", tableName, fmt.Sprintf("释放源端一致性快照失败: %v", cleanupErr))
+			}
+		}()
+	}
+
 	segments := o.config.Concurrency
 	if segments < 2 {
 		segments = 2
@@ -1459,7 +1477,13 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 	if segments > 8 {
 		segments = 8
 	}
-	bounds, err := segReader.SegmentBoundaries(ctx, tableName, pkCols, segments)
+	var bounds [][]any
+	var err error
+	if useSnapshot {
+		bounds, err = snapshotReader.SegmentBoundariesWithSnapshot(ctx, snapshotID, tableName, pkCols, segments)
+	} else {
+		bounds, err = segReader.SegmentBoundaries(ctx, tableName, pkCols, segments)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("计算分段边界失败: %w", err)
 	}
@@ -1527,7 +1551,13 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 					if segCtx.Err() != nil {
 						return
 					}
-					rows, err := segReader.ReadDataSegment(segCtx, tableName, pkCols, lastKeys, end, batchSize)
+					var rows []types.Row
+					var err error
+					if useSnapshot {
+						rows, err = snapshotReader.ReadDataSegmentWithSnapshot(segCtx, snapshotID, tableName, pkCols, lastKeys, end, batchSize)
+					} else {
+						rows, err = segReader.ReadDataSegment(segCtx, tableName, pkCols, lastKeys, end, batchSize)
+					}
 					if err != nil {
 						if segCtx.Err() != nil {
 							return // 取消中断不算失败

@@ -13,6 +13,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"dbbridge/internal/adapter/pagination"
@@ -164,10 +165,17 @@ func (a *Base) Connect(ctx context.Context, config types.ConnectionConfig) error
 
 // Close 关闭连接
 func (a *Base) Close() error {
-	if a.db != nil {
-		return a.db.Close()
+	var closeErr error
+	a.snapshotMu.Lock()
+	for id, snapshot := range a.snapshots {
+		closeErr = errors.Join(closeErr, snapshot.tx.Rollback(), snapshot.conn.Close())
+		delete(a.snapshots, id)
 	}
-	return nil
+	a.snapshotMu.Unlock()
+	if a.db != nil {
+		closeErr = errors.Join(closeErr, a.db.Close())
+	}
+	return closeErr
 }
 
 func (a *Base) brand() string {
@@ -2510,8 +2518,16 @@ func (a *Base) MapType(col types.ColumnMeta) string {
 // pq 驱动对 integer/numeric/text/bytea 等类型均返回 []byte。
 // 对 text/integer/numeric 转为 string 便于下游处理（NormalizeTimeValue 等），
 // 对 bytea（二进制）列保留 []byte 避免非 UTF-8 字节被破坏。
-func (a *Base) scanRows(ctx context.Context, query string, args []any, cols []string) (result []types.Row, retErr error) {
-	rows, err := a.db.QueryContext(ctx, query, args...)
+type rowsQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func (a *Base) scanRows(ctx context.Context, query string, args []any, cols []string) ([]types.Row, error) {
+	return a.scanRowsWithQueryer(ctx, a.db, query, args, cols)
+}
+
+func (a *Base) scanRowsWithQueryer(ctx context.Context, queryer rowsQueryer, query string, args []any, cols []string) (result []types.Row, retErr error) {
+	rows, err := queryer.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询数据失败: %w", a.brand(), err)
 	}
@@ -2913,4 +2929,176 @@ func (a *Base) DeleteWatermark(ctx context.Context, tableName string) error {
 		return fmt.Errorf("%s: 删除水位线失败: %w", a.brand(), err)
 	}
 	return nil
+}
+
+// exportedSnapshot retains the exporting transaction for the lifetime of all
+// worker transactions importing its PostgreSQL snapshot.
+type exportedSnapshot struct {
+	conn *sql.Conn
+	tx   *sql.Tx
+	token string
+}
+
+// SupportsConsistentSnapshot reports whether this backend implements PostgreSQL
+// exported snapshots. Do not infer support merely from wire-protocol compatibility.
+func (a *Base) SupportsConsistentSnapshot() bool {
+	switch a.brand() {
+	case "postgres", "TimescaleDB":
+		return true
+	default:
+		return false
+	}
+}
+
+// BeginConsistentSnapshot opens a read-only REPEATABLE READ transaction and
+// exports its snapshot. The exporter must remain open until EndConsistentSnapshot.
+func (a *Base) BeginConsistentSnapshot(ctx context.Context) (string, error) {
+	if !a.SupportsConsistentSnapshot() {
+		return "", fmt.Errorf("%s: 不支持 PostgreSQL 导出快照", a.brand())
+	}
+	conn, err := a.db.Conn(ctx)
+	if err != nil {
+		return "", fmt.Errorf("%s: 获取快照连接失败: %w", a.brand(), err)
+	}
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		_ = conn.Close()
+		return "", fmt.Errorf("%s: 开启快照事务失败: %w", a.brand(), err)
+	}
+	var token string
+	if err := tx.QueryRowContext(ctx, "SELECT pg_export_snapshot()").Scan(&token); err != nil {
+		_ = tx.Rollback()
+		_ = conn.Close()
+		return "", fmt.Errorf("%s: 导出一致性快照失败: %w", a.brand(), err)
+	}
+	a.snapshotMu.Lock()
+	if a.snapshots == nil {
+		a.snapshots = make(map[string]*exportedSnapshot)
+	}
+	if _, exists := a.snapshots[token]; exists {
+		a.snapshotMu.Unlock()
+		_ = tx.Rollback()
+		_ = conn.Close()
+		return "", fmt.Errorf("%s: 导出快照标识重复", a.brand())
+	}
+	a.snapshots[token] = &exportedSnapshot{conn: conn, tx: tx, token: token}
+	a.snapshotMu.Unlock()
+	return token, nil
+}
+
+// EndConsistentSnapshot releases the exporter transaction. Call only after all
+// workers have stopped importing/using this snapshot.
+func (a *Base) EndConsistentSnapshot(_ context.Context, snapshotID string) error {
+	a.snapshotMu.Lock()
+	snapshot, ok := a.snapshots[snapshotID]
+	if ok {
+		delete(a.snapshots, snapshotID)
+	}
+	a.snapshotMu.Unlock()
+	if !ok {
+		return fmt.Errorf("%s: 一致性快照不存在或已释放", a.brand())
+	}
+	return errors.Join(snapshot.tx.Rollback(), snapshot.conn.Close())
+}
+
+// withConsistentSnapshot imports the exported snapshot before executing any
+// other statement in a fresh read-only REPEATABLE READ transaction.
+func (a *Base) withConsistentSnapshot(ctx context.Context, snapshotID string, fn func(*sql.Tx) error) error {
+	a.snapshotMu.RLock()
+	defer a.snapshotMu.RUnlock()
+	snapshot, ok := a.snapshots[snapshotID]
+	if !ok {
+		return fmt.Errorf("%s: 一致性快照不存在或已释放", a.brand())
+	}
+	conn, err := a.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("%s: 获取快照读取连接失败: %w", a.brand(), err)
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("%s: 开启快照读取事务失败: %w", a.brand(), err)
+	}
+	defer tx.Rollback()
+	// PostgreSQL requires SET TRANSACTION SNAPSHOT to be the first command
+	// after BEGIN; snapshot IDs are server-generated but still SQL-quoted.
+	quoted := strings.ReplaceAll(snapshot.token, "'", "''")
+	if _, err := tx.ExecContext(ctx, "SET TRANSACTION SNAPSHOT '"+quoted+"'"); err != nil {
+		return fmt.Errorf("%s: 导入一致性快照失败: %w", a.brand(), err)
+	}
+	return fn(tx)
+}
+
+// SegmentBoundariesWithSnapshot computes all segment boundaries from the same
+// exported snapshot that the data workers will import.
+func (a *Base) SegmentBoundariesWithSnapshot(ctx context.Context, snapshotID, tableName string, keyColumns []string, segments int) ([][]any, error) {
+	var bounds [][]any
+	err := a.withConsistentSnapshot(ctx, snapshotID, func(tx *sql.Tx) error {
+		if segments <= 0 { segments = 1 }
+		pkList := make([]string, len(keyColumns))
+		orderCols := make([]string, len(keyColumns))
+		for i, c := range keyColumns {
+			pkList[i] = `"` + escapeIdent(c) + `"`
+			orderCols[i] = `"` + escapeIdent(c) + `"`
+		}
+		inner := fmt.Sprintf(`SELECT %s, NTILE(%d) OVER (ORDER BY %s) AS _bucket FROM %s`,
+			strings.Join(pkList, ", "), segments, strings.Join(orderCols, ", "), qualifyTable(tableName))
+		orderColsDesc := make([]string, len(orderCols))
+		for i, c := range orderCols { orderColsDesc[i] = c + ` DESC` }
+		query := fmt.Sprintf(`SELECT DISTINCT ON (_bucket) _bucket, %s FROM (%s) x ORDER BY _bucket DESC, %s`,
+			strings.Join(pkList, ", "), inner, strings.Join(orderColsDesc, ", "))
+		rows, err := tx.QueryContext(ctx, query)
+		if err != nil { return fmt.Errorf("%s: 计算快照分段边界失败: %w", a.brand(), err) }
+		defer func() { _ = rows.Close() }()
+		var reversed [][]any
+		for rows.Next() {
+			var bucket int
+			keys := make([]any, len(keyColumns))
+			ptrs := make([]any, len(keyColumns)+1)
+			ptrs[0] = &bucket
+			for i := range keys { keys[i] = new(any); ptrs[i+1] = keys[i] }
+			if err := rows.Scan(ptrs...); err != nil { return fmt.Errorf("%s: 读取快照分段边界失败: %w", a.brand(), err) }
+			for i := range keys { keys[i] = derefScalar(keys[i]) }
+			reversed = append(reversed, keys)
+		}
+		if err := rows.Err(); err != nil { return fmt.Errorf("%s: 遍历快照分段边界失败: %w", a.brand(), err) }
+		if err := rows.Close(); err != nil { return fmt.Errorf("%s: 关闭快照分段边界结果失败: %w", a.brand(), err) }
+		bounds = make([][]any, len(reversed))
+		for i, b := range reversed { bounds[len(reversed)-1-i] = b }
+		return nil
+	})
+	return bounds, err
+}
+
+// ReadDataSegmentWithSnapshot reads one keyset batch using the shared exported
+// snapshot. Each batch imports the same snapshot in its own short-lived tx.
+func (a *Base) ReadDataSegmentWithSnapshot(ctx context.Context, snapshotID, tableName string, keyColumns []string, lastKeys, endKeys []any, limit int) ([]types.Row, error) {
+	schema, err := a.GetTableSchema(ctx, tableName)
+	if err != nil { return nil, fmt.Errorf("%s: 获取表结构失败: %w", a.brand(), err) }
+	cols := schemaColumnNames(schema)
+	query := fmt.Sprintf(`SELECT * FROM %s`, qualifyTable(tableName))
+	var args []any
+	var conds []string
+	if lastKeys != nil {
+		if len(lastKeys) != len(keyColumns) { return nil, fmt.Errorf("%s: 游标值数量与主键列数不一致", a.brand()) }
+		cond, values := buildCompositeKeysetCond(keyColumns, lastKeys)
+		conds = append(conds, cond); args = append(args, values...)
+	}
+	if endKeys != nil {
+		if len(endKeys) != len(keyColumns) { return nil, fmt.Errorf("%s: 段上界数量与主键列数不一致", a.brand()) }
+		cond, values := buildCompositeLECond(keyColumns, endKeys, len(args))
+		conds = append(conds, cond); args = append(args, values...)
+	}
+	if where, ok := a.whereFilterFor(tableName); ok { conds = append(conds, where) }
+	if len(conds) > 0 { query += ` WHERE ` + strings.Join(conds, " AND ") }
+	order := make([]string, len(keyColumns))
+	for i, c := range keyColumns { order[i] = `"` + escapeIdent(c) + `"` }
+	query += fmt.Sprintf(` ORDER BY %s ASC LIMIT %d`, strings.Join(order, ", "), limit)
+	var rows []types.Row
+	err = a.withConsistentSnapshot(ctx, snapshotID, func(tx *sql.Tx) error {
+		var readErr error
+		rows, readErr = a.scanRowsWithQueryer(ctx, tx, query, args, cols)
+		return readErr
+	})
+	return rows, err
 }
