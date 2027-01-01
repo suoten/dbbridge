@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestInstallConnectionPoolClosesPreviousPool(t *testing.T) {
