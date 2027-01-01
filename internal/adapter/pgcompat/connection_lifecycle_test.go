@@ -663,7 +663,6 @@ func TestEndConsistentSnapshotWaitsForActiveReader(t *testing.T) {
 	}
 }
 
-
 type snapshotBeginLifecycleGate struct {
 	queryEntered chan struct{}
 	releaseQuery chan struct{}
@@ -687,7 +686,7 @@ type snapshotBeginLifecycleRows struct {
 
 var (
 	registerSnapshotBeginLifecycleDriver sync.Once
-	snapshotBeginGate = &snapshotBeginLifecycleGate{
+	snapshotBeginGate                    = &snapshotBeginLifecycleGate{
 		queryEntered: make(chan struct{}),
 		releaseQuery: make(chan struct{}),
 	}
@@ -733,7 +732,7 @@ func (tx *snapshotBeginLifecycleTx) Commit() error   { return nil }
 func (tx *snapshotBeginLifecycleTx) Rollback() error { return nil }
 
 func (r *snapshotBeginLifecycleRows) Columns() []string { return []string{"snapshot"} }
-func (r *snapshotBeginLifecycleRows) Close() error       { return nil }
+func (r *snapshotBeginLifecycleRows) Close() error      { return nil }
 func (r *snapshotBeginLifecycleRows) Next(dest []driver.Value) error {
 	if r.returned {
 		return io.EOF
