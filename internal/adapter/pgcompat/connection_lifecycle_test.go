@@ -577,7 +577,6 @@ func TestCloseWaitsForConsistentSnapshotReader(t *testing.T) {
 	}
 }
 
-
 func TestEndConsistentSnapshotWaitsForActiveReader(t *testing.T) {
 	registerSnapshotReadLifecycleDriver.Do(func() {
 		sql.Register("pgcompat-snapshot-read-lifecycle", snapshotReadLifecycleDriver{})
