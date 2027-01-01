@@ -167,6 +167,24 @@ func (a *Base) Connect(ctx context.Context, config types.ConnectionConfig) error
 		db.Close()
 		return fmt.Errorf("%s: 连接失败: %w", a.brand(), err)
 	}
+	if err := a.installConnectionPool(db); err != nil {
+		return errors.Join(fmt.Errorf("%s: 替换连接池失败: %w", a.brand(), err),
+			wrapRowsCloseError(a.brand(), "关闭新连接池", db.Close()))
+	}
+	return nil
+}
+
+// installConnectionPool replaces the active pool after a new pool has passed
+// PingContext. Connect holds snapshotMu while calling this method.
+func (a *Base) installConnectionPool(db *sql.DB) error {
+	if a.db != nil && a.db != db {
+		if err := a.db.Close(); err != nil {
+			// Do not publish the new pool if retiring the old one failed.
+			a.db = nil
+			a.closed = true
+			return err
+		}
+	}
 	a.db = db
 	a.closed = false
 	return nil
