@@ -28,6 +28,7 @@ func TestMongoBackupRestoreRenameIntegration(t *testing.T) {
 	}()
 
 	adapter := &Adapter{client: client, db: client.Database("dbbridge_integration"), brand: "MongoDB"}
+	adapter.operations.EndTransition(true)
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	sourceName, restoredName := "backup_source_"+suffix, "backup_restored_"+suffix
 	var backupName string
