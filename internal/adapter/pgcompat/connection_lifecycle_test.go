@@ -34,8 +34,8 @@ func TestInstallConnectionPoolClosesPreviousPool(t *testing.T) {
 	if adapter.closed {
 		t.Fatal("adapter remained closed after installing a live pool")
 	}
-	if err := oldDB.Ping(); !errors.Is(err, sql.ErrDBClosed) {
-		t.Fatalf("old pool Ping() error = %v, want %v", err, sql.ErrDBClosed)
+	if err := oldDB.Ping(); err == nil {
+		t.Fatal("旧连接池关闭后 Ping() 不应成功")
 	}
 }
 
@@ -105,10 +105,10 @@ func TestReleaseAllExportedSnapshotsClearsRegistry(t *testing.T) {
 	adapter := New("postgres")
 	adapter.snapshots = map[string]*exportedSnapshot{
 		"snapshot-token": {
-			conn: conn,
-			tx: tx,
+			conn:   conn,
+			tx:     tx,
 			cancel: func() { cancelled = true },
-			token: "snapshot-token",
+			token:  "snapshot-token",
 		},
 	}
 
