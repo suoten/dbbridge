@@ -805,12 +805,12 @@ func (a *Adapter) GenerateCreateTableDDL(table types.TableSchema) (string, error
 			sb.WriteString(escapeIdent(c))
 		}
 		sb.WriteString(")")
-if fk.OnDelete != "" && !strings.EqualFold(strings.ReplaceAll(fk.OnDelete, "_", " "), "NO ACTION") {
-	sb.WriteString(" ON DELETE " + strings.ToUpper(strings.ReplaceAll(fk.OnDelete, "_", " ")))
-}
-if fk.OnUpdate != "" && !strings.EqualFold(strings.ReplaceAll(fk.OnUpdate, "_", " "), "NO ACTION") {
-	sb.WriteString(" ON UPDATE " + strings.ToUpper(strings.ReplaceAll(fk.OnUpdate, "_", " ")))
-}
+		if fk.OnDelete != "" && !strings.EqualFold(strings.ReplaceAll(fk.OnDelete, "_", " "), "NO ACTION") {
+			sb.WriteString(" ON DELETE " + strings.ToUpper(strings.ReplaceAll(fk.OnDelete, "_", " ")))
+		}
+		if fk.OnUpdate != "" && !strings.EqualFold(strings.ReplaceAll(fk.OnUpdate, "_", " "), "NO ACTION") {
+			sb.WriteString(" ON UPDATE " + strings.ToUpper(strings.ReplaceAll(fk.OnUpdate, "_", " ")))
+		}
 	}
 
 	sb.WriteString("\n)")
