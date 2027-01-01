@@ -238,3 +238,87 @@ func TestInstallConnectionPoolReleasesSnapshotsBeforeReplacingPool(t *testing.T)
 		t.Fatalf("new connection pool is not usable: %v", err)
 	}
 }
+
+type snapshotCleanupErrorDriver struct{}
+type snapshotCleanupErrorConn struct{ rollbackErr error }
+type snapshotCleanupErrorTx struct{ rollbackErr error }
+
+var (
+	snapshotRollbackFailureOne = errors.New("snapshot rollback failure one")
+	snapshotRollbackFailureTwo = errors.New("snapshot rollback failure two")
+	registerSnapshotCleanupErrorDriver sync.Once
+)
+
+func (snapshotCleanupErrorDriver) Open(name string) (driver.Conn, error) {
+	var rollbackErr error
+	switch name {
+	case "one":
+		rollbackErr = snapshotRollbackFailureOne
+	case "two":
+		rollbackErr = snapshotRollbackFailureTwo
+	default:
+		return nil, errors.New("unknown snapshot cleanup test connection")
+	}
+	return snapshotCleanupErrorConn{rollbackErr: rollbackErr}, nil
+}
+
+func (c snapshotCleanupErrorConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("Prepare is not supported")
+}
+func (snapshotCleanupErrorConn) Close() error { return nil }
+func (c snapshotCleanupErrorConn) Begin() (driver.Tx, error) {
+	return snapshotCleanupErrorTx{rollbackErr: c.rollbackErr}, nil
+}
+func (c snapshotCleanupErrorConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return snapshotCleanupErrorTx{rollbackErr: c.rollbackErr}, nil
+}
+func (tx snapshotCleanupErrorTx) Commit() error { return nil }
+func (tx snapshotCleanupErrorTx) Rollback() error {
+	return tx.rollbackErr
+}
+
+func TestReleaseAllExportedSnapshotsAggregatesCleanupErrors(t *testing.T) {
+	registerSnapshotCleanupErrorDriver.Do(func() {
+		sql.Register("pgcompat-snapshot-cleanup-errors", snapshotCleanupErrorDriver{})
+	})
+
+	adapter := New("postgres")
+	adapter.snapshots = make(map[string]*exportedSnapshot)
+	for _, id := range []string{"one", "two"} {
+		snapshotDB, err := sql.Open("pgcompat-snapshot-cleanup-errors", id)
+		if err != nil {
+			t.Fatalf("open database for snapshot %s: %v", id, err)
+		}
+		t.Cleanup(func() { _ = snapshotDB.Close() })
+		snapshotConn, err := snapshotDB.Conn(context.Background())
+		if err != nil {
+			t.Fatalf("get snapshot connection %s: %v", id, err)
+		}
+		tx, err := snapshotConn.BeginTx(context.Background(), &sql.TxOptions{
+			Isolation: sql.LevelRepeatableRead,
+			ReadOnly:  true,
+		})
+		if err != nil {
+			_ = snapshotConn.Close()
+			t.Fatalf("begin snapshot transaction %s: %v", id, err)
+		}
+		adapter.snapshots[id] = &exportedSnapshot{
+			conn:  snapshotConn,
+			tx:    tx,
+			token: id,
+		}
+	}
+
+	adapter.snapshotMu.Lock()
+	err := adapter.releaseAllExportedSnapshots()
+	adapter.snapshotMu.Unlock()
+	if !errors.Is(err, snapshotRollbackFailureOne) {
+		t.Errorf("aggregated cleanup error does not contain first rollback failure: %v", err)
+	}
+	if !errors.Is(err, snapshotRollbackFailureTwo) {
+		t.Errorf("aggregated cleanup error does not contain second rollback failure: %v", err)
+	}
+	if len(adapter.snapshots) != 0 {
+		t.Errorf("snapshot registry still contains %d entries after cleanup", len(adapter.snapshots))
+	}
+}
