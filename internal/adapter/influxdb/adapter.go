@@ -14,9 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"dbbridge/internal/adapter/pagination"
-
 	"dbbridge/internal/adapter/lifecycle"
+	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
