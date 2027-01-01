@@ -57,6 +57,8 @@ type Base struct {
 	tablespace         string            // 目标表空间（可选，CREATE TABLE 时追加 TABLESPACE 子句）
 	runSuffix          string            // 本次运行唯一后缀（索引命名去重，见 types.RunSuffixAware）
 	filters            map[string]string // 按表 WHERE 过滤（源端读取生效，见 SetTableFilters）
+	snapshotMu         sync.RWMutex
+	snapshots          map[string]*exportedSnapshot
 }
 
 // sqlDriver 按品牌选择底层驱动：
