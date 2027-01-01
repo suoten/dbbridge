@@ -956,3 +956,55 @@ func TestBeginConsistentSnapshotCleansUpAfterBeginTransactionFailure(t *testing.
 		t.Errorf("failed transaction begin left %d snapshots registered", len(adapter.snapshots))
 	}
 }
+
+func TestCloseAggregatesSnapshotCleanupErrorsAndClosesPool(t *testing.T) {
+	registerSnapshotCleanupErrorDriver.Do(func() {
+		sql.Register("pgcompat-snapshot-cleanup-errors", snapshotCleanupErrorDriver{})
+	})
+
+	db := openLifecycleTestDB(t)
+	adapter := New("postgres")
+	adapter.db = db
+	adapter.snapshots = make(map[string]*exportedSnapshot)
+	for _, id := range []string{"one", "two"} {
+		snapshotDB, err := sql.Open("pgcompat-snapshot-cleanup-errors", id)
+		if err != nil {
+			t.Fatalf("open database for snapshot %s: %v", id, err)
+		}
+		t.Cleanup(func() { _ = snapshotDB.Close() })
+		snapshotConn, err := snapshotDB.Conn(context.Background())
+		if err != nil {
+			t.Fatalf("get snapshot connection %s: %v", id, err)
+		}
+		tx, err := snapshotConn.BeginTx(context.Background(), &sql.TxOptions{
+			Isolation: sql.LevelRepeatableRead,
+			ReadOnly:  true,
+		})
+		if err != nil {
+			_ = snapshotConn.Close()
+			t.Fatalf("begin snapshot transaction %s: %v", id, err)
+		}
+		adapter.snapshots[id] = &exportedSnapshot{
+			conn:  snapshotConn,
+			tx:    tx,
+			token: id,
+		}
+	}
+
+	err := adapter.Close()
+	if !errors.Is(err, snapshotRollbackFailureOne) {
+		t.Errorf("Close error does not contain first snapshot rollback failure: %v", err)
+	}
+	if !errors.Is(err, snapshotRollbackFailureTwo) {
+		t.Errorf("Close error does not contain second snapshot rollback failure: %v", err)
+	}
+	if adapter.db != nil || !adapter.closed {
+		t.Error("Close did not clear the pool and leave the adapter closed")
+	}
+	if len(adapter.snapshots) != 0 {
+		t.Errorf("snapshot registry still contains %d entries after Close", len(adapter.snapshots))
+	}
+	if err := db.Ping(); err == nil {
+		t.Error("connection pool remained usable after Close")
+	}
+}
