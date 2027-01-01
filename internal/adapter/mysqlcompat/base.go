@@ -23,7 +23,7 @@ import (
 )
 
 // Base MySQL 兼容协议适配器基座。
-// 实例除连接外无状态，可安全并发使用。
+// 连接池引用通过 dbMu 保护；Connect/Close 由 lifecycleMu 串行化。
 type Base struct {
 	Brand string // 品牌名，用于错误信息与版本展示
 
@@ -83,7 +83,7 @@ func (a *Base) installConnectionPool(db *sql.DB) error {
 	defer a.dbMu.Unlock()
 
 	if a.db != nil {
-		if err := a.DB().Close(); err != nil {
+		if err := a.db.Close(); err != nil {
 			a.db = nil
 			return errors.Join(
 				fmt.Errorf("%s: 关闭旧连接池失败: %w", a.brand(), err),
