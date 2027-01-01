@@ -107,10 +107,10 @@ func TestReleaseAllExportedSnapshotsClearsRegistry(t *testing.T) {
 		}
 		snapshotID := id
 		adapter.snapshots[id] = &exportedSnapshot{
-			conn: conn,
-			tx: tx,
+			conn:   conn,
+			tx:     tx,
 			cancel: func() { cancelled[snapshotID] = true },
-			token: id,
+			token:  id,
 		}
 	}
 
