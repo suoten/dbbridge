@@ -24,13 +24,15 @@ func TestGateWaitsForActiveOperationsBeforeTransition(t *testing.T) {
 
 	deadline := time.After(time.Second)
 	for {
-		_, acquireErr := gate.Acquire()
+		probeRelease, acquireErr := gate.Acquire()
 		if errors.Is(acquireErr, ErrUnavailable) {
 			break
 		}
-		if acquireErr == nil {
-			t.Fatal("new operation was accepted after transition began")
+		if acquireErr != nil {
+			t.Fatalf("Acquire() while waiting for transition error = %v", acquireErr)
 		}
+		probeRelease()
+
 		select {
 		case <-deadline:
 			t.Fatal("transition did not begin")
