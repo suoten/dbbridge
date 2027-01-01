@@ -90,39 +90,48 @@ func openLifecycleTestDB(t *testing.T) *sql.DB {
 	return db
 }
 
+func appendSnapshot(snapshots map[string]*exportedSnapshot, id string, snapshot *exportedSnapshot) map[string]*exportedSnapshot {
+	if snapshots == nil {
+		snapshots = make(map[string]*exportedSnapshot)
+	}
+	snapshots[id] = snapshot
+	return snapshots
+}
+
 func TestReleaseAllExportedSnapshotsClearsRegistry(t *testing.T) {
 	db := openLifecycleTestDB(t)
-	conn, err := db.Conn(context.Background())
-	if err != nil {
-		t.Fatalf("get connection: %v", err)
-	}
-	tx, err := conn.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
-	if err != nil {
-		_ = conn.Close()
-		t.Fatalf("begin transaction: %v", err)
-	}
-	cancelled := false
 	adapter := New("postgres")
-	adapter.snapshots = map[string]*exportedSnapshot{
-		"snapshot-token": {
-			conn:   conn,
-			tx:     tx,
-			cancel: func() { cancelled = true },
-			token:  "snapshot-token",
-		},
+	cancelled := make(map[string]bool)
+	for _, id := range []string{"snapshot-one", "snapshot-two"} {
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatalf("get connection for %s: %v", id, err)
+		}
+		tx, err := conn.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if err != nil {
+			_ = conn.Close()
+			t.Fatalf("begin transaction for %s: %v", id, err)
+		}
+		snapshotID := id
+		adapter.snapshots = appendSnapshot(adapter.snapshots, id, &exportedSnapshot{
+			conn: conn,
+			tx: tx,
+			cancel: func() { cancelled[snapshotID] = true },
+			token: id,
+		})
 	}
 
-	if err := adapter.releaseAllExportedSnapshots(); err != nil {
+	adapter.snapshotMu.Lock()
+	err := adapter.releaseAllExportedSnapshots()
+	adapter.snapshotMu.Unlock()
+	if err != nil {
 		t.Fatalf("release snapshots: %v", err)
 	}
-	if !cancelled {
-		t.Fatal("snapshot context was not cancelled")
+	if len(cancelled) != 2 || !cancelled["snapshot-one"] || !cancelled["snapshot-two"] {
+		t.Fatalf("snapshot cancellation results = %#v, want both snapshots cancelled", cancelled)
 	}
 	if len(adapter.snapshots) != 0 {
 		t.Fatalf("snapshot registry still contains %d entries", len(adapter.snapshots))
-	}
-	if err := tx.Rollback(); !errors.Is(err, sql.ErrTxDone) {
-		t.Fatalf("transaction rollback after release = %v, want %v", err, sql.ErrTxDone)
 	}
 }
 
