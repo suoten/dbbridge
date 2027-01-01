@@ -576,3 +576,89 @@ func TestCloseWaitsForConsistentSnapshotReader(t *testing.T) {
 		t.Fatal("Close did not clear the pool and mark the adapter closed")
 	}
 }
+
+
+func TestEndConsistentSnapshotWaitsForActiveReader(t *testing.T) {
+	registerSnapshotReadLifecycleDriver.Do(func() {
+		sql.Register("pgcompat-snapshot-read-lifecycle", snapshotReadLifecycleDriver{})
+	})
+	db, err := sql.Open("pgcompat-snapshot-read-lifecycle", "")
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	exporterConn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("acquire exporter connection: %v", err)
+	}
+	exporterTx, err := exporterConn.BeginTx(context.Background(), &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		_ = exporterConn.Close()
+		t.Fatalf("begin exporter transaction: %v", err)
+	}
+	const snapshotID = "snapshot-end-lifecycle"
+	adapter := New("postgres")
+	adapter.db = db
+	adapter.snapshots = map[string]*exportedSnapshot{
+		snapshotID: {conn: exporterConn, tx: exporterTx, token: snapshotID},
+	}
+
+	readerEntered := make(chan struct{})
+	releaseReader := make(chan struct{})
+	var releaseReaderOnce sync.Once
+	defer releaseReaderOnce.Do(func() { close(releaseReader) })
+	readerDone := make(chan error, 1)
+	go func() {
+		readerDone <- adapter.withConsistentSnapshot(context.Background(), snapshotID, func(*sql.Tx) error {
+			close(readerEntered)
+			<-releaseReader
+			return nil
+		})
+	}()
+
+	select {
+	case <-readerEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot reader did not enter its callback")
+	}
+
+	endStarted := make(chan struct{})
+	endDone := make(chan error, 1)
+	go func() {
+		close(endStarted)
+		endDone <- adapter.EndConsistentSnapshot(context.Background(), snapshotID)
+	}()
+	<-endStarted
+
+	select {
+	case err := <-endDone:
+		t.Fatalf("EndConsistentSnapshot returned before the active reader finished: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	releaseReaderOnce.Do(func() { close(releaseReader) })
+	select {
+	case err := <-readerDone:
+		if err != nil {
+			t.Fatalf("snapshot reader: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot reader did not finish after being released")
+	}
+
+	select {
+	case err := <-endDone:
+		if err != nil {
+			t.Fatalf("EndConsistentSnapshot: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("EndConsistentSnapshot did not proceed after the snapshot reader finished")
+	}
+	if _, ok := adapter.snapshots[snapshotID]; ok {
+		t.Fatal("EndConsistentSnapshot did not remove the exporter from the registry")
+	}
+}
