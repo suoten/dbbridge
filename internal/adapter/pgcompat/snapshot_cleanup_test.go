@@ -10,7 +10,7 @@ func TestSnapshotRollbackError(t *testing.T) {
 	cleanupErr := errors.New("driver rollback failed")
 	tests := []struct {
 		name string
-		err error
+		err  error
 		want error
 	}{
 		{name: "nil", err: nil, want: nil},
