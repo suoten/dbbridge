@@ -147,3 +147,39 @@ func TestCloseClearsConnectionPoolAndIsIdempotent(t *testing.T) {
 		t.Fatalf("second Close should be idempotent: %v", err)
 	}
 }
+
+func TestCloseReleasesAndClearsExportedSnapshots(t *testing.T) {
+	db := openLifecycleTestDB(t)
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("get connection: %v", err)
+	}
+	tx, err := conn.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("begin transaction: %v", err)
+	}
+	cancelled := false
+	adapter := New("postgres")
+	adapter.db = db
+	adapter.snapshots = map[string]*exportedSnapshot{
+		"snapshot-token": {
+			conn:   conn,
+			tx:     tx,
+			cancel: func() { cancelled = true },
+			token:  "snapshot-token",
+		},
+	}
+
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("Close with active snapshot: %v", err)
+	}
+	if !cancelled {
+		t.Fatal("Close did not cancel the exported snapshot context")
+	}
+	if len(adapter.snapshots) != 0 {
+		t.Fatalf("Close left %d exported snapshots registered", len(adapter.snapshots))
+	}
+	if adapter.db != nil || !adapter.closed {
+		t.Fatal("Close did not clear the pool and closed state")
+	}
+}
