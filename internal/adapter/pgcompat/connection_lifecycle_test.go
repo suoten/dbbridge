@@ -185,3 +185,56 @@ func TestCloseReleasesAndClearsExportedSnapshots(t *testing.T) {
 		t.Fatal("Close did not clear the pool and closed state")
 	}
 }
+
+func TestInstallConnectionPoolReleasesSnapshotsBeforeReplacingPool(t *testing.T) {
+	oldDB := openLifecycleTestDB(t)
+	newDB := openLifecycleTestDB(t)
+	adapter := New("postgres")
+	adapter.db = oldDB
+	adapter.snapshots = make(map[string]*exportedSnapshot)
+	cancelled := make(map[string]bool)
+
+	for _, id := range []string{"snapshot-one", "snapshot-two"} {
+		conn, err := oldDB.Conn(context.Background())
+		if err != nil {
+			t.Fatalf("get connection for %s: %v", id, err)
+		}
+		tx, err := conn.BeginTx(context.Background(), &sql.TxOptions{
+			Isolation: sql.LevelRepeatableRead,
+			ReadOnly:  true,
+		})
+		if err != nil {
+			_ = conn.Close()
+			t.Fatalf("begin transaction for %s: %v", id, err)
+		}
+		snapshotID := id
+		adapter.snapshots[id] = &exportedSnapshot{
+			conn:   conn,
+			tx:     tx,
+			cancel: func() { cancelled[snapshotID] = true },
+			token:  id,
+		}
+	}
+
+	adapter.snapshotMu.Lock()
+	err := adapter.installConnectionPool(newDB)
+	adapter.snapshotMu.Unlock()
+	if err != nil {
+		t.Fatalf("install replacement pool: %v", err)
+	}
+	if adapter.db != newDB || adapter.closed {
+		t.Fatal("replacement pool was not installed as the active connection")
+	}
+	if len(adapter.snapshots) != 0 {
+		t.Fatalf("reconnect left %d exported snapshots registered", len(adapter.snapshots))
+	}
+	if len(cancelled) != 2 || !cancelled["snapshot-one"] || !cancelled["snapshot-two"] {
+		t.Fatalf("snapshot cancellation results = %#v, want both snapshots cancelled", cancelled)
+	}
+	if err := oldDB.Ping(); err == nil {
+		t.Fatal("old connection pool remained usable after reconnect")
+	}
+	if err := newDB.Ping(); err != nil {
+		t.Fatalf("new connection pool is not usable: %v", err)
+	}
+}
