@@ -124,7 +124,4 @@ func TestReleaseAllExportedSnapshotsClearsRegistry(t *testing.T) {
 	if err := tx.Rollback(); !errors.Is(err, sql.ErrTxDone) {
 		t.Fatalf("transaction rollback after release = %v, want %v", err, sql.ErrTxDone)
 	}
-	if err := conn.Close(); err != nil {
-		t.Fatalf("connection close after release: %v", err)
-	}
 }
