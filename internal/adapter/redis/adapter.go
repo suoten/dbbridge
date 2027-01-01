@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"dbbridge/internal/typeconv"
@@ -25,8 +26,10 @@ import (
 
 // Adapter Redis 适配器
 type Adapter struct {
-	client *redis.Client
-	brand  string
+	lifecycleMu sync.Mutex
+	clientMu    sync.RWMutex
+	client      *redis.Client
+	brand       string
 }
 
 func init() {
@@ -36,6 +39,9 @@ func init() {
 }
 
 func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
 	port := config.Port
 	if port == 0 {
 		port = 6379
@@ -48,24 +54,54 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 	if err := client.Ping(ctx).Err(); err != nil {
 		// Close the client even when the initial handshake fails so its
 		// connection pool and background goroutines are not left behind.
-		if closeErr := client.Close(); closeErr != nil {
-			return fmt.Errorf("Redis: 连接失败: %w（关闭客户端失败: %v）", err, closeErr)
+		return errors.Join(fmt.Errorf("Redis: 连接失败: %w", err), wrapRedisCloseError(client.Close(), "关闭未安装的新客户端失败"))
+	}
+	return a.installClient(client)
+}
+
+func (a *Adapter) clientHandle() *redis.Client {
+	a.clientMu.RLock()
+	defer a.clientMu.RUnlock()
+	return a.client
+}
+
+func (a *Adapter) installClient(client *redis.Client) error {
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	if a.client != nil {
+		if err := a.client.Close(); err != nil {
+			a.client = nil
+			return errors.Join(fmt.Errorf("Redis: 关闭旧客户端失败: %w", err), wrapRedisCloseError(client.Close(), "关闭未安装的新客户端失败"))
 		}
-		return fmt.Errorf("Redis: 连接失败: %w", err)
 	}
 	a.client = client
 	return nil
 }
 
+func wrapRedisCloseError(err error, message string) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("Redis: %s: %w", message, err)
+}
+
 func (a *Adapter) Close() error {
-	if a.client != nil {
-		return a.client.Close()
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	client := a.client
+	a.client = nil
+	if client != nil {
+		if err := client.Close(); err != nil {
+			return fmt.Errorf("Redis: 关闭客户端失败: %w", err)
+		}
 	}
 	return nil
 }
 
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
-	info, err := a.client.Info(ctx, "server").Result()
+	info, err := a.clientHandle().Info(ctx, "server").Result()
 	if err != nil {
 		return "", fmt.Errorf("Redis: 获取版本失败: %w", err)
 	}
@@ -82,7 +118,7 @@ func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	// 使用 SCAN 遍历 key，按前缀分组
 	var tables []types.TableMeta
 	seen := map[string]bool{}
-	iter := a.client.Scan(ctx, 0, "*", 1000).Iterator()
+	iter := a.clientHandle().Scan(ctx, 0, "*", 1000).Iterator()
 	for iter.Next(ctx) {
 		key := iter.Val()
 		// 按 ":" 分割取第一段作为"表名"
@@ -139,7 +175,7 @@ func redisPrefixScanPattern(prefix string) string {
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	var count int64
 	pattern := redisPrefixScanPattern(tableName)
-	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
+	iter := a.clientHandle().Scan(ctx, 0, pattern, 1000).Iterator()
 	seen := map[string]bool{}
 	for iter.Next(ctx) {
 		key := iter.Val()
@@ -405,7 +441,7 @@ func validateRedisRestorePromotionSize(backupCount, staleCount int) error {
 }
 
 func (a *Adapter) scanKeys(ctx context.Context, pattern string) ([]string, error) {
-	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
+	iter := a.clientHandle().Scan(ctx, 0, pattern, 1000).Iterator()
 	var keys []string
 	for iter.Next(ctx) {
 		keys = append(keys, iter.Val())
@@ -422,7 +458,7 @@ func (a *Adapter) scanKeysLimited(ctx context.Context, pattern string, limit int
 	if limit <= 0 {
 		return nil, fmt.Errorf("Redis: invalid key scan limit %d", limit)
 	}
-	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
+	iter := a.clientHandle().Scan(ctx, 0, pattern, 1000).Iterator()
 	seen := make(map[string]struct{}, limit)
 	for iter.Next(ctx) {
 		key := iter.Val()
@@ -487,7 +523,7 @@ func (a *Adapter) stageBackupEntries(ctx context.Context, backupName, targetName
 		}
 	}()
 	for _, backupKey := range keys {
-		snapshot, snapshotErr := snapshotRedisKeyState(ctx, a.client, backupKey)
+		snapshot, snapshotErr := snapshotRedisKeyState(ctx, a.clientHandle(), backupKey)
 		if snapshotErr != nil {
 			return nil, stagingKeys, fmt.Errorf("Redis: snapshot backup key %q failed: %w", backupKey, snapshotErr)
 		}
@@ -504,7 +540,7 @@ func (a *Adapter) stageBackupEntries(ctx context.Context, backupName, targetName
 		suffix := strings.TrimPrefix(backupKey, backupName+":")
 		targetKey := targetName + ":" + suffix
 		stagingKey := stagingPrefix + ":" + suffix
-		if err := a.client.Restore(ctx, stagingKey, 0, snapshot.dump).Err(); err != nil {
+		if err := a.clientHandle().Restore(ctx, stagingKey, 0, snapshot.dump).Err(); err != nil {
 			return nil, stagingKeys, fmt.Errorf("Redis: stage restore key %q failed; live keys were not changed: %w", targetKey, err)
 		}
 		stagingKeys = append(stagingKeys, stagingKey)
@@ -621,7 +657,7 @@ func (a *Adapter) backupTableAt(ctx context.Context, tableName string, now time.
 	}()
 	for _, oldKey := range keys {
 		newKey := backupName + ":" + strings.TrimPrefix(oldKey, tableName+":")
-		dump, expiresAt, err := snapshotRedisKey(ctx, a.client, oldKey)
+		dump, expiresAt, err := snapshotRedisKey(ctx, a.clientHandle(), oldKey)
 		if err != nil {
 			return "", fmt.Errorf("Redis: snapshot key %q failed: %w", oldKey, err)
 		}
@@ -632,7 +668,7 @@ func (a *Adapter) backupTableAt(ctx context.Context, tableName string, now time.
 				return "", fmt.Errorf("Redis: key %q expired while preparing backup", oldKey)
 			}
 		}
-		if err := a.client.Restore(ctx, newKey, ttl, dump).Err(); err != nil {
+		if err := a.clientHandle().Restore(ctx, newKey, ttl, dump).Err(); err != nil {
 			return "", fmt.Errorf("Redis: backup key %q failed: %w", newKey, err)
 		}
 		createdBackupKeys = append(createdBackupKeys, newKey)
@@ -689,7 +725,7 @@ func (a *Adapter) verifyRedisBackupSnapshot(ctx context.Context, sourcePrefix, b
 	}
 	for _, sourceKey := range sourceKeys {
 		backupKey := backupPrefix + ":" + strings.TrimPrefix(sourceKey, sourcePrefix+":")
-		matches, err := a.client.Eval(ctx, redisBackupSnapshotVerifyScript, []string{sourceKey, backupKey}).Int()
+		matches, err := a.clientHandle().Eval(ctx, redisBackupSnapshotVerifyScript, []string{sourceKey, backupKey}).Int()
 		if err != nil {
 			return fmt.Errorf("verify source key %q against backup key %q: %w", sourceKey, backupKey, err)
 		}
@@ -713,7 +749,7 @@ func (a *Adapter) cleanupRedisBackupKeys(keys []string) error {
 		if end > len(keys) {
 			end = len(keys)
 		}
-		if err := a.client.Del(ctx, keys[start:end]...).Err(); err != nil {
+		if err := a.clientHandle().Del(ctx, keys[start:end]...).Err(); err != nil {
 			return fmt.Errorf("delete partial backup keys %d-%d: %w", start, end, err)
 		}
 	}
@@ -736,7 +772,7 @@ func (a *Adapter) cleanupRedisStagingKeys(keys []string) error {
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return a.client.Del(cleanupCtx, keys...).Err()
+	return a.clientHandle().Del(cleanupCtx, keys...).Err()
 }
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
 	stagingPrefix, err := newRedisRestoreStagingPrefix()
@@ -773,7 +809,7 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 	}
 	targetSnapshots := make(map[string]redisKeyStateSnapshot, len(targetKeys))
 	for _, key := range targetKeys {
-		snapshot, snapshotErr := snapshotRedisKeyState(ctx, a.client, key)
+		snapshot, snapshotErr := snapshotRedisKeyState(ctx, a.clientHandle(), key)
 		if snapshotErr != nil {
 			if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
 				return fmt.Errorf("Redis: snapshot target key %q before restore failed: %w (staging cleanup failed: %v)", key, snapshotErr, cleanupErr)
@@ -833,7 +869,7 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 	}
 	keys = append(keys, stale...)
 	keys = append(keys, backupKeys...)
-	if err := a.client.Eval(ctx, redisPromoteRestoreScript, keys, args...).Err(); err != nil {
+	if err := a.clientHandle().Eval(ctx, redisPromoteRestoreScript, keys, args...).Err(); err != nil {
 		if cleanupErr := a.cleanupRedisStagingKeys(stagingKeys); cleanupErr != nil {
 			return fmt.Errorf("Redis: promote staged restore %q to %q failed; backup keys were retained when promotion did not complete: %w (staging cleanup failed: %v)", backupName, originalName, err, cleanupErr)
 		}
@@ -863,7 +899,7 @@ func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 			if len(batch) == 0 {
 				return nil
 			}
-			if err := a.client.Del(ctx, batch...).Err(); err != nil {
+			if err := a.clientHandle().Del(ctx, batch...).Err(); err != nil {
 				return fmt.Errorf("Redis: delete backup %q failed after %d keys were submitted: %w", backupName, deleted, err)
 			}
 			deleted += len(batch)
@@ -871,7 +907,7 @@ func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 			return nil
 		}
 		for {
-			keys, nextCursor, err := a.client.Scan(ctx, cursor, pattern, 1000).Result()
+			keys, nextCursor, err := a.clientHandle().Scan(ctx, cursor, pattern, 1000).Result()
 			if err != nil {
 				return fmt.Errorf("Redis: scan backup %q for deletion failed after %d keys were deleted: %w", backupName, deleted, err)
 			}
@@ -923,7 +959,7 @@ func redisPageBounds(total, offset, limit int) (int, int, error) {
 // readKeyValue fetches a Redis key's type and complete value. Read failures must
 // be surfaced to callers so migrations never silently copy incomplete values.
 func (a *Adapter) readKeyValue(ctx context.Context, key string) (string, string, error) {
-	keyType, err := a.client.Type(ctx, key).Result()
+	keyType, err := a.clientHandle().Type(ctx, key).Result()
 	if err != nil {
 		return "", "", err
 	}
@@ -931,15 +967,15 @@ func (a *Adapter) readKeyValue(ctx context.Context, key string) (string, string,
 	var raw any
 	switch keyType {
 	case "string":
-		raw, err = a.client.Get(ctx, key).Result()
+		raw, err = a.clientHandle().Get(ctx, key).Result()
 	case "hash":
-		raw, err = a.client.HGetAll(ctx, key).Result()
+		raw, err = a.clientHandle().HGetAll(ctx, key).Result()
 	case "list":
-		raw, err = a.client.LRange(ctx, key, 0, -1).Result()
+		raw, err = a.clientHandle().LRange(ctx, key, 0, -1).Result()
 	case "set":
-		raw, err = a.client.SMembers(ctx, key).Result()
+		raw, err = a.clientHandle().SMembers(ctx, key).Result()
 	case "zset":
-		raw, err = a.client.ZRangeWithScores(ctx, key, 0, -1).Result()
+		raw, err = a.clientHandle().ZRangeWithScores(ctx, key, 0, -1).Result()
 	default:
 		return keyType, fmt.Sprintf("(type: %s)", keyType), nil
 	}
@@ -982,7 +1018,7 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 	// Redis SCAN 不保证顺序且可能返回重复 key，offset 分页会漏行/重复。
 	// 一次性读取全部 key（Redis 是内存库，性能可接受），由调用方按 limit 截取。
 	pattern := redisPrefixScanPattern(tableName)
-	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
+	iter := a.clientHandle().Scan(ctx, 0, pattern, 1000).Iterator()
 	var allKeys []string
 	seen := map[string]bool{}
 	for iter.Next(ctx) {
@@ -1030,7 +1066,7 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 	}
 	// Redis key 无确定性顺序，先排序再做 keyset 分页
 	pattern := redisPrefixScanPattern(tableName)
-	iter := a.client.Scan(ctx, 0, pattern, 1000).Iterator()
+	iter := a.clientHandle().Scan(ctx, 0, pattern, 1000).Iterator()
 	var allKeys []string
 	seen := map[string]bool{}
 	for iter.Next(ctx) {
@@ -1136,7 +1172,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 	if len(rows) == 0 {
 		return nil
 	}
-	pipe := a.client.Pipeline()
+	pipe := a.clientHandle().Pipeline()
 	commands := make([]redis.Cmder, 0, redisWritePipelineBatchSize)
 	commandRows := make([]int, 0, redisWritePipelineBatchSize)
 	processed := 0
@@ -1155,7 +1191,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		processed += len(commands)
 		commands = commands[:0]
 		commandRows = commandRows[:0]
-		pipe = a.client.Pipeline()
+		pipe = a.clientHandle().Pipeline()
 		return nil
 	}
 
@@ -1259,7 +1295,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 }
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
 	// Redis 不执行 SQL，支持 Redis 命令
-	cmd := a.client.Do(ctx, sqlText)
+	cmd := a.clientHandle().Do(ctx, sqlText)
 	return cmd.Err()
 }
 

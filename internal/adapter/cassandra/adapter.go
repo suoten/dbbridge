@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dbbridge/internal/adapter/pagination"
@@ -22,9 +23,11 @@ import (
 
 // Adapter Cassandra 适配器
 type Adapter struct {
-	session  *gocql.Session
-	brand    string
-	keyspace string
+	lifecycleMu sync.Mutex
+	sessionMu   sync.RWMutex
+	session     *gocql.Session
+	brand       string
+	keyspace    string
 }
 
 func init() {
@@ -34,6 +37,9 @@ func init() {
 }
 
 func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
 	port := config.Port
 	if port == 0 {
 		port = 9042
@@ -77,8 +83,7 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		}
 	}
 
-	a.session = session
-	a.keyspace = config.Database
+	a.installSession(session, config.Database)
 	return nil
 }
 
@@ -87,25 +92,55 @@ func quoteCQLIdentifier(identifier string) string {
 	return "\"" + strings.ReplaceAll(identifier, "\"", "\"\"") + "\""
 }
 
+func (a *Adapter) sessionHandle() *gocql.Session {
+	a.sessionMu.RLock()
+	defer a.sessionMu.RUnlock()
+	return a.session
+}
+
+func (a *Adapter) keyspaceName() string {
+	a.sessionMu.RLock()
+	defer a.sessionMu.RUnlock()
+	return a.keyspace
+}
+
+func (a *Adapter) installSession(session *gocql.Session, keyspace string) {
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+	old := a.session
+	a.session = session
+	a.keyspace = keyspace
+	if old != nil {
+		old.Close()
+	}
+}
+
 func (a *Adapter) Close() error {
-	if a.session != nil {
-		a.session.Close()
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+	session := a.session
+	a.session = nil
+	a.keyspace = ""
+	if session != nil {
+		session.Close()
 	}
 	return nil
 }
 
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 	var version string
-	if err := a.session.Query("SELECT release_version FROM system.local").WithContext(ctx).Consistency(gocql.One).Scan(&version); err != nil {
+	if err := a.sessionHandle().Query("SELECT release_version FROM system.local").WithContext(ctx).Consistency(gocql.One).Scan(&version); err != nil {
 		return "", fmt.Errorf("Cassandra: 获取版本失败: %w", err)
 	}
 	return "Cassandra " + version, nil
 }
 
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
-	iter := a.session.Query(`
+	iter := a.sessionHandle().Query(`
 		SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?
-	`, a.keyspace).WithContext(ctx).Iter()
+	`, a.keyspaceName()).WithContext(ctx).Iter()
 
 	var tables []types.TableMeta
 	var name string
@@ -134,12 +169,12 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		actualName, err := a.resolveTableName(ctx, tableName)
 		if err != nil { return schema, err }
 
-		iter := a.session.Query(`
+		iter := a.sessionHandle().Query(`
 		SELECT column_name, kind, type, position
 		FROM system_schema.columns
 		WHERE keyspace_name = ? AND table_name = ?
 		ORDER BY position
-		`, a.keyspace, actualName).WithContext(ctx).Iter()
+		`, a.keyspaceName(), actualName).WithContext(ctx).Iter()
 
 		columns = nil
 		pkCols = nil
@@ -171,11 +206,11 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		// 精确匹配失败，尝试大小写不敏感查询（Cassandra/ScyllaDB 表名大小写存储不一致）
 		if attempt == 0 {
 			lower := strings.ToLower(tableName)
-			iter2 := a.session.Query(`
+			iter2 := a.sessionHandle().Query(`
 				SELECT table_name, column_name, kind, type, position
 				FROM system_schema.columns
 				WHERE keyspace_name = ?
-			`, a.keyspace).WithContext(ctx).Iter()
+			`, a.keyspaceName()).WithContext(ctx).Iter()
 			for {
 				var tbl, colName, kind, dataType string
 				var position int
@@ -206,7 +241,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		}
 		// 等待 schema agreement
 		if attempt < 2 {
-			if err := a.session.AwaitSchemaAgreement(ctx); err != nil {
+			if err := a.sessionHandle().AwaitSchemaAgreement(ctx); err != nil {
 				return schema, fmt.Errorf("Cassandra: 等待 Schema 同步失败: %w", err)
 			}
 			timer := time.NewTimer(time.Second)
@@ -225,7 +260,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		})
 	}
 	if len(columns) == 0 {
-		return schema, fmt.Errorf("Cassandra: 表 %s 在 keyspace %s 中未找到列信息（可能表名大小写不匹配）", tableName, a.keyspace)
+		return schema, fmt.Errorf("Cassandra: 表 %s 在 keyspace %s 中未找到列信息（可能表名大小写不匹配）", tableName, a.keyspaceName())
 	}
 	return schema, nil
 }
@@ -235,10 +270,10 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 // 如果精确匹配失败，尝试大小写不敏感查找。
 func (a *Adapter) resolveTableName(ctx context.Context, tableName string) (string, error) {
 	var count int
-	if err := a.session.Query(`
+	if err := a.sessionHandle().Query(`
 		SELECT COUNT(*) FROM system_schema.tables
 		WHERE keyspace_name = ? AND table_name = ?
-	`, a.keyspace, tableName).WithContext(ctx).Scan(&count); err != nil {
+	`, a.keyspaceName(), tableName).WithContext(ctx).Scan(&count); err != nil {
 		return "", fmt.Errorf("Cassandra: 精确解析表名 %q 失败: %w", tableName, err)
 	}
 	if count > 0 {
@@ -246,10 +281,10 @@ func (a *Adapter) resolveTableName(ctx context.Context, tableName string) (strin
 	}
 
 	lower := strings.ToLower(tableName)
-	iter := a.session.Query(`
+	iter := a.sessionHandle().Query(`
 		SELECT table_name FROM system_schema.tables
 		WHERE keyspace_name = ?
-	`, a.keyspace).WithContext(ctx).Iter()
+	`, a.keyspaceName()).WithContext(ctx).Iter()
 	var resolved string
 	var name string
 	for iter.Scan(&name) {
@@ -275,7 +310,7 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 	actualName, err := a.resolveTableName(ctx, tableName)
 	if err != nil { return 0, err }
 	var count int64
-	if err := a.session.Query(fmt.Sprintf(`SELECT COUNT(*) FROM "%s"`, escapeIdent(actualName))).WithContext(ctx).Scan(&count); err != nil {
+	if err := a.sessionHandle().Query(fmt.Sprintf(`SELECT COUNT(*) FROM "%s"`, escapeIdent(actualName))).WithContext(ctx).Scan(&count); err != nil {
 		return 0, fmt.Errorf("Cassandra: 获取行数失败: %w", err)
 	}
 	return count, nil
@@ -286,9 +321,9 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 	actual, err := a.resolveTableName(ctx, tableName)
 	if err != nil { return false, err }
 	var count int
-	if err := a.session.Query(`
+	if err := a.sessionHandle().Query(`
 		SELECT COUNT(*) FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?
-	`, a.keyspace, actual).WithContext(ctx).Scan(&count); err != nil {
+	`, a.keyspaceName(), actual).WithContext(ctx).Scan(&count); err != nil {
 		return false, fmt.Errorf("Cassandra: 检查表存在失败: %w", err)
 	}
 	return count > 0, nil
@@ -306,7 +341,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	schema.Name = backupName
 	ddl, err := a.GenerateCreateTableDDL(schema)
 	if err != nil { return "", fmt.Errorf("Cassandra: 生成备份表 DDL 失败: %w", err) }
-	if err := a.session.Query(ddl).WithContext(ctx).Exec(); err != nil { return "", fmt.Errorf("Cassandra: 创建备份表失败: %w", err) }
+	if err := a.sessionHandle().Query(ddl).WithContext(ctx).Exec(); err != nil { return "", fmt.Errorf("Cassandra: 创建备份表失败: %w", err) }
 	if err := a.copyTableRows(ctx, tableName, backupName, schemaColumnNames(schema)); err != nil {
 		if cleanupErr := a.dropTableForCleanup(backupName); cleanupErr != nil {
 			return backupName, fmt.Errorf("Cassandra: 备份复制失败: %w（清理部分备份也失败: %v）", err, cleanupErr)
@@ -328,7 +363,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	schema.Name = originalName
 	ddl, err := a.GenerateCreateTableDDL(schema)
 	if err != nil { return fmt.Errorf("Cassandra: 生成恢复表 DDL 失败: %w", err) }
-	if err := a.session.Query(ddl).WithContext(ctx).Exec(); err != nil { return fmt.Errorf("Cassandra: 创建恢复表失败: %w", err) }
+	if err := a.sessionHandle().Query(ddl).WithContext(ctx).Exec(); err != nil { return fmt.Errorf("Cassandra: 创建恢复表失败: %w", err) }
 	if err := a.copyTableRows(ctx, backupName, originalName, schemaColumnNames(schema)); err != nil {
 		if cleanupErr := a.dropTableForCleanup(originalName); cleanupErr != nil {
 			return fmt.Errorf("Cassandra: 恢复失败: %w（清理不完整目标也失败: %v）；备份仍保留", err, cleanupErr)
@@ -363,19 +398,19 @@ func (a *Adapter) copyTableRows(ctx context.Context, sourceName, destinationName
 		escapeIdent(destinationName), columnList, strings.Join(placeholders, ", "))
 	actualSource, err := a.resolveTableName(ctx, sourceName)
 	if err != nil { return err }
-	iter := a.session.Query(fmt.Sprintf(`SELECT %s FROM "%s"`, columnList, escapeIdent(actualSource))).WithContext(ctx).Iter()
+	iter := a.sessionHandle().Query(fmt.Sprintf(`SELECT %s FROM "%s"`, columnList, escapeIdent(actualSource))).WithContext(ctx).Iter()
 
-	batch := a.session.NewBatch(gocql.UnloggedBatch)
+	batch := a.sessionHandle().NewBatch(gocql.UnloggedBatch)
 	batchRows := 0
 	totalRows := 0
 	flush := func() error {
 		if batchRows == 0 {
 			return nil
 		}
-		if err := a.session.ExecuteBatch(batch.WithContext(ctx)); err != nil {
+		if err := a.sessionHandle().ExecuteBatch(batch.WithContext(ctx)); err != nil {
 			return fmt.Errorf("写入目标表失败（本批源数据行范围 %d-%d，共 %d 行；此前已确认提交 %d 行；当前 UnloggedBatch 可能部分成功，不保证原子回滚）: %w", totalRows+1, totalRows+batchRows, batchRows, totalRows, err)
 		}
-		batch = a.session.NewBatch(gocql.UnloggedBatch)
+		batch = a.sessionHandle().NewBatch(gocql.UnloggedBatch)
 		batchRows = 0
 		totalRows += maxCassandraBatchSize
 		return nil
@@ -412,7 +447,7 @@ func (a *Adapter) copyTableRows(ctx context.Context, sourceName, destinationName
 		return err
 	}
 	if batchRows > 0 {
-		if err := a.session.ExecuteBatch(batch.WithContext(ctx)); err != nil {
+		if err := a.sessionHandle().ExecuteBatch(batch.WithContext(ctx)); err != nil {
 			return fmt.Errorf("写入目标表失败（最后一批源数据行范围 %d-%d，共 %d 行；此前已确认提交 %d 行；当前 UnloggedBatch 可能部分成功，不保证原子回滚）: %w", totalRows+1, totalRows+batchRows, batchRows, totalRows, err)
 		}
 		totalRows += batchRows
@@ -423,12 +458,12 @@ func (a *Adapter) dropTableForCleanup(tableName string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	query := fmt.Sprintf(`DROP TABLE IF EXISTS "%s"`, escapeIdent(tableName))
-	return a.session.Query(query).WithContext(ctx).Exec()
+	return a.sessionHandle().Query(query).WithContext(ctx).Exec()
 }
 
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	query := fmt.Sprintf(`DROP TABLE IF EXISTS "%s"`, escapeIdent(backupName))
-	if err := a.session.Query(query).WithContext(ctx).Exec(); err != nil { return fmt.Errorf("Cassandra: 删除备份表失败: %w", err) }
+	if err := a.sessionHandle().Query(query).WithContext(ctx).Exec(); err != nil { return fmt.Errorf("Cassandra: 删除备份表失败: %w", err) }
 	return nil
 }
 func (a *Adapter) GenerateCreateTableDDL(table types.TableSchema) (string, error) {
@@ -488,7 +523,7 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 	actualName, err := a.resolveTableName(ctx, tableName)
 	if err != nil { return nil, err }
 	query := fmt.Sprintf(`SELECT * FROM "%s" LIMIT %d`, escapeIdent(actualName), totalFetch)
-	iter := a.session.Query(query).WithContext(ctx).Iter()
+	iter := a.sessionHandle().Query(query).WithContext(ctx).Iter()
 	var result []types.Row
 	rowData := make(map[string]any)
 	skipped := 0
@@ -519,9 +554,9 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 	var iter *gocql.Iter
 	if lastKey != nil {
 		query = fmt.Sprintf(`SELECT * FROM "%s" WHERE "%s" > ? LIMIT %d`, escapeIdent(actualName), escapeIdent(keyColumn), limit)
-		iter = a.session.Query(query, lastKey).WithContext(ctx).Iter()
+		iter = a.sessionHandle().Query(query, lastKey).WithContext(ctx).Iter()
 	} else {
-		iter = a.session.Query(query).WithContext(ctx).Iter()
+		iter = a.sessionHandle().Query(query).WithContext(ctx).Iter()
 	}
 	var result []types.Row
 	rowData := make(map[string]any)
@@ -581,7 +616,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		if end > len(rows) {
 			end = len(rows)
 		}
-		batch := a.session.NewBatch(gocql.UnloggedBatch)
+		batch := a.sessionHandle().NewBatch(gocql.UnloggedBatch)
 		for rowOffset, row := range rows[start:end] {
 			values := make([]any, len(columns))
 			for i, column := range columns {
@@ -595,7 +630,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 			}
 			batch.Query(query, values...)
 		}
-		if err := a.session.ExecuteBatch(batch.WithContext(ctx)); err != nil {
+		if err := a.sessionHandle().ExecuteBatch(batch.WithContext(ctx)); err != nil {
 			return fmt.Errorf("Cassandra: 写入批次失败（行范围 %d-%d，共 %d 行；此前已确认提交 %d/%d 行；当前 UnloggedBatch 可能部分成功，不保证原子回滚）: %w",
 				start+1, end, end-start, start, len(rows), err)
 		}
@@ -679,7 +714,7 @@ func convertCassandraValue(val any, cassType string) (any, error) {
 }
 
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
-	return a.session.Query(sqlText).WithContext(ctx).Exec()
+	return a.sessionHandle().Query(sqlText).WithContext(ctx).Exec()
 }
 
 func (a *Adapter) MapType(col types.ColumnMeta) string {
@@ -691,11 +726,11 @@ func (a *Adapter) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) 
 }
 
 func (a *Adapter) GetRoutines(ctx context.Context) ([]types.RoutineMeta, error) {
-	iter := a.session.Query(`
+	iter := a.sessionHandle().Query(`
 		SELECT function_name, return_type
 		FROM system_schema.functions
 		WHERE keyspace_name = ?
-	`, a.keyspace).WithContext(ctx).Iter()
+	`, a.keyspaceName()).WithContext(ctx).Iter()
 
 	var routines []types.RoutineMeta
 	var name, returnType string

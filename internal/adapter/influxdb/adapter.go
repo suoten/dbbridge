@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dbbridge/internal/adapter/pagination"
@@ -24,10 +25,12 @@ import (
 
 // Adapter InfluxDB 适配器
 type Adapter struct {
-	client influxdb2.Client
-	org    string
-	bucket string
-	brand  string
+	lifecycleMu sync.Mutex
+	clientMu    sync.RWMutex
+	client      influxdb2.Client
+	org         string
+	bucket      string
+	brand       string
 }
 
 func init() {
@@ -37,6 +40,9 @@ func init() {
 }
 
 func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
 	port := config.Port
 	if port == 0 {
 		port = 8086
@@ -49,21 +55,57 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		client.Close()
 		return fmt.Errorf("InfluxDB: 连接失败: %w", err)
 	}
+	return a.installClient(client, config.Username, config.Database)
+}
+
+func (a *Adapter) clientHandle() influxdb2.Client {
+	a.clientMu.RLock()
+	defer a.clientMu.RUnlock()
+	return a.client
+}
+
+func (a *Adapter) orgName() string {
+	a.clientMu.RLock()
+	defer a.clientMu.RUnlock()
+	return a.org
+}
+
+func (a *Adapter) bucketName() string {
+	a.clientMu.RLock()
+	defer a.clientMu.RUnlock()
+	return a.bucket
+}
+
+func (a *Adapter) installClient(client influxdb2.Client, org, bucket string) error {
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	old := a.client
 	a.client = client
-	a.org = config.Username
-	a.bucket = config.Database
+	a.org = org
+	a.bucket = bucket
+	if old != nil {
+		old.Close()
+	}
 	return nil
 }
 
 func (a *Adapter) Close() error {
-	if a.client != nil {
-		a.client.Close()
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
+	client := a.client
+	a.client = nil
+	a.org = ""
+	a.bucket = ""
+	if client != nil {
+		client.Close()
 	}
 	return nil
 }
 
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
-	pingResult, err := a.client.Ping(ctx)
+	pingResult, err := a.clientHandle().Ping(ctx)
 	if err != nil {
 		return "", fmt.Errorf("InfluxDB: 获取版本失败: %w", err)
 	}
@@ -83,8 +125,8 @@ func influxRecordString(value any, field string) (string, error) {
 // GetTables 获取所有 measurement（通过 Flux 查询）
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	query := fmt.Sprintf(`import "influxdata/influxdb/schema"
-schema.measurements(bucket: %s)`, fluxString(a.bucket))
-	result, err := a.client.QueryAPI(a.org).Query(ctx, query)
+schema.measurements(bucket: %s)`, fluxString(a.bucketName()))
+	result, err := a.clientHandle().QueryAPI(a.orgName()).Query(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("InfluxDB: 查询 measurement 失败: %w", err)
 	}
@@ -109,8 +151,8 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (schema 
 
 	// 获取 tag keys
 	tagQuery := fmt.Sprintf(`import "influxdata/influxdb/schema"
-schema.tagKeys(bucket: %s, measurement: %s)`, fluxString(a.bucket), fluxString(tableName))
-	result, err := a.client.QueryAPI(a.org).Query(ctx, tagQuery)
+schema.tagKeys(bucket: %s, measurement: %s)`, fluxString(a.bucketName()), fluxString(tableName))
+	result, err := a.clientHandle().QueryAPI(a.orgName()).Query(ctx, tagQuery)
 	if err != nil {
 		return schema, fmt.Errorf("InfluxDB: 查询 tag keys 失败: %w", err)
 	}
@@ -143,8 +185,8 @@ schema.tagKeys(bucket: %s, measurement: %s)`, fluxString(a.bucket), fluxString(t
 
 	// 获取 field keys
 	fieldQuery := fmt.Sprintf(`import "influxdata/influxdb/schema"
-schema.fieldKeys(bucket: %s, measurement: %s)`, fluxString(a.bucket), fluxString(tableName))
-	result2, err := a.client.QueryAPI(a.org).Query(ctx, fieldQuery)
+schema.fieldKeys(bucket: %s, measurement: %s)`, fluxString(a.bucketName()), fluxString(tableName))
+	result2, err := a.clientHandle().QueryAPI(a.orgName()).Query(ctx, fieldQuery)
 	if err != nil {
 		return schema, fmt.Errorf("InfluxDB: 查询 field keys 失败: %w", err)
 	}
@@ -197,8 +239,8 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
   |> group(columns: ["_time"])
   |> count()
   |> group()
-  |> sum()`, fluxString(a.bucket), fluxString(tableName))
-	result, err := a.client.QueryAPI(a.org).Query(ctx, query)
+  |> sum()`, fluxString(a.bucketName()), fluxString(tableName))
+	result, err := a.clientHandle().QueryAPI(a.orgName()).Query(ctx, query)
 	if err != nil {
 		return 0, fmt.Errorf("InfluxDB: 获取行数失败: %w", err)
 	}
@@ -240,7 +282,7 @@ func (a *Adapter) copyMeasurement(ctx context.Context, sourceName, destinationNa
 		}
 	}
 
-	writeAPI := a.client.WriteAPIBlocking(a.org, a.bucket)
+	writeAPI := a.clientHandle().WriteAPIBlocking(a.orgName(), a.bucketName())
 	offset := 0
 	copied := 0
 	for {
@@ -298,7 +340,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	start := time.Unix(0, 0)
 	stop := time.Now().Add(time.Hour)
 	predicate := fmt.Sprintf(`_measurement=%s`, fluxString(tableName))
-	if err := a.client.DeleteAPI().DeleteWithName(ctx, a.org, a.bucket, start, stop, predicate); err != nil {
+	if err := a.clientHandle().DeleteAPI().DeleteWithName(ctx, a.orgName(), a.bucketName(), start, stop, predicate); err != nil {
 		return backupName, fmt.Errorf("InfluxDB: backup %q was created but source deletion failed: %w", backupName, err)
 	}
 	return backupName, nil
@@ -316,7 +358,7 @@ func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	start := time.Unix(0, 0)
 	stop := time.Now().Add(time.Hour)
 	predicate := fmt.Sprintf(`_measurement=%s`, fluxString(backupName))
-	return a.client.DeleteAPI().DeleteWithName(ctx, a.org, a.bucket, start, stop, predicate)
+	return a.clientHandle().DeleteAPI().DeleteWithName(ctx, a.orgName(), a.bucketName(), start, stop, predicate)
 }
 
 func (a *Adapter) GenerateCreateTableDDL(table types.TableSchema) (string, error) {
@@ -325,7 +367,7 @@ func (a *Adapter) GenerateCreateTableDDL(table types.TableSchema) (string, error
 }
 
 func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
-	return fmt.Sprintf(`from(bucket: %s) |> range(start: 0) |> filter(fn: (r) => r._measurement == %s) |> delete()`, fluxString(a.bucket), fluxString(tableName)), nil
+	return fmt.Sprintf(`from(bucket: %s) |> range(start: 0) |> filter(fn: (r) => r._measurement == %s) |> delete()`, fluxString(a.bucketName()), fluxString(tableName)), nil
 }
 
 // ReadData 读取数据。
@@ -338,8 +380,8 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 	if limit <= 0 {
 		return nil, nil
 	}
-	query := buildReadQuery(a.bucket, tableName, offset, limit)
-	result, err := a.client.QueryAPI(a.org).Query(ctx, query)
+	query := buildReadQuery(a.bucketName(), tableName, offset, limit)
+	result, err := a.clientHandle().QueryAPI(a.orgName()).Query(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("InfluxDB: 查询数据失败: %w", err)
 	}
@@ -380,8 +422,8 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
   |> filter(fn: (r) => r._measurement == %s)
   |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")
   |> drop(columns: ["_start", "_stop", "_measurement"])
-  |> limit(n: %d)`, fluxString(a.bucket), startTime, fluxString(tableName), limit)
-	result, err := a.client.QueryAPI(a.org).Query(ctx, query)
+  |> limit(n: %d)`, fluxString(a.bucketName()), startTime, fluxString(tableName), limit)
+	result, err := a.clientHandle().QueryAPI(a.orgName()).Query(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("InfluxDB: 查询数据失败: %w", err)
 	}
@@ -419,7 +461,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		}
 	}
 
-	writeAPI := a.client.WriteAPIBlocking(a.org, a.bucket)
+	writeAPI := a.clientHandle().WriteAPIBlocking(a.orgName(), a.bucketName())
 	for rowIndex, row := range rows {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("InfluxDB: 写入在第 %d/%d 行前取消，已确认写入 %d 行: %w", rowIndex+1, len(rows), rowIndex, err)
@@ -478,7 +520,7 @@ func influxTimestamp(value any) (time.Time, error) {
 
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) (retErr error) {
 	// InfluxDB 支持 Flux 查询语言
-	result, err := a.client.QueryAPI(a.org).Query(ctx, sqlText)
+	result, err := a.clientHandle().QueryAPI(a.orgName()).Query(ctx, sqlText)
 	if err != nil {
 		return fmt.Errorf("InfluxDB: 执行查询失败: %w", err)
 	}
