@@ -503,14 +503,27 @@ func TestCloseWaitsForConsistentSnapshotReader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open database: %v", err)
 	}
+	exporterConn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("acquire exporter connection: %v", err)
+	}
+	exporterTx, err := exporterConn.BeginTx(context.Background(), &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		_ = exporterConn.Close()
+		t.Fatalf("begin exporter transaction: %v", err)
+	}
 	adapter := New("postgres")
 	adapter.db = db
 	adapter.snapshots = map[string]*exportedSnapshot{
-		"snapshot-token": {token: "snapshot-token"},
+		"snapshot-token": {conn: exporterConn, tx: exporterTx, token: "snapshot-token"},
 	}
 
 	readerEntered := make(chan struct{})
 	releaseReader := make(chan struct{})
+	defer close(releaseReader)
 	readerDone := make(chan error, 1)
 	go func() {
 		readerDone <- adapter.withConsistentSnapshot(context.Background(), "snapshot-token", func(*sql.Tx) error {
