@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"dbbridge/internal/adapter/pagination"
@@ -27,9 +28,59 @@ import (
 
 // Adapter MongoDB 适配器
 type Adapter struct {
-	client *mongo.Client
-	db     *mongo.Database
-	brand  string
+	lifecycleMu sync.Mutex
+	stateMu     sync.RWMutex
+	client      *mongo.Client
+	db          *mongo.Database
+	brand       string
+}
+
+// clientHandle returns the currently installed MongoDB client.
+func (a *Adapter) clientHandle() *mongo.Client {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.client
+}
+
+// databaseHandle returns the currently installed MongoDB database handle.
+func (a *Adapter) databaseHandle() *mongo.Database {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.db
+}
+
+// installClient replaces the active client only after the new client has passed Ping.
+func (a *Adapter) installClient(client *mongo.Client, database *mongo.Database) error {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+
+	oldClient := a.client
+	if oldClient != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		closeErr := oldClient.Disconnect(ctx)
+		cancel()
+		if closeErr != nil {
+			a.client = nil
+			a.db = nil
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cleanupErr := client.Disconnect(cleanupCtx)
+			cleanupCancel()
+			return errors.Join(
+				fmt.Errorf("MongoDB: 关闭旧连接失败: %w", closeErr),
+				wrapMongoDisconnectError(cleanupErr),
+			)
+		}
+	}
+	a.client = client
+	a.db = database
+	return nil
+}
+
+func wrapMongoDisconnectError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("MongoDB: 清理新连接失败: %w", err)
 }
 
 func init() {
@@ -39,6 +90,9 @@ func init() {
 }
 
 func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
 	port := config.Port
 	if port == 0 {
 		port = 27017
@@ -66,23 +120,36 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		}
 		return fmt.Errorf("MongoDB: ping 失败: %w", err)
 	}
-	a.client = client
-	a.db = client.Database(config.Database)
+	if err := a.installClient(client, client.Database(config.Database)); err != nil {
+		return err
+	}
 	return nil
 }
 
 func (a *Adapter) Close() error {
-	if a.client != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return a.client.Disconnect(ctx)
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
+	a.stateMu.Lock()
+	client := a.client
+	a.client = nil
+	a.db = nil
+	a.stateMu.Unlock()
+
+	if client == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := client.Disconnect(ctx); err != nil {
+		return fmt.Errorf("MongoDB: 关闭连接失败: %w", err)
 	}
 	return nil
 }
 
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 	var result bson.M
-	err := a.client.Database("admin").RunCommand(ctx, bson.D{{Key: "buildInfo", Value: 1}}).Decode(&result)
+	err := a.clientHandle().Database("admin").RunCommand(ctx, bson.D{{Key: "buildInfo", Value: 1}}).Decode(&result)
 	if err != nil {
 		return "", fmt.Errorf("MongoDB: 获取版本失败: %w", err)
 	}
@@ -94,7 +161,7 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 }
 
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
-	collections, err := a.db.ListCollectionNames(ctx, bson.D{})
+	collections, err := a.databaseHandle().ListCollectionNames(ctx, bson.D{})
 	if err != nil {
 		return nil, fmt.Errorf("MongoDB: 查询集合列表失败: %w", err)
 	}
@@ -109,7 +176,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (schema 
 	schema = types.TableSchema{Name: tableName}
 
 	// 采样前 100 个文档推断字段类型
-	collection := a.db.Collection(tableName)
+	collection := a.databaseHandle().Collection(tableName)
 	opts := options.Find().SetLimit(100)
 	cursor, err := collection.Find(ctx, bson.D{}, opts)
 	if err != nil {
@@ -176,7 +243,7 @@ func appendMongoSchemaField(fieldTypes map[string]string, fieldOrder *[]string, 
 }
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
-	count, err := a.db.Collection(tableName).EstimatedDocumentCount(ctx)
+	count, err := a.databaseHandle().Collection(tableName).EstimatedDocumentCount(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("MongoDB: 获取行数失败: %w", err)
 	}
@@ -184,7 +251,7 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 }
 
 func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, error) {
-	collections, err := a.db.ListCollectionNames(ctx, bson.D{{Key: "name", Value: tableName}})
+	collections, err := a.databaseHandle().ListCollectionNames(ctx, bson.D{{Key: "name", Value: tableName}})
 	if err != nil {
 		return false, fmt.Errorf("MongoDB: 检查集合存在失败: %w", err)
 	}
@@ -214,10 +281,10 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	// cursor-copy followed by Drop, it does not create a mixed-time snapshot
 	// or lose writes committed while the copy is running. It also preserves
 	// collection indexes and options without reconstructing them client-side.
-	databaseName := a.db.Name()
+	databaseName := a.databaseHandle().Name()
 	sourceNamespace := databaseName + "." + tableName
 	backupNamespace := databaseName + "." + backupName
-	err = a.client.Database("admin").RunCommand(ctx, bson.D{
+	err = a.clientHandle().Database("admin").RunCommand(ctx, bson.D{
 		{Key: "renameCollection", Value: sourceNamespace},
 		{Key: "to", Value: backupNamespace},
 		{Key: "dropTarget", Value: false},
@@ -285,9 +352,9 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 
 // copyCollection 以有界批次复制文档，并在数据完整写入后重建源集合索引。
 func (a *Adapter) copyCollection(ctx context.Context, sourceName, destinationName string) (resultErr error) {
-	source := a.db.Collection(sourceName)
-	destination := a.db.Collection(destinationName)
-	if err := a.db.CreateCollection(ctx, destinationName); err != nil {
+	source := a.databaseHandle().Collection(sourceName)
+	destination := a.databaseHandle().Collection(destinationName)
+	if err := a.databaseHandle().CreateCollection(ctx, destinationName); err != nil {
 		return fmt.Errorf("创建目标集合失败: %w", err)
 	}
 	cursor, err := source.Find(ctx, bson.D{})
@@ -442,7 +509,7 @@ func mongoIndexDocumentValue(document bson.D, key string) (any, bool) {
 	return nil, false
 }
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
-	if err := a.db.Collection(backupName).Drop(ctx); err != nil {
+	if err := a.databaseHandle().Collection(backupName).Drop(ctx); err != nil {
 		return fmt.Errorf("MongoDB: 删除备份集合失败: %w", err)
 	}
 	return nil
@@ -466,7 +533,7 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 	if limit <= 0 {
 		return nil, nil
 	}
-	collection := a.db.Collection(tableName)
+	collection := a.databaseHandle().Collection(tableName)
 	opts := options.Find().SetSkip(int64(offset)).SetLimit(int64(limit))
 	cursor, err := collection.Find(ctx, bson.D{}, opts)
 	if err != nil {
@@ -499,7 +566,7 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 	if limit <= 0 {
 		return nil, nil
 	}
-	collection := a.db.Collection(tableName)
+	collection := a.databaseHandle().Collection(tableName)
 	filter := bson.D{}
 	if lastKey != nil {
 		filter = bson.D{{Key: keyColumn, Value: bson.D{{Key: "$gt", Value: lastKey}}}}
@@ -536,7 +603,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 	if len(rows) == 0 {
 		return nil
 	}
-	collection := a.db.Collection(tableName)
+	collection := a.databaseHandle().Collection(tableName)
 	const batchSize = 500
 	inserted := 0
 	for start := 0; start < len(rows); start += batchSize {
@@ -605,9 +672,9 @@ func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
 	}
 	// 处理 drop 命令：使用 Collection.Drop() 而不是 RunCommand
 	if dropName, ok := cmd["drop"].(string); ok {
-		return a.db.Collection(dropName).Drop(ctx)
+		return a.databaseHandle().Collection(dropName).Drop(ctx)
 	}
-	if _, err := a.db.RunCommand(ctx, cmd).DecodeBytes(); err != nil {
+	if _, err := a.databaseHandle().RunCommand(ctx, cmd).DecodeBytes(); err != nil {
 		return fmt.Errorf("MongoDB: 执行命令失败: %w", err)
 	}
 	return nil
