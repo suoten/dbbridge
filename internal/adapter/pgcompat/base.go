@@ -3115,7 +3115,8 @@ func (a *Base) ReadDataSegmentWithSnapshot(ctx context.Context, snapshotID, tabl
 			return nil, fmt.Errorf("%s: 段上界数量与主键列数不一致", a.brand())
 		}
 		cond, values := buildCompositeLECond(keyColumns, endKeys, len(args))
-		conds = append(conds, cond); args = append(args, values...)
+		conds = append(conds, cond)
+		args = append(args, values...)
 	}
 	if where, ok := a.whereFilterFor(tableName); ok {
 		conds = append(conds, where)
