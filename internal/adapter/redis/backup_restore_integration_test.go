@@ -29,6 +29,7 @@ func TestRedisBackupRestoreIntegration(t *testing.T) {
 	defer client.FlushDB(context.Background())
 
 	adapter := &Adapter{client: client}
+	adapter.operations.EndTransition(true)
 	if err := client.Set(ctx, "orders:1", "before", 90*time.Second).Err(); err != nil {
 		t.Fatal(err)
 	}
