@@ -2494,12 +2494,16 @@ func (a *Base) MapType(col types.ColumnMeta) string {
 // pq 驱动对 integer/numeric/text/bytea 等类型均返回 []byte。
 // 对 text/integer/numeric 转为 string 便于下游处理（NormalizeTimeValue 等），
 // 对 bytea（二进制）列保留 []byte 避免非 UTF-8 字节被破坏。
-func (a *Base) scanRows(ctx context.Context, query string, args []any, cols []string) ([]types.Row, error) {
+func (a *Base) scanRows(ctx context.Context, query string, args []any, cols []string) (result []types.Row, retErr error) {
 	rows, err := a.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询数据失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("%s: 关闭数据查询结果失败: %w", a.brand(), closeErr))
+		}
+	}()
 
 	// 获取列类型信息，区分文本和二进制列
 	colTypes, err := rows.ColumnTypes()
@@ -2516,7 +2520,6 @@ func (a *Base) scanRows(ctx context.Context, query string, args []any, cols []st
 		isBinary[i] = typeStr == "BYTEA" || typeStr == "BYTES"
 	}
 
-	var result []types.Row
 	for rows.Next() {
 		values := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
