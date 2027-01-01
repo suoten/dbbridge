@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"dbbridge/internal/adapter/lifecycle"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
 
@@ -29,6 +30,7 @@ type Adapter struct {
 	lifecycleMu sync.Mutex
 	clientMu    sync.RWMutex
 	client      *redis.Client
+	operations  lifecycle.Gate
 	brand       string
 }
 
@@ -56,7 +58,10 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		// connection pool and background goroutines are not left behind.
 		return errors.Join(fmt.Errorf("Redis: 连接失败: %w", err), wrapRedisCloseError(client.Close(), "关闭未安装的新客户端失败"))
 	}
-	return a.installClient(client)
+	a.operations.BeginTransition()
+	err := a.installClient(client)
+	a.operations.EndTransition(err == nil)
+	return err
 }
 
 func (a *Adapter) clientHandle() *redis.Client {
@@ -88,6 +93,8 @@ func wrapRedisCloseError(err error, message string) error {
 func (a *Adapter) Close() error {
 	a.lifecycleMu.Lock()
 	defer a.lifecycleMu.Unlock()
+	a.operations.BeginTransition()
+	defer a.operations.EndTransition(false)
 	a.clientMu.Lock()
 	defer a.clientMu.Unlock()
 	client := a.client
@@ -101,6 +108,11 @@ func (a *Adapter) Close() error {
 }
 
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return "", err
+	}
+	defer finishOperation()
 	info, err := a.clientHandle().Info(ctx, "server").Result()
 	if err != nil {
 		return "", fmt.Errorf("Redis: 获取版本失败: %w", err)
@@ -114,6 +126,11 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 }
 
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer finishOperation()
 	// Redis 的"表"概念：将 key 前缀模式作为表名
 	// 使用 SCAN 遍历 key，按前缀分组
 	var tables []types.TableMeta
@@ -173,6 +190,11 @@ func redisPrefixScanPattern(prefix string) string {
 }
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return 0, err
+	}
+	defer finishOperation()
 	var count int64
 	pattern := redisPrefixScanPattern(tableName)
 	iter := a.clientHandle().Scan(ctx, 0, pattern, 1000).Iterator()
@@ -189,6 +211,11 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 }
 
 func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return false, err
+	}
+	defer finishOperation()
 	count, err := a.GetRowCount(ctx, tableName)
 	if err != nil {
 		return false, err
@@ -629,6 +656,11 @@ func validateRedisRestoreNames(backupName, originalName string) error {
 }
 
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return "", err
+	}
+	defer finishOperation()
 	return a.backupTableAt(ctx, tableName, time.Now())
 }
 
@@ -775,6 +807,11 @@ func (a *Adapter) cleanupRedisStagingKeys(keys []string) error {
 	return a.clientHandle().Del(cleanupCtx, keys...).Err()
 }
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer finishOperation()
 	stagingPrefix, err := newRedisRestoreStagingPrefix()
 	if err != nil {
 		return err
@@ -881,6 +918,11 @@ func (a *Adapter) restoreFromBackupWithPrefix(ctx context.Context, backupName, o
 const redisBackupDeleteBatchSize = 500
 
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer finishOperation()
 	if !isValidRedisBackupName(backupName) {
 		return fmt.Errorf("Redis: refusing to drop non-backup prefix %q", backupName)
 	}
@@ -1007,6 +1049,11 @@ func encodeRedisValue(keyType string, raw any) (string, error) {
 }
 
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer finishOperation()
 	// Match SQL pagination semantics for invalid/empty ranges before scanning Redis.
 	if offset < 0 {
 		return nil, fmt.Errorf("Redis: offset must not be negative: %d", offset)
@@ -1061,6 +1108,11 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 }
 
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer finishOperation()
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -1169,6 +1221,11 @@ func redisPipelinePartialWriteError(commands []redis.Cmder, commandRows []int, e
 }
 
 func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []string, rows []types.Row) (writeErr error) {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer finishOperation()
 	if len(rows) == 0 {
 		return nil
 	}
@@ -1294,6 +1351,11 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 	return nil
 }
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
+	finishOperation, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer finishOperation()
 	// Redis 不执行 SQL，支持 Redis 命令
 	cmd := a.clientHandle().Do(ctx, sqlText)
 	return cmd.Err()
