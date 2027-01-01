@@ -238,25 +238,25 @@ func SplitQualified(name string) (schema, table string) {
 
 // MigrationConfig 迁移配置
 type MigrationConfig struct {
-	Source          ConnectionConfig `json:"source"`
-	Target          ConnectionConfig `json:"target"`
-	SQLFilePath     string           `json:"sqlFilePath,omitempty"`   // SQL 文件模式
-	SourceDialect   string           `json:"sourceDialect,omitempty"` // SQL 文件的源方言
-	Tables          []string         `json:"tables,omitempty"`        // 指定迁移的表，空表示全部
-	StructureOnly   bool             `json:"structureOnly"`           // 仅迁移结构
-	DataOnly        bool             `json:"dataOnly"`                // 仅迁移数据
-	BatchSize       int              `json:"batchSize"`               // 批量写入大小
+	Source          ConnectionConfig  `json:"source"`
+	Target          ConnectionConfig  `json:"target"`
+	SQLFilePath     string            `json:"sqlFilePath,omitempty"`   // SQL 文件模式
+	SourceDialect   string            `json:"sourceDialect,omitempty"` // SQL 文件的源方言
+	Tables          []string          `json:"tables,omitempty"`        // 指定迁移的表，空表示全部
+	StructureOnly   bool              `json:"structureOnly"`           // 仅迁移结构
+	DataOnly        bool              `json:"dataOnly"`                // 仅迁移数据
+	BatchSize       int               `json:"batchSize"`               // 批量写入大小
 	LobBatchSize    int              `json:"lobBatchSize,omitempty"`  // 大字段(LOB)表批量大小（0=默认 200；COPY 流式写入下可适当调大）
 	TableFilters    map[string]string `json:"tableFilters,omitempty"` // 按表 WHERE 过滤（源表名 → 条件，如 "created_at >= '2025-01-01'"；仅迁移满足条件的行）
 	DeferIndexes    bool             `json:"deferIndexes,omitempty"`  // 延后二级索引：数据迁移完成后再建索引（bulk load 提速，多索引大表收益明显）
-	Concurrency     int              `json:"concurrency"`             // 并发表迁移数
-	IgnoreErrors    bool             `json:"ignoreErrors"`            // 单表失败是否跳过
-	DropIfExists    bool             `json:"dropIfExists"`            // 目标表存在时是否先删除
-	BackupBefore    bool             `json:"backupBefore"`            // 迁移前备份目标库同名表
-	AutoRollback    bool             `json:"autoRollback"`            // 迁移失败时自动回滚到备份
-	MigrateTriggers bool             `json:"migrateTriggers"`         // 迁移触发器
-	MigrateRoutines bool             `json:"migrateRoutines"`         // 迁移存储过程/函数
-	MigratePlugins  bool             `json:"migratePlugins"`          // 迁移插件/扩展（如 PostGIS，仅 PG 系生效；先于建表执行）
+	Concurrency     int               `json:"concurrency"`             // 并发表迁移数
+	IgnoreErrors    bool              `json:"ignoreErrors"`            // 单表失败是否跳过
+	DropIfExists    bool              `json:"dropIfExists"`            // 目标表存在时是否先删除
+	BackupBefore    bool              `json:"backupBefore"`            // 迁移前备份目标库同名表
+	AutoRollback    bool              `json:"autoRollback"`            // 迁移失败时自动回滚到备份
+	MigrateTriggers bool              `json:"migrateTriggers"`         // 迁移触发器
+	MigrateRoutines bool              `json:"migrateRoutines"`         // 迁移存储过程/函数
+	MigratePlugins  bool              `json:"migratePlugins"`          // 迁移插件/扩展（如 PostGIS，仅 PG 系生效；先于建表执行）
 
 	// Schema 映射与表空间（不配置时行为与既往版本完全一致）
 	SchemaDefault string            `json:"schemaDefault,omitempty"` // 全局默认目标 Schema（空=目标连接默认库）
@@ -381,7 +381,6 @@ type SimpleResult struct {
 	Error string `json:"error,omitempty"`
 }
 
-
 // RestoreCommittedError indicates that a restore transaction committed, but a
 // post-commit cleanup step failed. Callers must report the data as restored
 // while surfacing the cleanup problem as a warning.
@@ -403,7 +402,6 @@ func (e *RestoreCommittedError) Unwrap() error {
 	return e.Err
 }
 
- 
 // BackupDeletedError indicates that the backup was deleted, but a subsequent
 // cleanup step (such as closing the database connection) failed. Callers must
 // report deletion as completed while surfacing the cleanup problem as a warning.
@@ -425,7 +423,6 @@ func (e *BackupDeletedError) Unwrap() error {
 	return e.Err
 }
 
- 
 // BackupListWarning indicates that the backup list was read successfully, but
 // a subsequent cleanup step failed. The returned list remains usable.
 type BackupListWarning struct {
@@ -445,7 +442,6 @@ func (e *BackupListWarning) Unwrap() error {
 	}
 	return e.Err
 }
-
 
 // PartialWriteError reports a non-transactional batch write whose outcome is
 // not fully successful. CommittedRows counts confirmed successful input rows;
@@ -478,7 +474,6 @@ func (e *PartialWriteError) Unwrap() error {
 	}
 	return e.Err
 }
-
 
 // BackupCreatedError reports that a complete backup copy exists even though
 // a later step (for example, deleting the source table) failed. The backup is
