@@ -218,7 +218,6 @@ func (a *Base) GetTables(ctx context.Context) (tables []types.TableMeta, retErr 
 	}
 	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭表列表查询结果", rows.Close())) }()
 
-	var tables []types.TableMeta
 	for rows.Next() {
 		var name, comment string
 		if err := rows.Scan(&name, &comment); err != nil {
@@ -1282,7 +1281,6 @@ func (a *Base) EnumTypes(ctx context.Context, tables []string) (enums []types.En
 	}
 	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭枚举类型查询结果", rows.Close())) }()
 
-	var enums []types.EnumTypeMeta
 	for rows.Next() {
 		var e types.EnumTypeMeta
 		if err := rows.Scan(&e.Name, pq.Array(&e.Labels)); err != nil {
@@ -2155,7 +2153,6 @@ func (a *Base) ReadChunkHashes(ctx context.Context, tableName string, keyColumns
 	}
 	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭行指纹查询结果", rows.Close())) }()
 
-	var out []types.ChunkRow
 	for rows.Next() {
 		vals := make([]any, len(keyColumns)+1)
 		scanPtrs := make([]any, len(keyColumns)+1)
@@ -2598,7 +2595,6 @@ func (a *Base) GetTriggers(ctx context.Context) (triggers []types.TriggerMeta, r
 	}
 	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭触发器查询结果", rows.Close())) }()
 
-	var triggers []types.TriggerMeta
 	for rows.Next() {
 		var name, event, timing, table, body string
 		var forEachRow bool
@@ -2637,7 +2633,6 @@ func (a *Base) GetRoutines(ctx context.Context) (routines []types.RoutineMeta, r
 	}
 	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭存储过程查询结果", rows.Close())) }()
 
-	var routines []types.RoutineMeta
 	for rows.Next() {
 		var name, rType, body string
 		var returns sql.NullString
@@ -2702,7 +2697,6 @@ func (a *Base) ListPlugins(ctx context.Context) (plugins []types.PluginMeta, ret
 	}
 	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭插件查询结果", rows.Close())) }()
 
-	var plugins []types.PluginMeta
 	for rows.Next() {
 		var name, version string
 		if err := rows.Scan(&name, &version); err != nil {
@@ -2859,7 +2853,6 @@ func (a *Base) ListWatermarks(ctx context.Context) (out []types.WatermarkRecord,
 		return nil, fmt.Errorf("%s: 读取水位线失败: %w", a.brand(), err)
 	}
 	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭水位线查询结果", rows.Close())) }()
-	var out []types.WatermarkRecord
 	for rows.Next() {
 		var r types.WatermarkRecord
 		if err := rows.Scan(&r.TableName, &r.IncrColumn, &r.Watermark, &r.UpdatedAt, &r.SyncedRows); err != nil {
