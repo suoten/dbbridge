@@ -246,9 +246,9 @@ type MigrationConfig struct {
 	StructureOnly   bool              `json:"structureOnly"`           // 仅迁移结构
 	DataOnly        bool              `json:"dataOnly"`                // 仅迁移数据
 	BatchSize       int               `json:"batchSize"`               // 批量写入大小
-	LobBatchSize    int              `json:"lobBatchSize,omitempty"`  // 大字段(LOB)表批量大小（0=默认 200；COPY 流式写入下可适当调大）
-	TableFilters    map[string]string `json:"tableFilters,omitempty"` // 按表 WHERE 过滤（源表名 → 条件，如 "created_at >= '2025-01-01'"；仅迁移满足条件的行）
-	DeferIndexes    bool             `json:"deferIndexes,omitempty"`  // 延后二级索引：数据迁移完成后再建索引（bulk load 提速，多索引大表收益明显）
+	LobBatchSize    int               `json:"lobBatchSize,omitempty"`  // 大字段(LOB)表批量大小（0=默认 200；COPY 流式写入下可适当调大）
+	TableFilters    map[string]string  `json:"tableFilters,omitempty"` // 按表 WHERE 过滤（源表名 → 条件，如 "created_at >= '2025-01-01'"；仅迁移满足条件的行）
+	DeferIndexes    bool              `json:"deferIndexes,omitempty"`  // 延后二级索引：数据迁移完成后再建索引（bulk load 提速，多索引大表收益明显）
 	Concurrency     int               `json:"concurrency"`             // 并发表迁移数
 	IgnoreErrors    bool              `json:"ignoreErrors"`            // 单表失败是否跳过
 	DropIfExists    bool              `json:"dropIfExists"`            // 目标表存在时是否先删除
@@ -316,8 +316,8 @@ type MigrationReport struct {
 	Backups          []BackupInfo  `json:"backups,omitempty"`          // 备份记录
 	RollbackCount    int           `json:"rollbackCount,omitempty"`    // 回滚的表数
 	Error            string        `json:"error,omitempty"`            // 迁移失败原因（含取消）
-	CleanupWarnings  []string      `json:"cleanupWarnings,omitempty"`     // 数据迁移结束后的资源清理警告
-	Warnings         []string      `json:"warnings,omitempty"`              // 非致命但需要人工关注的迁移后处理警告
+	CleanupWarnings  []string      `json:"cleanupWarnings,omitempty"`  // 数据迁移结束后的资源清理警告
+	Warnings         []string      `json:"warnings,omitempty"`         // 非致命但需要人工关注的迁移后处理警告
 	TriggersMigrated int           `json:"triggersMigrated,omitempty"` // 迁移的触发器数
 	RoutinesMigrated int           `json:"routinesMigrated,omitempty"` // 迁移的存储过程/函数数
 	TriggerErrors    []string      `json:"triggerErrors,omitempty"`    // 触发器迁移失败列表
