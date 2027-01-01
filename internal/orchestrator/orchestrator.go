@@ -1058,9 +1058,14 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 				// 备份模式：将目标表重命名为备份表名
 				o.log("INFO", tableName, "目标库存在同名表，正在备份...")
 				backupName, err := o.targetAdapter.BackupTable(ctx, targetName)
-				// 部分适配器（如 Access）通过复制实现备份：备份副本可能已创建，
-				// 但删除原表失败。只要返回了备份名，就必须先登记恢复点再传播错误。
-				if backupName != "" {
+				// 只有完整备份成功，或适配器明确标记“备份已完整创建”的错误，
+				// 才能登记为可恢复点。仅返回名称的部分/状态不明对象只记录告警。
+				backupCreated := err == nil
+				if err != nil {
+					var createdErr *types.BackupCreatedError
+					backupCreated = errors.As(err, &createdErr) && createdErr.BackupName == backupName && backupName != ""
+				}
+				if backupCreated {
 					o.mu.Lock()
 					o.backups = append(o.backups, types.BackupInfo{
 						OriginalTable: tableName,
@@ -1070,8 +1075,10 @@ func (o *Orchestrator) migrateTable(ctx context.Context, tableName, targetName s
 					o.mu.Unlock()
 				}
 				if err != nil {
-					if backupName != "" {
-						o.log("ERROR", tableName, fmt.Sprintf("备份副本 %s 已保留，但原表备份操作未完成: %v", backupName, err))
+					if backupName != "" && !backupCreated {
+						o.log("ERROR", tableName, fmt.Sprintf("备份操作失败，检测到需人工检查的残留对象 %s（未登记为可恢复备份）: %v", backupName, err))
+					} else if backupCreated {
+						o.log("ERROR", tableName, fmt.Sprintf("完整备份副本 %s 已保留，但后续步骤失败: %v", backupName, err))
 					}
 					return 0, fmt.Errorf("备份目标表失败: %w", err)
 				}
