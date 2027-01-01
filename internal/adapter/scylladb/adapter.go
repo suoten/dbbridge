@@ -170,7 +170,9 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	var pkCols []string
 	for attempt := 0; attempt < 3; attempt++ {
 		actualName, err := a.resolveTableName(ctx, tableName)
-		if err != nil { return schema, err }
+		if err != nil {
+			return schema, err
+		}
 		iter := a.sessionHandle().Query(`
 			SELECT column_name, kind, type, position
 			FROM system_schema.columns
@@ -307,7 +309,9 @@ func (a *Adapter) resolveTableName(ctx context.Context, tableName string) (strin
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	actualName, err := a.resolveTableName(ctx, tableName)
-	if err != nil { return 0, err }
+	if err != nil {
+		return 0, err
+	}
 	var count int64
 	if err := a.sessionHandle().Query(fmt.Sprintf(`SELECT COUNT(*) FROM "%s"`, escapeIdent(actualName))).WithContext(ctx).Scan(&count); err != nil {
 		return 0, fmt.Errorf("ScyllaDB: 获取行数失败: %w", err)
@@ -317,7 +321,9 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 
 func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, error) {
 	actual, err := a.resolveTableName(ctx, tableName)
-	if err != nil { return false, err }
+	if err != nil {
+		return false, err
+	}
 	var count int
 	if err := a.sessionHandle().Query(`
 		SELECT COUNT(*) FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?
@@ -331,14 +337,24 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
 	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405.000000000"))
 	exists, err := a.TableExists(ctx, backupName)
-	if err != nil { return "", fmt.Errorf("ScyllaDB: 检查备份表失败: %w", err) }
-	if exists { return "", fmt.Errorf("ScyllaDB: 备份表 %q 已存在，拒绝覆盖", backupName) }
+	if err != nil {
+		return "", fmt.Errorf("ScyllaDB: 检查备份表失败: %w", err)
+	}
+	if exists {
+		return "", fmt.Errorf("ScyllaDB: 备份表 %q 已存在，拒绝覆盖", backupName)
+	}
 	schema, err := a.GetTableSchema(ctx, tableName)
-	if err != nil { return "", fmt.Errorf("ScyllaDB: 备份时获取表结构失败: %w", err) }
+	if err != nil {
+		return "", fmt.Errorf("ScyllaDB: 备份时获取表结构失败: %w", err)
+	}
 	schema.Name = backupName
 	ddl, err := a.GenerateCreateTableDDL(schema)
-	if err != nil { return "", fmt.Errorf("ScyllaDB: 生成备份表 DDL 失败: %w", err) }
-	if err := a.sessionHandle().Query(ddl).WithContext(ctx).Exec(); err != nil { return "", fmt.Errorf("ScyllaDB: 创建备份表失败: %w", err) }
+	if err != nil {
+		return "", fmt.Errorf("ScyllaDB: 生成备份表 DDL 失败: %w", err)
+	}
+	if err := a.sessionHandle().Query(ddl).WithContext(ctx).Exec(); err != nil {
+		return "", fmt.Errorf("ScyllaDB: 创建备份表失败: %w", err)
+	}
 	if err := a.copyTableRows(ctx, tableName, backupName, schemaColumnNames(schema)); err != nil {
 		if cleanupErr := a.dropTableForCleanup(backupName); cleanupErr != nil {
 			return backupName, fmt.Errorf("ScyllaDB: 备份复制失败: %w（清理部分备份也失败: %v）", err, cleanupErr)
@@ -351,16 +367,28 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 // RestoreFromBackup 只恢复到不存在的目标表；失败时清理不完整目标并保留备份。
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
 	backupExists, err := a.TableExists(ctx, backupName)
-	if err != nil { return fmt.Errorf("ScyllaDB: 检查备份表失败: %w", err) }
+	if err != nil {
+		return fmt.Errorf("ScyllaDB: 检查备份表失败: %w", err)
+	}
 	targetExists, err := a.TableExists(ctx, originalName)
-	if err != nil { return fmt.Errorf("ScyllaDB: 检查恢复目标失败: %w", err) }
-	if err := validateRestoreTarget(backupExists, targetExists); err != nil { return fmt.Errorf("ScyllaDB: %w", err) }
+	if err != nil {
+		return fmt.Errorf("ScyllaDB: 检查恢复目标失败: %w", err)
+	}
+	if err := validateRestoreTarget(backupExists, targetExists); err != nil {
+		return fmt.Errorf("ScyllaDB: %w", err)
+	}
 	schema, err := a.GetTableSchema(ctx, backupName)
-	if err != nil { return fmt.Errorf("ScyllaDB: 恢复时获取备份表结构失败: %w", err) }
+	if err != nil {
+		return fmt.Errorf("ScyllaDB: 恢复时获取备份表结构失败: %w", err)
+	}
 	schema.Name = originalName
 	ddl, err := a.GenerateCreateTableDDL(schema)
-	if err != nil { return fmt.Errorf("ScyllaDB: 生成恢复表 DDL 失败: %w", err) }
-	if err := a.sessionHandle().Query(ddl).WithContext(ctx).Exec(); err != nil { return fmt.Errorf("ScyllaDB: 创建恢复表失败: %w", err) }
+	if err != nil {
+		return fmt.Errorf("ScyllaDB: 生成恢复表 DDL 失败: %w", err)
+	}
+	if err := a.sessionHandle().Query(ddl).WithContext(ctx).Exec(); err != nil {
+		return fmt.Errorf("ScyllaDB: 创建恢复表失败: %w", err)
+	}
 	if err := a.copyTableRows(ctx, backupName, originalName, schemaColumnNames(schema)); err != nil {
 		if cleanupErr := a.dropTableForCleanup(originalName); cleanupErr != nil {
 			return fmt.Errorf("ScyllaDB: 恢复失败: %w（清理不完整目标也失败: %v）；备份仍保留", err, cleanupErr)
@@ -394,7 +422,9 @@ func (a *Adapter) copyTableRows(ctx context.Context, sourceName, destinationName
 	insertSQL := fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s)`,
 		escapeIdent(destinationName), columnList, strings.Join(placeholders, ", "))
 	actualSource, err := a.resolveTableName(ctx, sourceName)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	iter := a.sessionHandle().Query(fmt.Sprintf(`SELECT %s FROM "%s"`, columnList, escapeIdent(actualSource))).WithContext(ctx).Iter()
 
 	batch := a.sessionHandle().NewBatch(gocql.UnloggedBatch)
@@ -460,7 +490,9 @@ func (a *Adapter) dropTableForCleanup(tableName string) error {
 
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	query := fmt.Sprintf(`DROP TABLE IF EXISTS "%s"`, escapeIdent(backupName))
-	if err := a.sessionHandle().Query(query).WithContext(ctx).Exec(); err != nil { return fmt.Errorf("ScyllaDB: 删除备份表失败: %w", err) }
+	if err := a.sessionHandle().Query(query).WithContext(ctx).Exec(); err != nil {
+		return fmt.Errorf("ScyllaDB: 删除备份表失败: %w", err)
+	}
 	return nil
 }
 func (a *Adapter) GenerateCreateTableDDL(table types.TableSchema) (string, error) {
@@ -512,10 +544,16 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 // ReadData 读取数据（Cassandra/ScyllaDB 不支持 OFFSET，用 LIMIT + 内存跳过模拟）
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) ([]types.Row, error) {
 	totalFetch, err := pagination.OffsetFetchLimit(offset, limit)
-	if err != nil { return nil, fmt.Errorf("ScyllaDB: invalid pagination: %w", err) }
-	if totalFetch == 0 { return nil, nil }
+	if err != nil {
+		return nil, fmt.Errorf("ScyllaDB: invalid pagination: %w", err)
+	}
+	if totalFetch == 0 {
+		return nil, nil
+	}
 	actualName, err := a.resolveTableName(ctx, tableName)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	query := fmt.Sprintf(`SELECT * FROM "%s" LIMIT %d`, escapeIdent(actualName), totalFetch)
 	iter := a.sessionHandle().Query(query).WithContext(ctx).Iter()
 	var result []types.Row
@@ -528,22 +566,38 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 			}
 			return nil, err
 		}
-		if skipped < offset { skipped++; rowData = make(map[string]any); continue }
+		if skipped < offset {
+			skipped++
+			rowData = make(map[string]any)
+			continue
+		}
 		row := make(types.Row)
-		for key, value := range rowData { row[key] = value }
+		for key, value := range rowData {
+			row[key] = value
+		}
 		result = append(result, row)
-		if len(result) >= limit { break }
+		if len(result) >= limit {
+			break
+		}
 		rowData = make(map[string]any)
 	}
-	if err := iter.Close(); err != nil { return nil, fmt.Errorf("ScyllaDB: 读取数据失败: %w", err) }
-	if err := ctx.Err(); err != nil { return nil, err }
+	if err := iter.Close(); err != nil {
+		return nil, fmt.Errorf("ScyllaDB: 读取数据失败: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) ([]types.Row, error) {
-	if limit <= 0 { return nil, nil }
+	if limit <= 0 {
+		return nil, nil
+	}
 	actualName, err := a.resolveTableName(ctx, tableName)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	query := fmt.Sprintf(`SELECT * FROM "%s" LIMIT %d`, escapeIdent(actualName), limit)
 	var iter *gocql.Iter
 	if lastKey != nil {
@@ -562,12 +616,18 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 			return nil, err
 		}
 		row := make(types.Row)
-		for key, value := range rowData { row[key] = value }
+		for key, value := range rowData {
+			row[key] = value
+		}
 		result = append(result, row)
 		rowData = make(map[string]any)
 	}
-	if err := iter.Close(); err != nil { return nil, fmt.Errorf("ScyllaDB: keyset 读取失败: %w", err) }
-	if err := ctx.Err(); err != nil { return nil, err }
+	if err := iter.Close(); err != nil {
+		return nil, fmt.Errorf("ScyllaDB: keyset 读取失败: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
@@ -598,7 +658,9 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		placeholders[i] = "?"
 	}
 	actualTableName, err := a.resolveTableName(ctx, tableName)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	query := fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s)`,
 		escapeIdent(actualTableName), quoteIdentifiers(columns), strings.Join(placeholders, ", "))
 
