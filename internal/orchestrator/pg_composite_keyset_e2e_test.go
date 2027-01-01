@@ -120,9 +120,16 @@ func TestCompositeKeysetMigration(t *testing.T) {
 
 	// 必须走复合 keyset 而非 OFFSET（防回归：逻辑退回 OFFSET 时此断言失败）
 	found := false
+	foundSnapshot := false
 	for _, m := range logs {
 		if strings.Contains(m, "行值比较游标分页") {
 			found = true
+		}
+		if strings.Contains(m, "串行 keyset 分页启用源端一致性快照") {
+			foundSnapshot = true
+		}
+		if strings.Contains(m, "源端读取未固定跨批次一致性快照") {
+			t.Errorf("PostgreSQL 复合 keyset 路径不应报告缺少一致性快照: %s", m)
 		}
 		if strings.Contains(m, "回退 OFFSET") || strings.Contains(m, "回退非 keyset") {
 			t.Errorf("不应回退 OFFSET 分页: %s", m)
@@ -130,6 +137,9 @@ func TestCompositeKeysetMigration(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("未出现复合 keyset 日志，游标选择逻辑未生效")
+	}
+	if !foundSnapshot {
+		t.Errorf("串行复合 keyset 迁移未启用导出快照")
 	}
 
 	// 行数精确匹配（不重不漏）：60 行
