@@ -242,32 +242,38 @@ func TestInstallConnectionPoolReleasesSnapshotsBeforeReplacingPool(t *testing.T)
 }
 
 type snapshotCleanupErrorDriver struct{}
-type snapshotCleanupErrorConn struct{ rollbackErr error }
+type snapshotCleanupErrorConn struct {
+	rollbackErr error
+	closeErr    error
+}
 type snapshotCleanupErrorTx struct{ rollbackErr error }
 
 var (
 	snapshotRollbackFailureOne         = errors.New("snapshot rollback failure one")
 	snapshotRollbackFailureTwo         = errors.New("snapshot rollback failure two")
+	snapshotConnectionCloseFailure     = errors.New("snapshot connection close failure")
 	registerSnapshotCleanupErrorDriver sync.Once
 )
 
 func (snapshotCleanupErrorDriver) Open(name string) (driver.Conn, error) {
-	var rollbackErr error
+	var rollbackErr, closeErr error
 	switch name {
 	case "one":
 		rollbackErr = snapshotRollbackFailureOne
 	case "two":
 		rollbackErr = snapshotRollbackFailureTwo
+	case "close":
+		closeErr = snapshotConnectionCloseFailure
 	default:
 		return nil, errors.New("unknown snapshot cleanup test connection")
 	}
-	return snapshotCleanupErrorConn{rollbackErr: rollbackErr}, nil
+	return snapshotCleanupErrorConn{rollbackErr: rollbackErr, closeErr: closeErr}, nil
 }
 
 func (c snapshotCleanupErrorConn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("Prepare is not supported")
 }
-func (snapshotCleanupErrorConn) Close() error { return nil }
+func (c snapshotCleanupErrorConn) Close() error { return c.closeErr }
 func (c snapshotCleanupErrorConn) Begin() (driver.Tx, error) {
 	return snapshotCleanupErrorTx{rollbackErr: c.rollbackErr}, nil
 }
@@ -322,6 +328,47 @@ func TestReleaseAllExportedSnapshotsAggregatesCleanupErrors(t *testing.T) {
 	}
 	if len(adapter.snapshots) != 0 {
 		t.Errorf("snapshot registry still contains %d entries after cleanup", len(adapter.snapshots))
+	}
+}
+
+func TestReleaseAllExportedSnapshotsReportsConnectionCloseFailure(t *testing.T) {
+	registerSnapshotCleanupErrorDriver.Do(func() {
+		sql.Register("pgcompat-snapshot-cleanup-errors", snapshotCleanupErrorDriver{})
+	})
+
+	db, err := sql.Open("pgcompat-snapshot-cleanup-errors", "close")
+	if err != nil {
+		t.Fatalf("open snapshot database: %v", err)
+	}
+	db.SetMaxIdleConns(0)
+	t.Cleanup(func() { _ = db.Close() })
+
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("get snapshot connection: %v", err)
+	}
+	tx, err := conn.BeginTx(context.Background(), &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("begin snapshot transaction: %v", err)
+	}
+
+	adapter := New("postgres")
+	adapter.snapshots = map[string]*exportedSnapshot{
+		"snapshot-close-failure": {conn: conn, tx: tx, token: "snapshot-close-failure"},
+	}
+	adapter.snapshotMu.Lock()
+	err = adapter.releaseAllExportedSnapshots()
+	adapter.snapshotMu.Unlock()
+
+	if !errors.Is(err, snapshotConnectionCloseFailure) {
+		t.Fatalf("cleanup error = %v, want snapshot connection close failure", err)
+	}
+	if len(adapter.snapshots) != 0 {
+		t.Errorf("snapshot registry still contains %d entries after connection close failure", len(adapter.snapshots))
 	}
 }
 
