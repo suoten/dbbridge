@@ -819,7 +819,6 @@ func TestCloseWaitsForSnapshotExportToFinish(t *testing.T) {
 	}
 }
 
-
 type snapshotExportFailureState struct {
 	beginErr  error
 	beginCtx  context.Context
@@ -921,7 +920,6 @@ func TestBeginConsistentSnapshotCleansUpAfterExportQueryFailure(t *testing.T) {
 		t.Errorf("failed export left %d snapshots registered", len(adapter.snapshots))
 	}
 }
-
 
 func TestBeginConsistentSnapshotCleansUpAfterBeginTransactionFailure(t *testing.T) {
 	registerSnapshotExportFailureDriver.Do(func() {
