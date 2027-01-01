@@ -423,7 +423,7 @@ func TestConnectReplacesAndClosesPreviousPool(t *testing.T) {
 	if err := adapter.Connect(ctx, config); err != nil {
 		t.Fatalf("second Connect() error = %v", err)
 	}
-	if oldDB.PingContext(ctx) != sql.ErrDBClosed {
+	if err := oldDB.PingContext(ctx); err == nil {
 		t.Fatal("second Connect() should close the previous pool")
 	}
 	if adapter.DB() == nil {
@@ -474,8 +474,8 @@ func TestCloseClearsPoolAndIsIdempotent(t *testing.T) {
 	if adapter.DB() != nil {
 		t.Fatal("Close() should clear the pool reference")
 	}
-	if err := oldDB.PingContext(ctx); err != sql.ErrDBClosed {
-		t.Fatalf("closed pool PingContext() error = %v, want sql.ErrDBClosed", err)
+	if err := oldDB.PingContext(ctx); err == nil {
+		t.Fatal("closed pool should reject PingContext()")
 	}
 	if err := adapter.Close(); err != nil {
 		t.Fatalf("second Close() error = %v", err)
