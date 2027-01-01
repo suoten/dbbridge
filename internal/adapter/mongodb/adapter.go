@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"dbbridge/internal/adapter/lifecycle"
 	"dbbridge/internal/adapter/pagination"
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
@@ -29,6 +30,7 @@ import (
 // Adapter MongoDB 适配器
 type Adapter struct {
 	lifecycleMu sync.Mutex
+	operations  lifecycle.Gate
 	stateMu     sync.RWMutex
 	client      *mongo.Client
 	db          *mongo.Database
@@ -120,15 +122,21 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		}
 		return fmt.Errorf("MongoDB: ping 失败: %w", err)
 	}
+	a.operations.BeginTransition()
 	if err := a.installClient(client, client.Database(config.Database)); err != nil {
+		a.operations.EndTransition(false)
 		return err
 	}
+	a.operations.EndTransition(true)
 	return nil
 }
 
 func (a *Adapter) Close() error {
 	a.lifecycleMu.Lock()
 	defer a.lifecycleMu.Unlock()
+
+	a.operations.BeginTransition()
+	defer a.operations.EndTransition(false)
 
 	a.stateMu.Lock()
 	client := a.client
@@ -148,6 +156,12 @@ func (a *Adapter) Close() error {
 }
 
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
+	release, err := a.operations.Acquire()
+	if err != nil {
+		return "", err
+	}
+	defer release()
+
 	var result bson.M
 	err := a.clientHandle().Database("admin").RunCommand(ctx, bson.D{{Key: "buildInfo", Value: 1}}).Decode(&result)
 	if err != nil {
@@ -161,6 +175,12 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 }
 
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
+	release, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	collections, err := a.databaseHandle().ListCollectionNames(ctx, bson.D{})
 	if err != nil {
 		return nil, fmt.Errorf("MongoDB: 查询集合列表失败: %w", err)
@@ -173,6 +193,12 @@ func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 }
 
 func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (schema types.TableSchema, resultErr error) {
+	release, err := a.operations.Acquire()
+	if err != nil {
+		return types.TableSchema{Name: tableName}, err
+	}
+	defer release()
+
 	schema = types.TableSchema{Name: tableName}
 
 	// 采样前 100 个文档推断字段类型
@@ -243,6 +269,12 @@ func appendMongoSchemaField(fieldTypes map[string]string, fieldOrder *[]string, 
 }
 
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
+	release, err := a.operations.Acquire()
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+
 	count, err := a.databaseHandle().Collection(tableName).EstimatedDocumentCount(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("MongoDB: 获取行数失败: %w", err)
@@ -251,6 +283,15 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 }
 
 func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, error) {
+	release, err := a.operations.Acquire()
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	return a.tableExists(ctx, tableName)
+}
+
+func (a *Adapter) tableExists(ctx context.Context, tableName string) (bool, error) {
 	collections, err := a.databaseHandle().ListCollectionNames(ctx, bson.D{{Key: "name", Value: tableName}})
 	if err != nil {
 		return false, fmt.Errorf("MongoDB: 检查集合存在失败: %w", err)
@@ -261,15 +302,21 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 const mongoCopyBatchSize = 500
 
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
+	release, err := a.operations.Acquire()
+	if err != nil {
+		return "", err
+	}
+	defer release()
+
 	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405.000000000"))
-	backupExists, err := a.TableExists(ctx, backupName)
+	backupExists, err := a.tableExists(ctx, backupName)
 	if err != nil {
 		return "", fmt.Errorf("MongoDB: 检查备份集合失败: %w", err)
 	}
 	if backupExists {
 		return "", fmt.Errorf("MongoDB: 备份集合 %q 已存在，拒绝覆盖", backupName)
 	}
-	sourceExists, err := a.TableExists(ctx, tableName)
+	sourceExists, err := a.tableExists(ctx, tableName)
 	if err != nil {
 		return "", fmt.Errorf("MongoDB: 检查源集合失败: %w", err)
 	}
@@ -297,8 +344,8 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	// both namespaces before reporting the outcome; never delete either one.
 	inspectCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	sourceNow, sourceErr := a.TableExists(inspectCtx, tableName)
-	backupNow, backupErr := a.TableExists(inspectCtx, backupName)
+	sourceNow, sourceErr := a.tableExists(inspectCtx, tableName)
+	backupNow, backupErr := a.tableExists(inspectCtx, backupName)
 	if inspectErr := errors.Join(sourceErr, backupErr); inspectErr != nil {
 		return backupName, errors.Join(
 			fmt.Errorf("MongoDB: rename source %q to backup %q returned an ambiguous error: %w", tableName, backupName, err),
@@ -326,6 +373,12 @@ func classifyMongoRenameOutcome(sourceExists, backupExists bool) string {
 }
 
 func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalName string) error {
+	release, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	backupExists, err := a.TableExists(ctx, backupName)
 	if err != nil {
 		return fmt.Errorf("MongoDB: 检查备份集合失败: %w", err)
@@ -333,7 +386,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if !backupExists {
 		return fmt.Errorf("MongoDB: 备份集合 %q 不存在", backupName)
 	}
-	targetExists, err := a.TableExists(ctx, originalName)
+	targetExists, err := a.tableExists(ctx, originalName)
 	if err != nil {
 		return fmt.Errorf("MongoDB: 检查恢复目标失败: %w", err)
 	}
@@ -518,6 +571,12 @@ func mongoIndexDocumentValue(document bson.D, key string) (any, bool) {
 	return nil, false
 }
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
+	release, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	if err := a.databaseHandle().Collection(backupName).Drop(ctx); err != nil {
 		return fmt.Errorf("MongoDB: 删除备份集合失败: %w", err)
 	}
@@ -536,6 +595,12 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 }
 
 func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit int) (result []types.Row, resultErr error) {
+	release, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	if _, err := pagination.OffsetFetchLimit(offset, limit); err != nil {
 		return nil, fmt.Errorf("MongoDB: invalid pagination: %w", err)
 	}
@@ -572,6 +637,12 @@ func (a *Adapter) ReadData(ctx context.Context, tableName string, offset, limit 
 }
 
 func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn string, lastKey any, limit int) (result []types.Row, resultErr error) {
+	release, err := a.operations.Acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -609,6 +680,12 @@ func (a *Adapter) ReadDataKeyset(ctx context.Context, tableName, keyColumn strin
 }
 
 func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []string, rows []types.Row) error {
+	release, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	if len(rows) == 0 {
 		return nil
 	}
@@ -669,6 +746,12 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 }
 
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
+	release, err := a.operations.Acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	// MongoDB 不执行 SQL，支持 db.runCommand() 风格的 JSON 命令
 	trimmed := strings.TrimSpace(sqlText)
 	// 跳过注释（如 "-- MongoDB: 集合 xxx 在首次写入时自动创建"）
