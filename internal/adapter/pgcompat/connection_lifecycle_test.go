@@ -373,7 +373,6 @@ func TestInstallConnectionPoolRejectsReplacementWhenSnapshotCleanupFails(t *test
 	}
 }
 
-
 type connectionPoolCloseErrorDriver struct{}
 type connectionPoolCloseErrorConn struct{}
 
