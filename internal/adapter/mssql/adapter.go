@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"dbbridge/internal/adapter/pagination"
@@ -27,7 +28,9 @@ var _ types.DatabaseAdapter = (*Adapter)(nil)
 
 // Adapter MSSQL 适配器
 type Adapter struct {
-	db *sql.DB
+	lifecycleMu sync.Mutex
+	dbMu        sync.RWMutex
+	db          *sql.DB
 
 	tablespace string // 目标文件组（可选，CREATE TABLE 时追加 ON 子句）
 	runSuffix  string // 本次运行唯一后缀（约束/索引命名去重，见 types.RunSuffixAware）
@@ -74,6 +77,13 @@ func init() {
 	})
 }
 
+// DB 返回当前连接池句柄。
+func (a *Adapter) DB() *sql.DB {
+	a.dbMu.RLock()
+	defer a.dbMu.RUnlock()
+	return a.db
+}
+
 // Connect 连接 MSSQL 数据库
 //
 // 使用 URL 形式连接串（sqlserver://user:pass@host:port?database=db），
@@ -82,6 +92,9 @@ func init() {
 // 命名实例：用户可填 Instance 字段（如 SQLEXPRESS），此时不带端口，
 // 由 go-mssqldb 通过 SQL Server Browser 服务解析实例端口。
 func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
 	if strings.TrimSpace(config.Database) == "" {
 		return fmt.Errorf("MSSQL: 未指定数据库名")
 	}
@@ -114,14 +127,49 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		return fmt.Errorf("MSSQL: 连接失败: %w", err)
 	}
 
+	return a.installConnectionPool(db)
+}
+
+// installConnectionPool 在生命周期锁保护下替换连接池。
+func (a *Adapter) installConnectionPool(db *sql.DB) error {
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
+
+	if a.db != nil {
+		if err := a.DB().Close(); err != nil {
+			a.db = nil
+			return errors.Join(
+				fmt.Errorf("MSSQL: 关闭旧连接池失败: %w", err),
+				wrapMSSQLCloseError(db.Close()),
+			)
+		}
+	}
 	a.db = db
 	return nil
 }
 
-// Close 关闭连接
+func wrapMSSQLCloseError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("MSSQL: 关闭新连接池失败: %w", err)
+}
+
+// Close 关闭连接。
 func (a *Adapter) Close() error {
-	if a.db != nil {
-		return a.db.Close()
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
+
+	if a.db == nil {
+		return nil
+	}
+	db := a.db
+	a.db = nil
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("MSSQL: 关闭连接池失败: %w", err)
 	}
 	return nil
 }
@@ -129,7 +177,7 @@ func (a *Adapter) Close() error {
 // GetVersion 获取 MSSQL 版本
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 	var version string
-	err := a.db.QueryRowContext(ctx, "SELECT @@VERSION").Scan(&version)
+	err := a.DB().QueryRowContext(ctx, "SELECT @@VERSION").Scan(&version)
 	if err != nil {
 		return "", fmt.Errorf("MSSQL: 获取版本失败: %w", err)
 	}
@@ -142,7 +190,7 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 
 // GetTables 获取所有表
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT t.TABLE_NAME, CAST(ep.value AS NVARCHAR(MAX))
 		FROM INFORMATION_SCHEMA.TABLES t
 		LEFT JOIN sys.tables st ON st.name = t.TABLE_NAME
@@ -185,7 +233,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 
 	// 获取表注释
 	var tableComment sql.NullString
-	err := a.db.QueryRowContext(ctx, `
+	err := a.DB().QueryRowContext(ctx, `
 		SELECT CAST(ep.value AS NVARCHAR(MAX))
 		FROM sys.tables st
 		JOIN sys.extended_properties ep ON ep.major_id = st.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description'
@@ -196,7 +244,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	}
 
 	// 获取列信息
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE, c.COLUMN_DEFAULT,
 		       c.CHARACTER_MAXIMUM_LENGTH, c.NUMERIC_PRECISION, c.NUMERIC_SCALE,
 		       c.ORDINAL_POSITION,
@@ -289,7 +337,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	schema.Columns = columns
 
 	// 获取主键
-	pkRows, err := a.db.QueryContext(ctx, `
+	pkRows, err := a.DB().QueryContext(ctx, `
 		SELECT kcu.COLUMN_NAME
 		FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
 		JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu
@@ -335,7 +383,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	}
 
 	// 获取索引
-	idxRows, err := a.db.QueryContext(ctx, `
+	idxRows, err := a.DB().QueryContext(ctx, `
 		SELECT i.name AS index_name,
 		       i.is_unique,
 		       STUFF((
@@ -382,7 +430,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	}
 
 	// 获取外键
-	fkRows, err := a.db.QueryContext(ctx, `
+	fkRows, err := a.DB().QueryContext(ctx, `
 		SELECT fk.name AS constraint_name,
 		       STUFF((
 		           SELECT ', ' + c_parent.name
@@ -444,7 +492,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	}
 
 	// 获取 CHECK 约束（sys.tables.name 只存储裸表名，传入限定名时须用 table 变量）
-	checkRows, err := a.db.QueryContext(ctx, `
+	checkRows, err := a.DB().QueryContext(ctx, `
 		SELECT cc.name, cc.definition
 		FROM sys.check_constraints cc
 		JOIN sys.tables t ON t.object_id = cc.parent_object_id
@@ -476,7 +524,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	}
 
 	// 获取表级触发器（sys.tables.name 只存储裸表名，传入限定名时须用 table 变量）
-	trigRows, err := a.db.QueryContext(ctx, `
+	trigRows, err := a.DB().QueryContext(ctx, `
 		SELECT tr.name, tr.type_desc,
 		       OBJECTPROPERTY(tr.object_id, 'ExecIsAfterTrigger'),
 		       OBJECTPROPERTY(tr.object_id, 'ExecIsInsteadOfTrigger'),
@@ -537,7 +585,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 // GetRowCount 获取表的行数
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	var count int64
-	err := a.db.QueryRowContext(ctx,
+	err := a.DB().QueryRowContext(ctx,
 		fmt.Sprintf("SELECT COUNT(*) FROM %s", qualifyTable(tableName)),
 	).Scan(&count)
 	if err != nil {
@@ -550,7 +598,7 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, error) {
 	var count int
 	schemaName, table := types.SplitQualified(tableName)
-	err := a.db.QueryRowContext(ctx, `
+	err := a.DB().QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES
 		WHERE TABLE_SCHEMA = COALESCE(NULLIF(@p1, ''), 'dbo') AND TABLE_NAME = @p2
 	`, schemaName, table).Scan(&count)
@@ -572,7 +620,7 @@ func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, er
 	// sp_rename @objname 是字符串字面量（内层方括号逐段限定），
 	// 而 @newname 必须是【裸名】——带方括号会把括号当成名字的一部分
 	// （真实库实测：备份表名变成字面 [_bak_xxx]，旧版本一直如此）
-	_, err := a.db.ExecContext(ctx,
+	_, err := a.DB().ExecContext(ctx,
 		"EXEC sp_rename @objname=@p1, @newname=@p2, @objtype='OBJECT'",
 		bracketQualified(tableName), backupName)
 	if err != nil {
@@ -591,7 +639,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	if backupBare == targetBare && sameMSSQLSchema(backupSchema, targetSchema) {
 		return fmt.Errorf("MSSQL: backup table and restore target must be different: %q", originalName)
 	}
-	tx, err := a.db.BeginTx(ctx, nil)
+	tx, err := a.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("MSSQL: begin restore transaction failed: %w", err)
 	}
@@ -658,7 +706,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 }
 // DropBackup 删除备份表（qualifyTable 逐段限定，兼容带 Schema 的备份表名）
 func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
-	_, err := a.db.ExecContext(ctx,
+	_, err := a.DB().ExecContext(ctx,
 		fmt.Sprintf("DROP TABLE IF EXISTS %s", qualifyTable(backupName)))
 	if err != nil {
 		return fmt.Errorf("MSSQL: 删除备份表失败: %w", err)
@@ -902,7 +950,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 		multiRowBatchSize = maxRowsByParams
 	}
 
-	tx, err := a.db.BeginTx(ctx, nil)
+	tx, err := a.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("MSSQL: 开启事务失败: %w", err)
 	}
@@ -971,7 +1019,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 
 // ExecContext 执行原始 SQL 语句
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
-	_, err := a.db.ExecContext(ctx, sqlText)
+	_, err := a.DB().ExecContext(ctx, sqlText)
 	return err
 }
 
@@ -982,7 +1030,7 @@ func (a *Adapter) MapType(col types.ColumnMeta) string {
 
 // GetTriggers 获取 MSSQL 所有触发器定义
 func (a *Adapter) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT tr.name,
 		       t.name AS table_name,
 		       OBJECTPROPERTY(tr.object_id, 'ExecIsAfterTrigger') AS is_after,
@@ -1051,7 +1099,7 @@ func (a *Adapter) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) 
 
 // GetRoutines 获取 MSSQL 所有存储过程和函数定义
 func (a *Adapter) GetRoutines(ctx context.Context) ([]types.RoutineMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT o.name,
 		       CASE o.type WHEN 'P' THEN 'procedure' WHEN 'FN' THEN 'function' WHEN 'IF' THEN 'function' WHEN 'TF' THEN 'function' END AS type,
 		       OBJECT_DEFINITION(o.object_id) AS body
@@ -1118,7 +1166,7 @@ func (a *Adapter) GenerateRoutineDDL(routine types.RoutineMeta, targetDialect ty
 // MSSQL 驱动对 VARBINARY/IMAGE 返回 []byte，对 VARCHAR/NVARCHAR 也返回 []byte。
 // 二进制列保留 []byte，文本列转 string。
 func (a *Adapter) scanRows(ctx context.Context, query string, args []any, cols []string) ([]types.Row, error) {
-	rows, err := a.db.QueryContext(ctx, query, args...)
+	rows, err := a.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("MSSQL: 查询数据失败: %w", err)
 	}
@@ -1241,7 +1289,7 @@ func (a *Adapter) FixAutoIncrementSequences(ctx context.Context, tableName strin
 		return nil
 	}
 	// RESEED 不带新值时：表非空则种子重置为该列当前最大值，空表重置为初始值
-	_, err := a.db.ExecContext(ctx,
+	_, err := a.DB().ExecContext(ctx,
 		fmt.Sprintf("DBCC CHECKIDENT ('%s', RESEED)", bracketQualified(tableName)))
 	if err != nil {
 		return fmt.Errorf("MSSQL: 重置 IDENTITY 种子失败: %w", err)
