@@ -17,8 +17,8 @@ import (
 	"strings"
 	"testing"
 
-	_ "github.com/lib/pq"
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
+	_ "github.com/lib/pq"
 
 	_ "dbbridge/internal/adapter/postgres" // 注册 postgres 适配器
 	types "dbbridge/pkg"
@@ -103,7 +103,7 @@ func TestCompositeKeysetMigration(t *testing.T) {
 			Username: "postgres", Password: "pgpass", Database: "ck_tgt", SSLMode: "disable",
 		},
 		Tables:       []string{"device_status_task_result"},
-		BatchSize:    7, // 故意不整除 60：最后一批不满，验证边界
+		BatchSize:    7,    // 故意不整除 60：最后一批不满，验证边界
 		DeferIndexes: true, // 验证延后索引路径：数据迁移后统一创建二级索引
 	}
 	orch := NewOrchestrator(config, nil, func(e types.LogEntry) {
