@@ -11,12 +11,16 @@ package access
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"dbbridge/internal/typeconv"
 	types "dbbridge/pkg"
@@ -223,10 +227,90 @@ func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, erro
 }
 
 // BackupTable 将表重命名为备份表名
+const (
+	accessMaxObjectNameUnits = 64
+	accessBackupNameAttempts = 5
+)
+
+// newAccessBackupName creates a <=64 UTF-16-code-unit Access object name.
+// A short source-name digest prevents collisions caused by truncating long names;
+// a cryptographically random suffix distinguishes retries and concurrent backups.
+func newAccessBackupName(tableName, nonce string) (string, error) {
+	if strings.TrimSpace(tableName) == "" {
+		return "", fmt.Errorf("access: backup source table name must not be empty")
+	}
+	if len(nonce) != 12 {
+		return "", fmt.Errorf("access: backup name nonce must contain exactly 12 hexadecimal characters")
+	}
+	if _, err := hex.DecodeString(nonce); err != nil {
+		return "", fmt.Errorf("access: invalid backup name nonce: %w", err)
+	}
+
+	digest := sha256.Sum256([]byte(strings.ToLower(tableName)))
+	fixed := "_bak__" + hex.EncodeToString(digest[:4]) + "_" + nonce
+	prefixBudget := accessMaxObjectNameUnits - utf16NameUnits(fixed)
+	if prefixBudget < 0 {
+		return "", fmt.Errorf("access: backup name suffix exceeds Access object name limit")
+	}
+	prefix := truncateUTF16(tableName, prefixBudget)
+	name := "_bak_" + prefix + "_" + hex.EncodeToString(digest[:4]) + "_" + nonce
+	if utf16NameUnits(name) > accessMaxObjectNameUnits {
+		return "", fmt.Errorf("access: generated backup name exceeds %d UTF-16 code units", accessMaxObjectNameUnits)
+	}
+	return name, nil
+}
+
+func utf16NameUnits(value string) int {
+	return len(utf16.Encode([]rune(value)))
+}
+
+func truncateUTF16(value string, maxUnits int) string {
+	if maxUnits <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	units := 0
+	for _, r := range value {
+		runeUnits := 1
+		if r > 0xFFFF {
+			runeUnits = 2
+		}
+		if units+runeUnits > maxUnits {
+			break
+		}
+		b.WriteRune(r)
+		units += runeUnits
+	}
+	return b.String()
+}
+
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
-	backupName := fmt.Sprintf("_bak_%s_%s", tableName, time.Now().Format("20060102_150405"))
+	var backupName string
+	var err error
+	for attempt := 0; attempt < accessBackupNameAttempts; attempt++ {
+		randomBytes := make([]byte, 6)
+		if _, err := rand.Read(randomBytes); err != nil {
+			return "", fmt.Errorf("access: generate unique backup name: %w", err)
+		}
+		backupName, err = newAccessBackupName(tableName, hex.EncodeToString(randomBytes))
+		if err != nil {
+			return "", err
+		}
+		exists, existsErr := a.TableExists(ctx, backupName)
+		if existsErr != nil {
+			return "", fmt.Errorf("access: check generated backup name %q: %w", backupName, existsErr)
+		}
+		if !exists {
+			break
+		}
+		backupName = ""
+	}
+	if backupName == "" {
+		return "", fmt.Errorf("access: could not allocate a unique backup name after %d attempts", accessBackupNameAttempts)
+	}
+
 	// Access 不支持 RENAME，用 SELECT INTO 复制 + DROP
-	_, err := a.DB().ExecContext(ctx,
+	_, err = a.DB().ExecContext(ctx,
 		fmt.Sprintf("SELECT * INTO [%s] FROM [%s]", escapeIdent(backupName), escapeIdent(tableName)))
 	if err != nil {
 		return "", fmt.Errorf("access: 备份表失败 (%s→%s): %w", tableName, backupName, err)
