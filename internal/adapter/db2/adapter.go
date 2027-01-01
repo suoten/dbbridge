@@ -80,7 +80,7 @@ func (a *Adapter) installConnectionPool(db *sql.DB) error {
 	defer a.dbMu.Unlock()
 
 	if a.db != nil {
-		if err := a.DB().Close(); err != nil {
+		if err := a.db.Close(); err != nil {
 			a.db = nil
 			return errors.Join(
 				fmt.Errorf("IBM Db2: close old connection pool failed: %w", err),
