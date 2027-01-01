@@ -523,7 +523,8 @@ func TestCloseWaitsForConsistentSnapshotReader(t *testing.T) {
 
 	readerEntered := make(chan struct{})
 	releaseReader := make(chan struct{})
-	defer close(releaseReader)
+	var releaseReaderOnce sync.Once
+	defer releaseReaderOnce.Do(func() { close(releaseReader) })
 	readerDone := make(chan error, 1)
 	go func() {
 		readerDone <- adapter.withConsistentSnapshot(context.Background(), "snapshot-token", func(*sql.Tx) error {
@@ -550,7 +551,7 @@ func TestCloseWaitsForConsistentSnapshotReader(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	close(releaseReader)
+	releaseReaderOnce.Do(func() { close(releaseReader) })
 	select {
 	case err := <-readerDone:
 		if err != nil {
