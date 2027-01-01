@@ -198,3 +198,60 @@ func TestValidateAccessRestoreNames(t *testing.T) {
 		})
 	}
 }
+
+
+func TestNewAccessBackupNameRespectsObjectNameLimit(t *testing.T) {
+	cases := []struct {
+		name      string
+		tableName string
+	}{
+		{name: "short", tableName: "users"},
+		{name: "long", tableName: strings.Repeat("customer_archive_", 12)},
+		{name: "unicode supplementary characters", tableName: strings.Repeat("客户😀", 30)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := newAccessBackupName(tc.tableName, "0123456789ab")
+			if err != nil {
+				t.Fatalf("newAccessBackupName() error = %v", err)
+			}
+			if units := utf16NameUnits(got); units > accessMaxObjectNameUnits {
+				t.Fatalf("backup name uses %d UTF-16 units, max %d: %q", units, accessMaxObjectNameUnits, got)
+			}
+		})
+	}
+}
+
+func TestNewAccessBackupNameDistinguishesLongSourceNames(t *testing.T) {
+	prefix := strings.Repeat("same-prefix-", 8)
+	first, err := newAccessBackupName(prefix+"alpha", "0123456789ab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := newAccessBackupName(prefix+"bravo", "0123456789ab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatalf("different source names produced the same backup name: %q", first)
+	}
+}
+
+func TestNewAccessBackupNameValidatesInputs(t *testing.T) {
+	if _, err := newAccessBackupName("users", "short"); err == nil {
+		t.Fatal("expected invalid nonce error")
+	}
+	if _, err := newAccessBackupName(" ", "0123456789ab"); err == nil {
+		t.Fatal("expected empty source name error")
+	}
+}
+
+func TestTruncateUTF16DoesNotSplitSurrogatePairs(t *testing.T) {
+	got := truncateUTF16("A😀B", 2)
+	if got != "A" {
+		t.Fatalf("truncateUTF16() = %q, want %q", got, "A")
+	}
+	if units := utf16NameUnits(got); units > 2 {
+		t.Fatalf("truncated name uses %d UTF-16 units", units)
+	}
+}
