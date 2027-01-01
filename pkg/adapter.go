@@ -171,10 +171,9 @@ type ChunkRow struct {
 	Hash string `json:"hash"` // 整行指纹（服务端计算）
 }
 
-
- // ConsistentSnapshotSegmentReader provides a shared PostgreSQL MVCC snapshot
- // for segment boundaries and every parallel keyset batch.
- type ConsistentSnapshotSegmentReader interface {
+// ConsistentSnapshotSegmentReader provides a shared PostgreSQL MVCC snapshot
+// for segment boundaries and every parallel keyset batch.
+type ConsistentSnapshotSegmentReader interface {
 	SupportsConsistentSnapshot() bool
 	BeginConsistentSnapshot(context.Context) (string, error)
 	EndConsistentSnapshot(context.Context, string) error
