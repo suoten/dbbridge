@@ -191,7 +191,15 @@ func (a *Base) GetVersion(ctx context.Context) (string, error) {
 // 注意排除声明式分区的子表（relispartition）：它们由分区父表统一代表
 // （SELECT 父表即覆盖全部分区数据），单独列出会导致父表+子分区各迁一遍
 // 造成数据翻倍，且目标库分区结构无法保持。
-func (a *Base) GetTables(ctx context.Context) ([]types.TableMeta, error) {
+// wrapRowsCloseError 保留结果集关闭失败的数据库上下文；nil 错误保持 nil。
+func wrapRowsCloseError(brand, operation string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %s失败: %w", brand, operation, err)
+}
+
+func (a *Base) GetTables(ctx context.Context) (tables []types.TableMeta, retErr error) {
 	commentExpr := `COALESCE(obj_description(c.oid, 'pg_class'), '')`
 	if a.noComments {
 		commentExpr = `''`
@@ -208,7 +216,7 @@ func (a *Base) GetTables(ctx context.Context) ([]types.TableMeta, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询表列表失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭表列表查询结果", rows.Close())) }()
 
 	var tables []types.TableMeta
 	for rows.Next() {
@@ -1185,7 +1193,7 @@ func parsePGBackupName(name string) (original, timestamp string, err error) {
 // resolveExactTypes 把 information_schema 报为 USER-DEFINED/ARRAY 的列替换为
 // format_type 的精确类型名（如 geometry(PointZ,4490)、mood、pair、text[]），
 // 并标记 ExactType（PG 系目标原样使用，其他目标库退回通用类型）。
-func (a *Base) resolveExactTypes(ctx context.Context, table, schemaName string, columns []types.ColumnMeta) error {
+func (a *Base) resolveExactTypes(ctx context.Context, table, schemaName string, columns []types.ColumnMeta) (retErr error) {
 	var targets []int
 	for i, c := range columns {
 		if c.DataType == "USER-DEFINED" || c.DataType == "ARRAY" {
@@ -1207,7 +1215,7 @@ func (a *Base) resolveExactTypes(ctx context.Context, table, schemaName string, 
 	if err != nil {
 		return fmt.Errorf("%s: 查询列精确类型失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭列精确类型查询结果", rows.Close())) }()
 
 	exact := map[string]string{}
 	for rows.Next() {
@@ -1249,7 +1257,7 @@ func stripTypeSchema(typ string) string {
 }
 
 // EnumTypes 实现 types.EnumTypeAware：返回给定表的列引用的枚举类型及标签（去重）。
-func (a *Base) EnumTypes(ctx context.Context, tables []string) ([]types.EnumTypeMeta, error) {
+func (a *Base) EnumTypes(ctx context.Context, tables []string) (enums []types.EnumTypeMeta, retErr error) {
 	if len(tables) == 0 {
 		return []types.EnumTypeMeta{}, nil
 	}
@@ -1272,7 +1280,7 @@ func (a *Base) EnumTypes(ctx context.Context, tables []string) ([]types.EnumType
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询枚举类型失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭枚举类型查询结果", rows.Close())) }()
 
 	var enums []types.EnumTypeMeta
 	for rows.Next() {
@@ -2117,7 +2125,7 @@ func chunkHashSelectCols(keyColumns []string) string {
 }
 
 // ReadChunkHashes 按主键游标读取一批行的主键值与整行指纹（块 hash 校验用）
-func (a *Base) ReadChunkHashes(ctx context.Context, tableName string, keyColumns []string, lastKeys []any, limit int) ([]types.ChunkRow, error) {
+func (a *Base) ReadChunkHashes(ctx context.Context, tableName string, keyColumns []string, lastKeys []any, limit int) (out []types.ChunkRow, retErr error) {
 	query := fmt.Sprintf(`SELECT %s FROM %s t`, chunkHashSelectCols(keyColumns), qualifyTable(tableName))
 	args := []any{}
 	conds := []string{}
@@ -2145,7 +2153,7 @@ func (a *Base) ReadChunkHashes(ctx context.Context, tableName string, keyColumns
 	if err != nil {
 		return nil, fmt.Errorf("%s: 读取行指纹失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭行指纹查询结果", rows.Close())) }()
 
 	var out []types.ChunkRow
 	for rows.Next() {
@@ -2277,12 +2285,12 @@ func (a *Base) ReadRowsByKeys(ctx context.Context, tableName string, keyColumns 
 }
 
 // scanChunkRows 执行指纹查询并组装 ChunkRow
-func (a *Base) scanChunkRows(ctx context.Context, query string, args []any, keyColumns []string) ([]types.ChunkRow, error) {
+func (a *Base) scanChunkRows(ctx context.Context, query string, args []any, keyColumns []string) (out []types.ChunkRow, retErr error) {
 	rows, err := a.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 点查行指纹失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭点查行指纹结果", rows.Close())) }()
 
 	var out []types.ChunkRow
 	for rows.Next() {
@@ -2561,7 +2569,7 @@ func schemaColumnNames(schema types.TableSchema) []string {
 }
 
 // GetTriggers 获取 PostgreSQL 触发器定义
-func (a *Base) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) {
+func (a *Base) GetTriggers(ctx context.Context) (triggers []types.TriggerMeta, retErr error) {
 	rows, err := a.db.QueryContext(ctx, `
 		SELECT t.tgname,
 		       -- pg_trigger.tgtype 位定义（pg_trigger.h）：ROW=1, BEFORE=2, AFTER=4,
@@ -2588,7 +2596,7 @@ func (a *Base) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询触发器失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭触发器查询结果", rows.Close())) }()
 
 	var triggers []types.TriggerMeta
 	for rows.Next() {
@@ -2613,7 +2621,7 @@ func (a *Base) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) {
 }
 
 // GetRoutines 获取 PostgreSQL 存储过程和函数定义
-func (a *Base) GetRoutines(ctx context.Context) ([]types.RoutineMeta, error) {
+func (a *Base) GetRoutines(ctx context.Context) (routines []types.RoutineMeta, retErr error) {
 	rows, err := a.db.QueryContext(ctx, `
 		SELECT p.proname, 
 		       CASE WHEN p.prokind = 'p' THEN 'procedure' ELSE 'function' END as type,
@@ -2627,7 +2635,7 @@ func (a *Base) GetRoutines(ctx context.Context) ([]types.RoutineMeta, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询存储过程失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭存储过程查询结果", rows.Close())) }()
 
 	var routines []types.RoutineMeta
 	for rows.Next() {
@@ -2682,7 +2690,7 @@ func (a *Base) GenerateRoutineDDL(routine types.RoutineMeta, targetDialect types
 
 // ListPlugins 获取已安装的插件/扩展列表（如 PostGIS、pg_trgm）。
 // plpgsql 是过程语言（每个库默认自带、随库存在），不属于需要迁移的业务插件。
-func (a *Base) ListPlugins(ctx context.Context) ([]types.PluginMeta, error) {
+func (a *Base) ListPlugins(ctx context.Context) (plugins []types.PluginMeta, retErr error) {
 	rows, err := a.db.QueryContext(ctx, `
 		SELECT e.extname, e.extversion
 		FROM pg_extension e
@@ -2692,7 +2700,7 @@ func (a *Base) ListPlugins(ctx context.Context) ([]types.PluginMeta, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询插件列表失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭插件查询结果", rows.Close())) }()
 
 	var plugins []types.PluginMeta
 	for rows.Next() {
@@ -2843,14 +2851,14 @@ func quoteIdentifiers(cols []string) string {
 }
 
 // ListWatermarks 列出水位线状态表全部记录（按表名排序）
-func (a *Base) ListWatermarks(ctx context.Context) ([]types.WatermarkRecord, error) {
+func (a *Base) ListWatermarks(ctx context.Context) (out []types.WatermarkRecord, retErr error) {
 	query := fmt.Sprintf(`SELECT table_name, incr_column, COALESCE(watermark, ''), COALESCE(updated_at::text, ''), COALESCE(synced_rows, 0)
 		FROM %s ORDER BY table_name`, types.SyncStateTableName)
 	rows, err := a.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 读取水位线失败: %w", a.brand(), err)
 	}
-	defer rows.Close()
+	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭水位线查询结果", rows.Close())) }()
 	var out []types.WatermarkRecord
 	for rows.Next() {
 		var r types.WatermarkRecord
