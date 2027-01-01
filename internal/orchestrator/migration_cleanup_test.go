@@ -38,6 +38,7 @@ type migrationCleanupTarget struct {
 	dropCalls    int
 	writeErr     error
 	dropErr      error
+	backupErr    error
 	restoreErr   error
 	backupExists bool
 }
@@ -47,9 +48,11 @@ func (a *migrationCleanupTarget) TableExists(context.Context, string) (bool, err
 }
 
 func (a *migrationCleanupTarget) BackupTable(_ context.Context, tableName string) (string, error) {
-	a.tableExists = false
 	a.backupExists = true
-	return tableName + "_backup", nil
+	if a.backupErr == nil {
+		a.tableExists = false
+	}
+	return tableName + "_backup", a.backupErr
 }
 
 func (a *migrationCleanupTarget) RestoreFromBackup(_ context.Context, _, _ string) error {
@@ -168,6 +171,27 @@ func TestMigrateTableCleansPartialTargetThenRestoresBackup(t *testing.T) {
 	if !target.tableExists || target.backupExists {
 		t.Fatalf("after rollback: tableExists=%v backupExists=%v, want restored target and consumed backup",
 			target.tableExists, target.backupExists)
+	}
+}
+
+func TestMigrateTableRegistersBackupWhenOriginalDropFails(t *testing.T) {
+	dropErr := errors.New("simulated failure dropping original table")
+	target := &migrationCleanupTarget{tableExists: true, backupErr: dropErr}
+	o := newCleanupTestOrchestrator(types.MigrationConfig{BackupBefore: true}, target)
+
+	_, err := o.migrateTable(context.Background(), "source_table", "target_table")
+	if err == nil || !errors.Is(err, dropErr) {
+		t.Fatalf("migrateTable() error = %v, want wrapped backup/drop error", err)
+	}
+	if target.tableExists != true || !target.backupExists {
+		t.Fatalf("tableExists=%v backupExists=%v, want original and backup copy both retained",
+			target.tableExists, target.backupExists)
+	}
+	if len(o.backups) != 1 || o.backups[0].BackupTable != "target_table_backup" {
+		t.Fatalf("backup records = %+v, want retained partial backup registered", o.backups)
+	}
+	if !strings.Contains(err.Error(), "target_table_backup") {
+		t.Fatalf("error = %v, want actionable backup name", err)
 	}
 }
 
