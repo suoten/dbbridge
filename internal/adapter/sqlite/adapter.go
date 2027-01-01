@@ -286,7 +286,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	// Collect index descriptors and close the PRAGMA result before querying
 	// individual index columns, avoiding a one-connection pool deadlock.
 	type indexInfo struct {
-		name string
+		name   string
 		unique bool
 	}
 	indexRows, err := a.DB().QueryContext(ctx, fmt.Sprintf("PRAGMA index_list(%s)", escapeIdent(tableName)))
@@ -359,9 +359,9 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		return schema, fmt.Errorf("sqlite: 查询外键信息失败: %w", err)
 	}
 	type foreignKeyInfo struct {
-		refTable string
+		refTable            string
 		columns, refColumns []string
-		onUpdate, onDelete string
+		onUpdate, onDelete  string
 	}
 	foreignKeys := map[int]*foreignKeyInfo{}
 	var foreignKeyIDs []int
@@ -622,7 +622,6 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	return nil
 }
 
-
 func sqliteInvalidViews(ctx context.Context, tx *sql.Tx) (map[string]string, error) {
 	rows, err := tx.QueryContext(ctx, "SELECT name FROM sqlite_master WHERE type='view' ORDER BY name")
 	if err != nil {
@@ -688,6 +687,7 @@ func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	}
 	return nil
 }
+
 // GenerateCreateTableDDL 生成建表 SQL（类型经 typeconv 映射，支持异构迁移）
 // 注意：禁止使用 CREATE TABLE IF NOT EXISTS —— 目标表已存在时建表会被
 // 静默跳过，掩盖前置的备份/删除判断失效，导致数据重复追加。
@@ -705,15 +705,15 @@ func (a *Adapter) GenerateCreateTableDDL(table types.TableSchema) (string, error
 		// 类型映射
 		sb.WriteString(a.MapType(col))
 
-	// SQLite AUTOINCREMENT 必须写成列级 "INTEGER PRIMARY KEY AUTOINCREMENT"，
-	// 不能写在表级 PRIMARY KEY(...) 里。单列自增主键在列定义中声明并标记跳过表级主键。
-	if col.AutoIncrement && col.IsPrimaryKey && !col.Generated {
-		sb.WriteString(" PRIMARY KEY AUTOINCREMENT")
-	}
+		// SQLite AUTOINCREMENT 必须写成列级 "INTEGER PRIMARY KEY AUTOINCREMENT"，
+		// 不能写在表级 PRIMARY KEY(...) 里。单列自增主键在列定义中声明并标记跳过表级主键。
+		if col.AutoIncrement && col.IsPrimaryKey && !col.Generated {
+			sb.WriteString(" PRIMARY KEY AUTOINCREMENT")
+		}
 
-	if !col.Nullable && !col.Generated && !(col.AutoIncrement && col.IsPrimaryKey) {
-		sb.WriteString(" NOT NULL")
-	}
+		if !col.Nullable && !col.Generated && !(col.AutoIncrement && col.IsPrimaryKey) {
+			sb.WriteString(" NOT NULL")
+		}
 
 		if col.DefaultValue != nil && *col.DefaultValue != "" && !col.AutoIncrement && !col.Generated {
 			if quoted := typeconv.FormatDefault(*col.DefaultValue); quoted != "" {
