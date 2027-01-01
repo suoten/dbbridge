@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"dbbridge/internal/adapter/pagination"
@@ -25,7 +26,10 @@ import (
 // 实例除连接外无状态，可安全并发使用。
 type Base struct {
 	Brand string // 品牌名，用于错误信息与版本展示
-	db    *sql.DB
+
+	lifecycleMu sync.Mutex
+	dbMu        sync.RWMutex
+	db          *sql.DB
 }
 
 // New 创建基座实例
@@ -34,10 +38,17 @@ func New(brand string) *Base {
 }
 
 // DB 暴露底层连接，供子类覆写方法使用
-func (a *Base) DB() *sql.DB { return a.db }
+func (a *Base) DB() *sql.DB {
+	a.dbMu.RLock()
+	defer a.dbMu.RUnlock()
+	return a.db
+}
 
 // Connect 连接数据库
 func (a *Base) Connect(ctx context.Context, config types.ConnectionConfig) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
 	cfg := mysql.NewConfig()
 	cfg.User = config.Username
 	cfg.Passwd = config.Password
@@ -63,16 +74,51 @@ func (a *Base) Connect(ctx context.Context, config types.ConnectionConfig) error
 		db.Close()
 		return fmt.Errorf("%s: 连接失败: %w", a.brand(), err)
 	}
+	return a.installConnectionPool(db)
+}
+
+// installConnectionPool 在生命周期锁保护下替换连接池。
+func (a *Base) installConnectionPool(db *sql.DB) error {
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
+
+	if a.db != nil {
+		if err := a.DB().Close(); err != nil {
+			a.db = nil
+			return errors.Join(
+				fmt.Errorf("%s: 关闭旧连接池失败: %w", a.brand(), err),
+				wrapCloseError(a.brand(), db.Close()),
+			)
+		}
+	}
 	a.db = db
 	return nil
 }
 
-// Close 关闭连接
+// Close 关闭连接。
 func (a *Base) Close() error {
-	if a.db != nil {
-		return a.db.Close()
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
+
+	if a.db == nil {
+		return nil
+	}
+	db := a.db
+	a.db = nil
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("%s: 关闭连接池失败: %w", a.brand(), err)
 	}
 	return nil
+}
+
+func wrapCloseError(brand string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: 关闭新连接池失败: %w", brand, err)
 }
 
 func (a *Base) brand() string {
@@ -85,7 +131,7 @@ func (a *Base) brand() string {
 // GetVersion 获取数据库版本
 func (a *Base) GetVersion(ctx context.Context) (string, error) {
 	var version string
-	err := a.db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version)
+	err := a.DB().QueryRowContext(ctx, "SELECT VERSION()").Scan(&version)
 	if err != nil {
 		return "", fmt.Errorf("%s: 获取版本失败: %w", a.brand(), err)
 	}
@@ -94,7 +140,7 @@ func (a *Base) GetVersion(ctx context.Context) (string, error) {
 
 // GetTables 获取所有表
 func (a *Base) GetTables(ctx context.Context) (tables []types.TableMeta, retErr error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT TABLE_NAME, TABLE_COMMENT
 		FROM information_schema.TABLES
 		WHERE TABLE_SCHEMA = DATABASE()
@@ -136,7 +182,7 @@ func (a *Base) GetTableSchema(ctx context.Context, tableName string) (schema typ
 
 	// 获取表注释和引擎
 	var tableComment, engine, charset, collation sql.NullString
-	err := a.db.QueryRowContext(ctx, `
+	err := a.DB().QueryRowContext(ctx, `
 SELECT TABLE_COMMENT, ENGINE, TABLE_COLLATION,
 (SELECT CHARACTER_SET_NAME FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY WHERE COLLATION_NAME = TABLE_COLLATION LIMIT 1)
 FROM information_schema.TABLES
@@ -159,7 +205,7 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 	}
 
 	// 获取列信息
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT,
 		       COLUMN_KEY, EXTRA, COLUMN_COMMENT, DATA_TYPE,
 		       CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE
@@ -228,7 +274,7 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 	schema.Columns = columns
 
 	// 获取索引信息
-	indexRows, err := a.db.QueryContext(ctx, `
+	indexRows, err := a.DB().QueryContext(ctx, `
 		SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE, SEQ_IN_INDEX
 		FROM information_schema.STATISTICS
 		WHERE `+schemaFilter+` AND TABLE_NAME = ?
@@ -278,7 +324,7 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 	}
 
 	// 获取外键信息（JOIN REFERENTIAL_CONSTRAINTS 以获取 ON DELETE/ON UPDATE 动作）
-	fkRows, err := a.db.QueryContext(ctx, `
+	fkRows, err := a.DB().QueryContext(ctx, `
 		SELECT kcu.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_NAME, kcu.REFERENCED_COLUMN_NAME,
 		       rc.DELETE_RULE, rc.UPDATE_RULE
 		FROM information_schema.KEY_COLUMN_USAGE kcu
@@ -327,7 +373,7 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 	}
 
 	// 获取 CHECK 约束（MySQL 8.0.16+）
-	checkRows, err := a.db.QueryContext(ctx, `
+	checkRows, err := a.DB().QueryContext(ctx, `
 		SELECT cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE
 		FROM information_schema.CHECK_CONSTRAINTS cc
 		WHERE cc.CONSTRAINT_SCHEMA = CASE WHEN ? = '' THEN DATABASE() ELSE ? END
@@ -358,7 +404,7 @@ WHERE `+schemaFilter+` AND TABLE_NAME = ?
 func (a *Base) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	var count int64
 	query := fmt.Sprintf("SELECT COUNT(*) FROM %s", qualifyTable(tableName))
-	err := a.db.QueryRowContext(ctx, query).Scan(&count)
+	err := a.DB().QueryRowContext(ctx, query).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("%s: 获取行数失败: %w", a.brand(), err)
 	}
@@ -371,12 +417,12 @@ func (a *Base) TableExists(ctx context.Context, tableName string) (bool, error) 
 	schemaName, table := types.SplitQualified(tableName)
 	var err error
 	if schemaName == "" {
-		err = a.db.QueryRowContext(ctx, `
+		err = a.DB().QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM information_schema.TABLES
 			WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = LOWER(?)
 		`, table).Scan(&count)
 	} else {
-		err = a.db.QueryRowContext(ctx, `
+		err = a.DB().QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM information_schema.TABLES
 			WHERE TABLE_SCHEMA = ? AND LOWER(TABLE_NAME) = LOWER(?)
 		`, schemaName, table).Scan(&count)
@@ -403,7 +449,7 @@ func (a *Base) BackupTable(ctx context.Context, tableName string) (string, error
 	// the identifier within MySQL-compatible servers' 64-character limit.
 	// RENAME TABLE itself arbitrates concurrent attempts atomically: if the
 	// generated name is already occupied, the rename fails without replacing it.
-	_, err = a.db.ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s",
+	_, err = a.DB().ExecContext(ctx, fmt.Sprintf("RENAME TABLE %s TO %s",
 		qualifyTable(tableName), qualifyTable(qualifiedBackup)))
 	if err != nil {
 		return "", fmt.Errorf("%s: 备份表失败 (%s→%s): %w", a.brand(), tableName, qualifiedBackup, err)
@@ -425,7 +471,7 @@ func (a *Base) RestoreFromBackup(ctx context.Context, backupName, originalName s
 		return fmt.Errorf("MySQL-compatible: backup table and restore target must be different: %q", originalName)
 	}
 	lockName := restoreLockName(originalName)
-	conn, err := a.db.Conn(ctx)
+	conn, err := a.DB().Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("%s: 获取恢复专用连接失败: %w", a.brand(), err)
 	}
@@ -527,7 +573,7 @@ func tableExistsOnConn(ctx context.Context, conn *sql.Conn, tableName string) (b
 
 // DropBackup 删除备份表
 func (a *Base) DropBackup(ctx context.Context, backupName string) error {
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", qualifyTable(backupName)))
+	_, err := a.DB().ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", qualifyTable(backupName)))
 	if err != nil {
 		return fmt.Errorf("%s: 删除备份表失败: %w", a.brand(), err)
 	}
@@ -771,7 +817,7 @@ func (a *Base) WriteData(ctx context.Context, tableName string, columns []string
 
 	oneRowPlaceholders := "(" + strings.Repeat("?,", len(columns)-1) + "?)"
 
-	tx, err := a.db.BeginTx(ctx, nil)
+	tx, err := a.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("%s: 开启事务失败: %w", a.brand(), err)
 	}
@@ -820,7 +866,7 @@ func (a *Base) WriteData(ctx context.Context, tableName string, columns []string
 
 // ExecContext 执行原始 SQL 语句
 func (a *Base) ExecContext(ctx context.Context, sqlText string) error {
-	_, err := a.db.ExecContext(ctx, sqlText)
+	_, err := a.DB().ExecContext(ctx, sqlText)
 	return err
 }
 
@@ -835,7 +881,7 @@ func (a *Base) MapType(col types.ColumnMeta) string {
 // 安全方案：对 TEXT 类列转 string（便于 NormalizeTimeValue 等字符串处理），
 // 对 BLOB/BINARY 列保留 []byte 原样传递给目标库驱动。
 func (a *Base) scanRows(ctx context.Context, query string, args []any, cols []string) (result []types.Row, retErr error) {
-	rows, err := a.db.QueryContext(ctx, query, args...)
+	rows, err := a.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询数据失败: %w", a.brand(), err)
 	}
@@ -900,7 +946,7 @@ func schemaColumnNames(schema types.TableSchema) []string {
 
 // GetTriggers 获取 MySQL 触发器定义
 func (a *Base) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT TRIGGER_NAME, EVENT_MANIPULATION, ACTION_TIMING, EVENT_OBJECT_TABLE,
 		       ACTION_STATEMENT, ACTION_ORIENTATION
 		FROM information_schema.TRIGGERS
@@ -935,7 +981,7 @@ func (a *Base) GetTriggers(ctx context.Context) ([]types.TriggerMeta, error) {
 
 // GetRoutines 获取 MySQL 存储过程和函数定义
 func (a *Base) GetRoutines(ctx context.Context) ([]types.RoutineMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_DEFINITION, DTD_IDENTIFIER
 		FROM information_schema.ROUTINES
 		WHERE ROUTINE_SCHEMA = DATABASE()
@@ -1122,7 +1168,7 @@ func (a *Base) ReadDataByPhysicalRowID(ctx context.Context, tableName string, la
 	}
 
 	// 使用动态列扫描（CTE 会返回 colList + rn + _physrowid）
-	rows, err := a.db.QueryContext(ctx, query, args...)
+	rows, err := a.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询数据失败: %w", a.brand(), err)
 	}
