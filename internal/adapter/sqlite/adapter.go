@@ -4,11 +4,12 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"dbbridge/internal/adapter/pagination"
@@ -23,7 +24,17 @@ var _ types.DatabaseAdapter = (*Adapter)(nil)
 
 // Adapter SQLite 适配器
 type Adapter struct {
-	db *sql.DB
+	lifecycleMu sync.Mutex
+	dbMu        sync.RWMutex
+	db          *sql.DB
+}
+
+// DB 返回当前连接池。调用方应将其视为短期句柄；并发 Close 后，database/sql
+// 会按其自身契约拒绝新操作。
+func (a *Adapter) DB() *sql.DB {
+	a.dbMu.RLock()
+	defer a.dbMu.RUnlock()
+	return a.db
 }
 
 func init() {
@@ -35,6 +46,9 @@ func init() {
 // Connect 连接 SQLite 数据库
 // SQLite 是文件型数据库，Database 字段存储文件路径
 func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
 	dsn := config.Database
 	if dsn == "" {
 		// 旧实现空路径静默落 :memory:，迁移"成功"但数据在进程退出后消失，
@@ -59,14 +73,49 @@ func (a *Adapter) Connect(ctx context.Context, config types.ConnectionConfig) er
 		db.Close()
 		return fmt.Errorf("sqlite: 连接失败: %w", err)
 	}
+	return a.installConnectionPool(db)
+}
+
+// installConnectionPool 在生命周期锁保护下替换连接池。
+func (a *Adapter) installConnectionPool(db *sql.DB) error {
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
+
+	if a.db != nil {
+		if err := a.DB().Close(); err != nil {
+			a.db = nil
+			return errors.Join(
+				fmt.Errorf("sqlite: 关闭旧连接池失败: %w", err),
+				wrapSQLiteCloseError(db.Close()),
+			)
+		}
+	}
 	a.db = db
 	return nil
 }
 
-// Close 关闭连接
+func wrapSQLiteCloseError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("sqlite: 关闭新连接池失败: %w", err)
+}
+
+// Close 关闭连接。
 func (a *Adapter) Close() error {
-	if a.db != nil {
-		return a.db.Close()
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+
+	a.dbMu.Lock()
+	defer a.dbMu.Unlock()
+
+	if a.db == nil {
+		return nil
+	}
+	db := a.db
+	a.db = nil
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("sqlite: 关闭连接池失败: %w", err)
 	}
 	return nil
 }
@@ -74,7 +123,7 @@ func (a *Adapter) Close() error {
 // GetVersion 获取 SQLite 版本
 func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 	var version string
-	err := a.db.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&version)
+	err := a.DB().QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&version)
 	if err != nil {
 		return "", fmt.Errorf("sqlite: 获取版本失败: %w", err)
 	}
@@ -83,7 +132,7 @@ func (a *Adapter) GetVersion(ctx context.Context) (string, error) {
 
 // GetTables 获取所有表
 func (a *Adapter) GetTables(ctx context.Context) ([]types.TableMeta, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT name FROM sqlite_master
 		WHERE type='table' AND name NOT LIKE 'sqlite_%'
 		ORDER BY name
@@ -115,10 +164,10 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 
 	// Read the column metadata first and close the result before issuing any
 	// nested query. SQLite connections are deliberately limited to one.
-	rows, err := a.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_xinfo(%s)", escapeIdent(tableName)))
+	rows, err := a.DB().QueryContext(ctx, fmt.Sprintf("PRAGMA table_xinfo(%s)", escapeIdent(tableName)))
 	if err != nil {
 		// Older SQLite versions may not support table_xinfo.
-		rows, err = a.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", escapeIdent(tableName)))
+		rows, err = a.DB().QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", escapeIdent(tableName)))
 		if err != nil {
 			return schema, fmt.Errorf("sqlite: 获取表结构失败: %w", err)
 		}
@@ -176,7 +225,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	// INTEGER PRIMARY KEY aliases rowid and is auto-incrementing in SQLite.
 	if len(pkColumns) == 1 {
 		var ddl sql.NullString
-		err := a.db.QueryRowContext(ctx,
+		err := a.DB().QueryRowContext(ctx,
 			"SELECT sql FROM sqlite_master WHERE type='table' AND name = ?", tableName,
 		).Scan(&ddl)
 		if err != nil && err != sql.ErrNoRows {
@@ -200,7 +249,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		if col.BaseType != "TEXT" || col.IsPrimaryKey {
 			continue
 		}
-		sampleRows, err := a.db.QueryContext(ctx, fmt.Sprintf(
+		sampleRows, err := a.DB().QueryContext(ctx, fmt.Sprintf(
 			"SELECT %s FROM %s WHERE %s IS NOT NULL AND %s != '' LIMIT 50",
 			escapeIdent(col.Name), escapeIdent(tableName), escapeIdent(col.Name), escapeIdent(col.Name)))
 		if err != nil {
@@ -240,7 +289,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 		name string
 		unique bool
 	}
-	indexRows, err := a.db.QueryContext(ctx, fmt.Sprintf("PRAGMA index_list(%s)", escapeIdent(tableName)))
+	indexRows, err := a.DB().QueryContext(ctx, fmt.Sprintf("PRAGMA index_list(%s)", escapeIdent(tableName)))
 	if err != nil {
 		return schema, fmt.Errorf("sqlite: 查询索引列表失败: %w", err)
 	}
@@ -277,7 +326,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	}
 
 	for _, index := range indexes {
-		indexColRows, err := a.db.QueryContext(ctx, fmt.Sprintf("PRAGMA index_info(%s)", escapeIdent(index.name)))
+		indexColRows, err := a.DB().QueryContext(ctx, fmt.Sprintf("PRAGMA index_info(%s)", escapeIdent(index.name)))
 		if err != nil {
 			return schema, fmt.Errorf("sqlite: 查询索引 %q 列失败: %w", index.name, err)
 		}
@@ -305,7 +354,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 	}
 
 	// Aggregate composite foreign keys in the order returned by SQLite.
-	fkRows, err := a.db.QueryContext(ctx, fmt.Sprintf("PRAGMA foreign_key_list(%s)", escapeIdent(tableName)))
+	fkRows, err := a.DB().QueryContext(ctx, fmt.Sprintf("PRAGMA foreign_key_list(%s)", escapeIdent(tableName)))
 	if err != nil {
 		return schema, fmt.Errorf("sqlite: 查询外键信息失败: %w", err)
 	}
@@ -362,7 +411,7 @@ func (a *Adapter) GetTableSchema(ctx context.Context, tableName string) (types.T
 // GetRowCount 获取表的行数
 func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, error) {
 	var count int64
-	err := a.db.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s", escapeIdent(tableName))).Scan(&count)
+	err := a.DB().QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s", escapeIdent(tableName))).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("sqlite: 获取行数失败: %w", err)
 	}
@@ -372,7 +421,7 @@ func (a *Adapter) GetRowCount(ctx context.Context, tableName string) (int64, err
 // TableExists 检查表是否存在（大小写不敏感，处理跨库表名大小写差异）
 func (a *Adapter) TableExists(ctx context.Context, tableName string) (bool, error) {
 	var count int
-	err := a.db.QueryRowContext(ctx, `
+	err := a.DB().QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM sqlite_master
 		WHERE type='table' AND lower(name)=lower(?)
 	`, tableName).Scan(&count)
@@ -414,7 +463,7 @@ func validateSQLiteRestoreNames(backupName, originalName string) error {
 func (a *Adapter) BackupTable(ctx context.Context, tableName string) (string, error) {
 	now := time.Now().UTC()
 	backupName := fmt.Sprintf("_bak_%s_%s_%09d", tableName, now.Format("20060102_150405"), now.Nanosecond())
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", escapeIdent(tableName), escapeIdent(backupName)))
+	_, err := a.DB().ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s RENAME TO %s", escapeIdent(tableName), escapeIdent(backupName)))
 	if err != nil {
 		return "", fmt.Errorf("sqlite: 备份表失败 (%s→%s): %w", tableName, backupName, err)
 	}
@@ -431,7 +480,7 @@ func (a *Adapter) RestoreFromBackup(ctx context.Context, backupName, originalNam
 	// foreign_keys is connection-scoped; issuing it through *sql.DB and then
 	// starting a transaction leaves a window where another goroutine can use
 	// the same pooled connection while enforcement is disabled.
-	conn, err := a.db.Conn(ctx)
+	conn, err := a.DB().Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("sqlite: 获取恢复专用连接失败: %w", err)
 	}
@@ -633,7 +682,7 @@ func (a *Adapter) DropBackup(ctx context.Context, backupName string) error {
 	if !isValidSQLiteBackupName(backupName) {
 		return fmt.Errorf("sqlite: refusing to drop non-backup table %q", backupName)
 	}
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", escapeIdent(backupName)))
+	_, err := a.DB().ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", escapeIdent(backupName)))
 	if err != nil {
 		return fmt.Errorf("sqlite: 删除备份表失败: %w", err)
 	}
@@ -805,7 +854,7 @@ func (a *Adapter) GenerateDropTableDDL(tableName string) (string, error) {
 // 跨库迁移时源库表名大小写可能与目标库不一致（如 PG 返回大写 USERS，SQLite 存储为 users）
 func (a *Adapter) resolveActualTableName(ctx context.Context, tableName string) string {
 	var actual string
-	err := a.db.QueryRowContext(ctx, `
+	err := a.DB().QueryRowContext(ctx, `
 		SELECT name FROM sqlite_master
 		WHERE type='table' AND lower(name)=lower(?)
 		LIMIT 1
@@ -888,7 +937,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 
 	oneRowPlaceholders := "(" + strings.Repeat("?,", len(columns)-1) + "?)"
 
-	tx, err := a.db.BeginTx(ctx, nil)
+	tx, err := a.DB().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("sqlite: 开启事务失败: %w", err)
 	}
@@ -935,7 +984,7 @@ func (a *Adapter) WriteData(ctx context.Context, tableName string, columns []str
 
 // ExecContext 执行原始 SQL 语句
 func (a *Adapter) ExecContext(ctx context.Context, sqlText string) error {
-	_, err := a.db.ExecContext(ctx, sqlText)
+	_, err := a.DB().ExecContext(ctx, sqlText)
 	return err
 }
 
@@ -948,7 +997,7 @@ func (a *Adapter) MapType(col types.ColumnMeta) string {
 // 二进制安全：通过 ColumnTypes 识别 BLOB 列，保留 []byte 不转 string，
 // 防止 BLOB 数据被损坏（NULL 字节、非 UTF-8 字节丢失）。
 func (a *Adapter) scanRows(ctx context.Context, query string, args []any, cols []string) (result []types.Row, resultErr error) {
-	rows, err := a.db.QueryContext(ctx, query, args...)
+	rows, err := a.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: 查询数据失败: %w", err)
 	}
@@ -1015,7 +1064,7 @@ func schemaColumnNames(schema types.TableSchema) []string {
 
 // GetTriggers 获取 SQLite 触发器定义
 func (a *Adapter) GetTriggers(ctx context.Context) (triggers []types.TriggerMeta, resultErr error) {
-	rows, err := a.db.QueryContext(ctx, `
+	rows, err := a.DB().QueryContext(ctx, `
 		SELECT name, sql FROM sqlite_master
 		WHERE type='trigger' AND name NOT LIKE 'sqlite_%'
 		ORDER BY name
