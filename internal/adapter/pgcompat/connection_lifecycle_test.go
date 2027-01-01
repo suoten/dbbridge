@@ -432,3 +432,39 @@ func TestInstallConnectionPoolRejectsReplacementWhenOldPoolCloseFails(t *testing
 		t.Fatalf("replacement pool should remain caller-owned and usable: %v", err)
 	}
 }
+
+func TestCloseClearsPoolAndReportsDriverCloseFailure(t *testing.T) {
+	registerConnectionPoolCloseError.Do(func() {
+		sql.Register("pgcompat-pool-close-error", connectionPoolCloseErrorDriver{})
+	})
+	db, err := sql.Open("pgcompat-pool-close-error", "")
+	if err != nil {
+		t.Fatalf("open connection pool: %v", err)
+	}
+	db.SetMaxIdleConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("acquire connection: %v", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("return connection to pool: %v", err)
+	}
+
+	adapter := New("postgres")
+	adapter.db = db
+
+	if err := adapter.Close(); !errors.Is(err, connectionPoolCloseFailure) {
+		t.Fatalf("Close() error = %v, want driver close failure", err)
+	}
+	if adapter.db != nil || !adapter.closed {
+		t.Fatal("Close must clear the pool and leave the adapter closed after a driver close failure")
+	}
+	if err := db.Ping(); err == nil {
+		t.Fatal("connection pool remained usable after Close returned a driver error")
+	}
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("second Close should remain idempotent after a driver close failure: %v", err)
+	}
+}
