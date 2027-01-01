@@ -818,3 +818,100 @@ func TestCloseWaitsForSnapshotExportToFinish(t *testing.T) {
 		t.Fatal("Close did not clear the pool, snapshot registry, and closed state")
 	}
 }
+
+
+type snapshotExportFailureState struct {
+	queryErr   error
+	queryCtx   context.Context
+	rollbacks  int
+}
+
+type snapshotExportFailureDriver struct {
+	state *snapshotExportFailureState
+}
+
+type snapshotExportFailureConn struct {
+	state *snapshotExportFailureState
+}
+
+type snapshotExportFailureTx struct {
+	state *snapshotExportFailureState
+}
+
+var (
+	snapshotExportFailure = errors.New("snapshot export query failed")
+	registerSnapshotExportFailureDriver sync.Once
+	snapshotExportFailureStates = make(map[string]*snapshotExportFailureState)
+)
+
+func (d snapshotExportFailureDriver) Open(name string) (driver.Conn, error) {
+	state, ok := snapshotExportFailureStates[name]
+	if !ok {
+		return nil, errors.New("unknown snapshot export failure test connection")
+	}
+	return &snapshotExportFailureConn{state: state}, nil
+}
+
+func (c *snapshotExportFailureConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("Prepare is not supported")
+}
+
+func (*snapshotExportFailureConn) Close() error { return nil }
+
+func (c *snapshotExportFailureConn) Begin() (driver.Tx, error) {
+	return &snapshotExportFailureTx{state: c.state}, nil
+}
+
+func (c *snapshotExportFailureConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &snapshotExportFailureTx{state: c.state}, nil
+}
+
+func (c *snapshotExportFailureConn) QueryContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.state.queryCtx = ctx
+	return nil, c.state.queryErr
+}
+
+func (*snapshotExportFailureTx) Commit() error { return nil }
+
+func (tx *snapshotExportFailureTx) Rollback() error {
+	tx.state.rollbacks++
+	return nil
+}
+
+func TestBeginConsistentSnapshotCleansUpAfterExportQueryFailure(t *testing.T) {
+	registerSnapshotExportFailureDriver.Do(func() {
+		sql.Register("pgcompat-snapshot-export-failure", snapshotExportFailureDriver{})
+	})
+	const dsn = "export-query-failure"
+	state := &snapshotExportFailureState{queryErr: snapshotExportFailure}
+	snapshotExportFailureStates[dsn] = state
+	t.Cleanup(func() { delete(snapshotExportFailureStates, dsn) })
+
+	db, err := sql.Open("pgcompat-snapshot-export-failure", dsn)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	adapter := New("postgres")
+	adapter.db = db
+	token, err := adapter.BeginConsistentSnapshot(context.Background())
+	if !errors.Is(err, snapshotExportFailure) {
+		t.Fatalf("BeginConsistentSnapshot error = %v, want export query failure", err)
+	}
+	if token != "" {
+		t.Fatalf("snapshot token = %q, want empty token", token)
+	}
+	if state.rollbacks != 1 {
+		t.Errorf("exporter rollback count = %d, want 1", state.rollbacks)
+	}
+	if state.queryCtx == nil || state.queryCtx.Err() == nil {
+		t.Error("snapshot export context was not cancelled after query failure")
+	}
+	if got := db.Stats().InUse; got != 0 {
+		t.Errorf("database connections still in use after export failure: %d", got)
+	}
+	if len(adapter.snapshots) != 0 {
+		t.Errorf("failed export left %d snapshots registered", len(adapter.snapshots))
+	}
+}
