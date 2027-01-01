@@ -1,8 +1,11 @@
 package pgcompat
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"sync"
 	"testing"
 )
 
@@ -49,5 +52,79 @@ func TestInstallConnectionPoolInitializesEmptyAdapter(t *testing.T) {
 	}
 	if adapter.db != db || adapter.closed {
 		t.Fatal("initial pool installation did not activate the adapter")
+	}
+}
+
+type lifecycleTestDriver struct{}
+type lifecycleTestConn struct{}
+type lifecycleTestTx struct{}
+
+func (lifecycleTestDriver) Open(string) (driver.Conn, error) {
+	return lifecycleTestConn{}, nil
+}
+func (lifecycleTestConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("Prepare is not supported")
+}
+func (lifecycleTestConn) Close() error { return nil }
+func (lifecycleTestConn) Begin() (driver.Tx, error) {
+	return lifecycleTestTx{}, nil
+}
+func (lifecycleTestConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return lifecycleTestTx{}, nil
+}
+func (lifecycleTestTx) Commit() error   { return nil }
+func (lifecycleTestTx) Rollback() error { return nil }
+
+var registerLifecycleTestDriver sync.Once
+
+func openLifecycleTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+	registerLifecycleTestDriver.Do(func() {
+		sql.Register("pgcompat-lifecycle-test", lifecycleTestDriver{})
+	})
+	db, err := sql.Open("pgcompat-lifecycle-test", "")
+	if err != nil {
+		t.Fatalf("open lifecycle test database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func TestReleaseAllExportedSnapshotsClearsRegistry(t *testing.T) {
+	db := openLifecycleTestDB(t)
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("get connection: %v", err)
+	}
+	tx, err := conn.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("begin transaction: %v", err)
+	}
+	cancelled := false
+	adapter := New("postgres")
+	adapter.snapshots = map[string]*exportedSnapshot{
+		"snapshot-token": {
+			conn: conn,
+			tx: tx,
+			cancel: func() { cancelled = true },
+			token: "snapshot-token",
+		},
+	}
+
+	if err := adapter.releaseAllExportedSnapshots(); err != nil {
+		t.Fatalf("release snapshots: %v", err)
+	}
+	if !cancelled {
+		t.Fatal("snapshot context was not cancelled")
+	}
+	if len(adapter.snapshots) != 0 {
+		t.Fatalf("snapshot registry still contains %d entries", len(adapter.snapshots))
+	}
+	if err := tx.Rollback(); !errors.Is(err, sql.ErrTxDone) {
+		t.Fatalf("transaction rollback after release = %v, want %v", err, sql.ErrTxDone)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("connection close after release: %v", err)
 	}
 }
