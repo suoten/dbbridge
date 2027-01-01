@@ -29,6 +29,7 @@ func TestRedisBackupRestoreIntegration(t *testing.T) {
 	defer client.FlushDB(context.Background())
 
 	adapter := &Adapter{client: client}
+
 	adapter.operations.EndTransition(true)
 	if err := client.Set(ctx, "orders:1", "before", 90*time.Second).Err(); err != nil {
 		t.Fatal(err)
@@ -531,6 +532,7 @@ func TestRedisDropBackupDeletesLargeBackupInBatches(t *testing.T) {
 	}
 
 	adapter := &Adapter{client: client}
+
 	adapter.operations.EndTransition(true)
 	if err := adapter.DropBackup(ctx, backupName); err != nil {
 		t.Fatalf("drop large backup: %v", err)
@@ -674,7 +676,7 @@ func TestRedisRestoreRejectsOversizedKeyspacesWithoutMutation(t *testing.T) {
 				t.Fatalf("seed oversized %s keyspace: %v", scenario, err)
 			}
 			adapter := &Adapter{client: client}
-	adapter.operations.EndTransition(true)
+			adapter.operations.EndTransition(true)
 			err := adapter.restoreFromBackupWithPrefix(ctx, backupName, "orders", "_dbbridge_restore_limit_test")
 			if err == nil {
 				t.Fatal("restore should reject keyspaces exceeding the atomic promotion limit")
@@ -726,6 +728,7 @@ func TestRedisPrefixGlobCharactersStayLiteralAcrossBackupRestoreAndDrop(t *testi
 	defer client.FlushDB(context.Background())
 
 	adapter := &Adapter{client: client}
+
 	adapter.operations.EndTransition(true)
 	const literalPrefix = "orders*"
 	if err := client.Set(ctx, literalPrefix+":item", "before", 0).Err(); err != nil {
