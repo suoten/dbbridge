@@ -327,6 +327,23 @@ func (o *Orchestrator) workerCount() int {
 }
 
 // log 记录日志（同时写入回调与本地日志文件，两者内容完全一致）
+
+// recordCleanupWarning adds a resource cleanup failure to the active migration
+// report. Snapshot cleanup can run in parallel table workers, so the report
+// mutation must use the orchestrator mutex.
+func (o *Orchestrator) recordCleanupWarning(table, message string) {
+	warning := message
+	if table != "" {
+		warning = fmt.Sprintf("%s: %s", table, message)
+	}
+	o.mu.Lock()
+	if o.activeReport != nil {
+		o.activeReport.CleanupWarnings = append(o.activeReport.CleanupWarnings, warning)
+	}
+	o.mu.Unlock()
+	o.log("WARN", table, warning)
+}
+
 func (o *Orchestrator) log(level, table, message string) {
 	entry := types.LogEntry{
 		Time:    time.Now().Format("2006-01-02 15:04:05"),
@@ -1465,7 +1482,7 @@ func (o *Orchestrator) migrateTableParallel(ctx context.Context, segReader types
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
 			if cleanupErr := snapshotReader.EndConsistentSnapshot(cleanupCtx, snapshotID); cleanupErr != nil {
-				o.log("WARN", tableName, fmt.Sprintf("释放源端一致性快照失败: %v", cleanupErr))
+				o.recordCleanupWarning(tableName, fmt.Sprintf("释放源端一致性快照失败: %v", cleanupErr))
 			}
 		}()
 	}

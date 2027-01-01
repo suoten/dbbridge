@@ -3005,7 +3005,7 @@ func (a *Base) EndConsistentSnapshot(_ context.Context, snapshotID string) error
 
 // withConsistentSnapshot imports the exported snapshot before executing any
 // other statement in a fresh read-only REPEATABLE READ transaction.
-func (a *Base) withConsistentSnapshot(ctx context.Context, snapshotID string, fn func(*sql.Tx) error) error {
+func (a *Base) withConsistentSnapshot(ctx context.Context, snapshotID string, fn func(*sql.Tx) error) (retErr error) {
 	a.snapshotMu.RLock()
 	defer a.snapshotMu.RUnlock()
 	snapshot, ok := a.snapshots[snapshotID]
@@ -3016,12 +3016,16 @@ func (a *Base) withConsistentSnapshot(ctx context.Context, snapshotID string, fn
 	if err != nil {
 		return fmt.Errorf("%s: 获取快照读取连接失败: %w", a.brand(), err)
 	}
-	defer conn.Close()
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return fmt.Errorf("%s: 开启快照读取事务失败: %w", a.brand(), err)
+		return errors.Join(fmt.Errorf("%s: 开启快照读取事务失败: %w", a.brand(), err),
+			wrapRowsCloseError(a.brand(), "关闭快照读取连接", conn.Close()))
 	}
-	defer tx.Rollback()
+	defer func() {
+		retErr = errors.Join(retErr,
+			wrapRowsCloseError(a.brand(), "回滚快照读取事务", tx.Rollback()),
+			wrapRowsCloseError(a.brand(), "归还快照读取连接", conn.Close()))
+	}()
 	// PostgreSQL requires SET TRANSACTION SNAPSHOT to be the first command
 	// after BEGIN; snapshot IDs are server-generated but still SQL-quoted.
 	quoted := strings.ReplaceAll(snapshot.token, "'", "''")

@@ -107,3 +107,21 @@ func TestRunReportsSourceAdapterCloseFailure(t *testing.T) {
 		t.Fatalf("cleanup warnings = %+v, want source close failure", report)
 	}
 }
+
+
+func TestRecordCleanupWarningAddsToActiveReport(t *testing.T) {
+	report := &types.MigrationReport{}
+	o := &Orchestrator{activeReport: report}
+	o.recordCleanupWarning("orders", "释放源端一致性快照失败: rollback failed")
+	if len(report.CleanupWarnings) != 1 {
+		t.Fatalf("cleanup warnings = %+v, want one warning", report.CleanupWarnings)
+	}
+	if got := report.CleanupWarnings[0]; got != "orders: 释放源端一致性快照失败: rollback failed" {
+		t.Fatalf("cleanup warning = %q", got)
+	}
+}
+
+func TestRecordCleanupWarningIsSafeWithoutActiveReport(t *testing.T) {
+	o := &Orchestrator{}
+	o.recordCleanupWarning("orders", "cleanup failed")
+}
