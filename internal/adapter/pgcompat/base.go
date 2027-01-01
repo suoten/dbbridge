@@ -216,7 +216,9 @@ func (a *Base) GetTables(ctx context.Context) (tables []types.TableMeta, retErr 
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询表列表失败: %w", a.brand(), err)
 	}
-	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭表列表查询结果", rows.Close())) }()
+	defer func() {
+		retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭表列表查询结果", rows.Close()))
+	}()
 
 	for rows.Next() {
 		var name, comment string
@@ -1214,7 +1216,9 @@ func (a *Base) resolveExactTypes(ctx context.Context, table, schemaName string, 
 	if err != nil {
 		return fmt.Errorf("%s: 查询列精确类型失败: %w", a.brand(), err)
 	}
-	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭列精确类型查询结果", rows.Close())) }()
+	defer func() {
+		retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭列精确类型查询结果", rows.Close()))
+	}()
 
 	exact := map[string]string{}
 	for rows.Next() {
@@ -1279,7 +1283,9 @@ func (a *Base) EnumTypes(ctx context.Context, tables []string) (enums []types.En
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询枚举类型失败: %w", a.brand(), err)
 	}
-	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭枚举类型查询结果", rows.Close())) }()
+	defer func() {
+		retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭枚举类型查询结果", rows.Close()))
+	}()
 
 	for rows.Next() {
 		var e types.EnumTypeMeta
@@ -2151,7 +2157,9 @@ func (a *Base) ReadChunkHashes(ctx context.Context, tableName string, keyColumns
 	if err != nil {
 		return nil, fmt.Errorf("%s: 读取行指纹失败: %w", a.brand(), err)
 	}
-	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭行指纹查询结果", rows.Close())) }()
+	defer func() {
+		retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭行指纹查询结果", rows.Close()))
+	}()
 
 	for rows.Next() {
 		vals := make([]any, len(keyColumns)+1)
@@ -2287,7 +2295,9 @@ func (a *Base) scanChunkRows(ctx context.Context, query string, args []any, keyC
 	if err != nil {
 		return nil, fmt.Errorf("%s: 点查行指纹失败: %w", a.brand(), err)
 	}
-	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭点查行指纹结果", rows.Close())) }()
+	defer func() {
+		retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭点查行指纹结果", rows.Close()))
+	}()
 
 	for rows.Next() {
 		vals := make([]any, len(keyColumns)+1)
@@ -2592,7 +2602,9 @@ func (a *Base) GetTriggers(ctx context.Context) (triggers []types.TriggerMeta, r
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询触发器失败: %w", a.brand(), err)
 	}
-	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭触发器查询结果", rows.Close())) }()
+	defer func() {
+		retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭触发器查询结果", rows.Close()))
+	}()
 
 	for rows.Next() {
 		var name, event, timing, table, body string
@@ -2630,7 +2642,9 @@ func (a *Base) GetRoutines(ctx context.Context) (routines []types.RoutineMeta, r
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询存储过程失败: %w", a.brand(), err)
 	}
-	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭存储过程查询结果", rows.Close())) }()
+	defer func() {
+		retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭存储过程查询结果", rows.Close()))
+	}()
 
 	for rows.Next() {
 		var name, rType, body string
@@ -2694,7 +2708,9 @@ func (a *Base) ListPlugins(ctx context.Context) (plugins []types.PluginMeta, ret
 	if err != nil {
 		return nil, fmt.Errorf("%s: 查询插件列表失败: %w", a.brand(), err)
 	}
-	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭插件查询结果", rows.Close())) }()
+	defer func() {
+		retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭插件查询结果", rows.Close()))
+	}()
 
 	for rows.Next() {
 		var name, version string
@@ -2851,7 +2867,9 @@ func (a *Base) ListWatermarks(ctx context.Context) (out []types.WatermarkRecord,
 	if err != nil {
 		return nil, fmt.Errorf("%s: 读取水位线失败: %w", a.brand(), err)
 	}
-	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭水位线查询结果", rows.Close())) }()
+	defer func() {
+		retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭水位线查询结果", rows.Close()))
+	}()
 	for rows.Next() {
 		var r types.WatermarkRecord
 		if err := rows.Scan(&r.TableName, &r.IncrColumn, &r.Watermark, &r.UpdatedAt, &r.SyncedRows); err != nil {
