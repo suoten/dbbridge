@@ -2289,7 +2289,6 @@ func (a *Base) scanChunkRows(ctx context.Context, query string, args []any, keyC
 	}
 	defer func() { retErr = errors.Join(retErr, wrapRowsCloseError(a.brand(), "关闭点查行指纹结果", rows.Close())) }()
 
-	var out []types.ChunkRow
 	for rows.Next() {
 		vals := make([]any, len(keyColumns)+1)
 		scanPtrs := make([]any, len(keyColumns)+1)
